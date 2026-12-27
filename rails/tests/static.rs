@@ -484,10 +484,10 @@ type Buf = { at: ^u8, text: []u8, n: i64 }
 type Kept = { p: ^u8, n: i64 }
 type Two = { v: vec.Vec[i64], n: i64 }
 fn make(n: i64) -> Buf {
-    let p = mem.heap_alloc(n as u64)
+    let p = mem.alloc_bytes(&mem.heap, n)
     return Buf { at: p, text: p[0..n], n: n }
 }
-fn Buf.free(b: *Buf) { mem.heap_free(b.at) }
+fn Buf.free(b: *Buf) { mem.free_array(&mem.heap, b.at, b.n) }
 fn two() -> Two { return Two { v: vec.Vec.new[i64](&mem.heap), n: 0 } }
 fn Two.free(t: *Two) { t.v.free() }
 var room: ?^u8 = null
@@ -501,7 +501,7 @@ fn by_name(n: i64) -> Kept {
     return Kept { p: p, n: a.n }
 }
 fn stored() { let a = make(3) room = a.at }
-fn by_hand() -> i64 { let a = make(3) let n = a.n mem.heap_free(a.text.ptr) return n }
+fn by_hand() -> i64 { let a = make(3) let n = a.n mem.free_array(&mem.heap, a.text.ptr, a.n) return n }
 fn a_part_freed() -> i64 { var t = two() t.v.push(4) let n = t.v.len t.v.free() return n }
 fn serve(n: i64) {
     let a = make(n)
@@ -521,10 +521,11 @@ fn left_first(n: i64) {
     loop { w4.at[0] = 1 }
 }
 up fn main() -> i64 {
-    mem.heap_free(by_field(3))
-    mem.heap_free(by_name(3).p)
+    mem.free_array(&mem.heap, by_field(3), 3)
+    mem.free_array(&mem.heap, by_name(3).p, 3)
     stored()
-    mem.heap_free(room)
+    let r = room
+    if r != null { mem.free_array(&mem.heap, r, 3) }
     let n = by_hand() + a_part_freed() + read_only() + one_byte() as i64
     loop_ends()
     left_first(4)

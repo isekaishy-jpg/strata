@@ -1,5 +1,6 @@
 //! `strata lint`'s hints: an `snode` wrapper declaration order does not need, a cast to the type a
-//! value already has, a `catch` that only returns the error, which is `try`, and what a `match` says
+//! value already has, a `catch` that only returns the error, which is `try`, a list of type arguments
+//! that says what is told without it, and what a `match` says
 //! more plainly than what was written, or less (`patterns`). A hint has a fix, or there is none.
 mod patterns;
 
@@ -20,6 +21,8 @@ pub const CAST_CODE: &str = "redundant_cast";
 pub const CAST_MESSAGE: &str = "The value already has the type it is cast to.";
 pub const TRY_CODE: &str = "catch_is_try";
 pub const TRY_MESSAGE: &str = "A catch that only returns the error is `try`.";
+pub const LIST_CODE: &str = "redundant_types";
+pub const LIST_MESSAGE: &str = "The type arguments are what the arguments or the place say already.";
 pub const EQ_CODE: &str = "match_is_eq";
 pub const EQ_MESSAGE: &str = "A match on one value that carries nothing is a test with `==`.";
 pub const CHAIN_CODE: &str = "chain_is_match";
@@ -50,6 +53,8 @@ pub(crate) enum Found {
     Cast { span: Span, operand_end: usize, ty: String },
     /// `operand catch |e| { return err(e) }`, in a function whose error type is `e`'s.
     Catch { span: Span, operand: Span },
+    /// A call or a record whose list of type arguments, `first` the first of them, may be left out.
+    List { span: Span, first: Span },
     /// `match on { value => ...  _ => ... }`, the two arms `one` and `rest`; `loose` where `on` is to
     /// stand in parentheses before `==`.
     IsEq { span: Span, on: Span, loose: bool, value: Word, one: Span, rest: Span },
@@ -232,7 +237,7 @@ impl Facts {
 
 impl GroupUses {
     /// Whether `module` is of the file being linted.
-    fn is_of(&self, module: ModuleId) -> bool {
+    pub(crate) fn is_of(&self, module: ModuleId) -> bool {
         module == self.file || module == self.tests
     }
 
@@ -439,6 +444,20 @@ pub(crate) fn check_buffer(
                         fix: "Use try",
                         span,
                         edits,
+                    });
+                }
+            }
+            Found::List { span, first } => {
+                if let Some(list) = source.list_from(first.start())
+                    && seen.insert((LIST_CODE, list.start))
+                {
+                    hints.push(Hint {
+                        code: LIST_CODE,
+                        name: src[list.clone()].to_string(),
+                        message: LIST_MESSAGE,
+                        fix: "Remove the type arguments",
+                        span,
+                        edits: vec![(list, String::new())],
                     });
                 }
             }

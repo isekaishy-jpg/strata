@@ -3,6 +3,7 @@
 //! call. `math.sin(0.5)` in a loop is a number in the program. The arithmetic is the compile-time
 //! interpreter's (`crate::comptime::arith`), which gives the bits the processor does.
 
+use crate::inline::Seen;
 use crate::quick::HashMap;
 
 use crate::ast::{BinaryOp, UnaryOp};
@@ -20,7 +21,7 @@ const DEPTH: usize = 40;
 
 /// Put answers in place of the calls of `f` that have constants for arguments: whether there were
 /// any.
-pub(crate) fn work_out_calls(f: &mut IrFn, functions: &[Option<IrFn>], globals: &HashMap<GlobalId, &IrGlobal>) -> bool {
+pub(crate) fn work_out_calls(f: &mut IrFn, functions: Seen, globals: &HashMap<GlobalId, &IrGlobal>) -> bool {
     let mut defs = vec![0u32; f.vreg_types.len()];
     let mut constant: Vec<Option<u64>> = vec![None; f.vreg_types.len()];
     let mut pure_calls = false;
@@ -33,7 +34,7 @@ pub(crate) fn work_out_calls(f: &mut IrFn, functions: &[Option<IrFn>], globals: 
                 _ => None,
             };
         }
-        pure_calls |= matches!(ins, Instr::Call { dst: Some(_), fn_id, .. } if functions[*fn_id].as_ref().is_some_and(|g| g.pure_fn));
+        pure_calls |= matches!(ins, Instr::Call { dst: Some(_), fn_id, .. } if functions.function(*fn_id).is_some_and(|g| g.pure_fn));
     }
     if !pure_calls {
         return false;
@@ -44,7 +45,7 @@ pub(crate) fn work_out_calls(f: &mut IrFn, functions: &[Option<IrFn>], globals: 
     let types = &f.vreg_types;
     for ins in f.blocks.iter_mut().flat_map(|b| &mut b.instrs) {
         let Instr::Call { dst: Some(dst), fn_id, args, .. } = ins else { continue };
-        let Some(g) = functions[*fn_id].as_ref().filter(|g| g.pure_fn && !g.has_sret) else { continue };
+        let Some(g) = functions.function(*fn_id).filter(|g| g.pure_fn && !g.has_sret) else { continue };
         let Some(values) = args.iter().map(|a| known(a.0)).collect::<Option<Vec<u64>>>() else { continue };
         let mut run = Run { functions, globals, memory: Vec::new(), steps: ONE_CALL.min(left) };
         let allowed = run.steps;
@@ -72,7 +73,7 @@ enum Piece {
 }
 
 struct Run<'a> {
-    functions: &'a [Option<IrFn>],
+    functions: Seen<'a>,
     globals: &'a HashMap<GlobalId, &'a IrGlobal>,
     memory: Vec<Piece>,
     steps: usize,
@@ -220,8 +221,7 @@ impl Run<'_> {
             Instr::Trunc { dst, src, size, signed } => regs[dst] = arith::hold(regs[src] as i64, mem_size_bytes(size) as u32 * 8, signed) as u64,
             Instr::Select { dst, cond, yes, no } => regs[dst] = regs[if regs[cond] != 0 { yes } else { no }],
             Instr::Call { dst, fn_id, ref args, .. } => {
-                let functions = self.functions;
-                let g = functions[fn_id].as_ref()?;
+                let g = self.functions.function(fn_id)?;
                 let values: Vec<(u64, bool)> = args.iter().map(|a| (regs[a.0], names[a.0])).collect();
                 let answer = self.call(g, &values, depth + 1)?;
                 if let Some(d) = dst {

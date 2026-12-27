@@ -29,6 +29,7 @@ pub fn optimize_program(prog: &mut IrProgram) {
     // calls and references away, so what is reachable now is all that can be reachable later.
     prune_unreachable(prog);
     if prog.trace_stop.is_none() {
+        name_kept_functions(prog);
         crate::made_for::make(prog);
     }
     crate::inline::walk(prog);
@@ -36,9 +37,12 @@ pub fn optimize_program(prog: &mut IrProgram) {
     let given = crate::given::give_in_registers(prog);
     let release = prog.trace_stop.is_none();
     let pure_calls: Vec<Calls> = prog.functions.iter().map(Calls::of).collect();
+    let kept = if release { crate::held::kept_by(prog) } else { Vec::new() };
+    let rooms = if release { crate::held::rooms(prog, &kept) } else { Vec::new() };
     each_function(prog, |f, _| {
         // Nothing holds the address of a record that comes back in registers.
-        if given[f.id] {
+        let held = release && crate::held::hold_fields(f, &kept, &rooms[f.id]);
+        if given[f.id] || held {
             optimize_fn(f, true, &|id| pure_calls[id]);
         }
         // A value left with one write by this is one the local pass can follow: blocks joined last
@@ -58,8 +62,10 @@ pub fn optimize_program(prog: &mut IrProgram) {
         crate::rows::put_together(f);
         dce_fn(f);
         crate::joined::drop_cuts(f);
+        crate::joined::drop_unread_cuts(f);
         crate::joined::join_bytes(f);
         crate::joined::copy_loops(f);
+        drop_unread_loads(f);
         dce_fn(f);
         if crate::stepped::step_addresses(f) {
             let defs = count_defs(f);
@@ -84,6 +90,7 @@ pub fn optimize_program(prog: &mut IrProgram) {
         if crate::rows::settle(f) {
             dce_fn(f);
         }
+        remainders_of_quotients(f);
         offsets_in_place(f);
         share_addresses(f);
         reads_beside_changes(f, &|id| pure_calls[id] != Calls::Acts);
@@ -100,6 +107,76 @@ pub fn optimize_program(prog: &mut IrProgram) {
         crate::layout::go_to_stops(f, stops, panicked);
         crate::layout::lay_out(f, stops);
     });
+}
+
+/// `n / d` and `n % d` in one block are one division: the remainder is `n - n / d * d`, whichever stands first. A division
+/// by a constant is a multiplication or two, and any other takes the processor as long as ten of those.
+fn remainders_of_quotients(f: &mut IrFn) {
+    // The number, what it is divided by (a register, or a constant), and whether they are signed; whether it is what is left.
+    let divided = |i: &Instr| match *i {
+        // A remainder by a power of two is its low bits.
+        Instr::DivImm { divisor, signed, .. } if !signed && (divisor as u64).is_power_of_two() || i32::try_from(divisor).is_err() => None,
+        Instr::DivImm { dst, src, divisor, signed, rem } => Some(((src, Err(divisor), signed), dst, rem)),
+        Instr::BinOp { dst, op: op @ (BinaryOp::Div | BinaryOp::Mod), lhs, rhs, ty: IrTy::I64, signed } => Some(((lhs, Ok(rhs), signed), dst, op == BinaryOp::Mod)),
+        _ => None,
+    };
+    if !f.blocks.iter().any(|b| b.instrs.iter().filter(|i| divided(i).is_some()).count() > 1) {
+        return;
+    }
+    for b in &mut f.blocks {
+        let all: Vec<_> = b.instrs.iter().map(divided).collect();
+        // For each remainder with its quotient in the block, where that is: with neither number written between the two,
+        // nor the quotient where it stands first.
+        let of = |k: usize| -> Option<usize> {
+            let (key, _, true) = all[k]? else { return None };
+            let same = |at: &usize| matches!(all[*at], Some((other, _, false)) if other == key);
+            let kept = |at: usize| {
+                let (first, last) = (at.min(k), at.max(k));
+                let held = |v: VReg| v == key.0 || key.1 == Ok(v) || at < k && matches!(all[at], Some((_, q, _)) if q == v);
+                !b.instrs[first + 1..last].iter().any(|i| instr_def_any(i).is_some_and(held)) && !matches!(all[first], Some((_, to, _)) if to == key.0 || key.1 == Ok(to))
+            };
+            (0..k).rev().find(same).filter(|at| kept(*at)).or_else(|| (k + 1..all.len()).find(same).filter(|at| kept(*at)))
+        };
+        let pairs: Vec<Option<usize>> = (0..all.len()).map(of).collect();
+        if pairs.iter().all(Option::is_none) {
+            continue;
+        }
+        let old = std::mem::take(&mut b.instrs);
+        // A quotient that stands after its remainder is worked out before it, and copied to its place there.
+        let mut early: HashMap<usize, VReg> = HashMap::default();
+        for (k, mut ins) in old.iter().cloned().enumerate() {
+            let mut fresh = || {
+                f.vreg_types.push(IrTy::I64);
+                f.vreg_types.len() - 1
+            };
+            let (Some(at), Some(((n, d, _), left, _))) = (pairs[k], all[k]) else {
+                if let (Some(&q), Some((_, dst, _))) = (early.get(&k), all[k]) {
+                    ins = Instr::Copy { dst, src: q };
+                }
+                b.instrs.push(ins);
+                continue;
+            };
+            let q = if at < k {
+                all[at].expect("a quotient").1
+            } else {
+                *early.entry(at).or_insert_with(|| {
+                    let q = fresh();
+                    let mut first = old[at].clone();
+                    if let Instr::DivImm { dst, .. } | Instr::BinOp { dst, .. } = &mut first {
+                        *dst = q;
+                    }
+                    b.instrs.push(first);
+                    q
+                })
+            };
+            let back = fresh();
+            b.instrs.push(match d {
+                Ok(d) => Instr::BinOp { dst: back, op: BinaryOp::Mul, lhs: q, rhs: d, ty: IrTy::I64, signed: true },
+                Err(d) => Instr::MulImm { dst: back, src: q, imm: d as i32 },
+            });
+            b.instrs.push(Instr::BinOp { dst: left, op: BinaryOp::Sub, lhs: n, rhs: back, ty: IrTy::I64, signed: true });
+        }
+    }
 }
 
 /// An instruction adds a constant of 32 bits at the most. What adds more, as a place several gigabytes
@@ -434,8 +511,9 @@ fn and_not(f: &mut IrFn) {
         let mut turned: HashMap<VReg, VReg> = HashMap::default();
         for ins in bb.instrs.iter_mut() {
             match *ins {
-                Instr::UnOp { dst, op: UnaryOp::BitNot, src, ty: IrTy::I64 } if defs[dst] == 1 && uses[dst] == 1 && defs[src] == 1 => {
+                Instr::UnOp { dst, op: UnaryOp::BitNot, src, ty: IrTy::I64 } if defs[dst] == 1 && uses[dst] == 1 => {
                     turned.insert(dst, src);
+                    continue;
                 }
                 Instr::BinOp { dst, op: BinaryOp::BitAnd, lhs, rhs, ty: IrTy::I64, .. } => {
                     let found = match (turned.get(&lhs), turned.get(&rhs)) {
@@ -448,6 +526,10 @@ fn and_not(f: &mut IrFn) {
                     }
                 }
                 _ => {}
+            }
+            // One that is written again is not what was turned over.
+            if let Some(d) = instr_def_any(ins).filter(|&d| defs[d] > 1) {
+                turned.retain(|_, a| *a != d);
             }
         }
     }
@@ -775,6 +857,20 @@ pub(crate) fn use_callers_copy(f: &mut IrFn) {
     }
 }
 
+/// A function read from a module-level `let`, `let ORDER = math.compare[i64]` or one in a table, is named
+/// where it is read: `crate::made_for` makes its copies for functions it knows, and what `let` holds is known.
+fn name_kept_functions(prog: &mut IrProgram) {
+    let kept: HashMap<GlobalId, &IrGlobal> = prog.globals.iter().filter(|g| g.read_only && !g.init_fns.is_empty()).map(|g| (g.id, g)).collect();
+    if kept.is_empty() {
+        return;
+    }
+    for f in &mut prog.functions {
+        if f.blocks.iter().flat_map(|b| &b.instrs).any(|i| matches!(i, Instr::GlobalAddr { global_id, .. } if kept.contains_key(global_id))) {
+            fold_read_only_global_loads(f, &kept);
+        }
+    }
+}
+
 /// Replace loads at a constant offset into a module-level `let` with the initializer's value;
 /// returns whether anything changed.
 /// Those globals live in read-only memory, so their bytes never change after linking. The
@@ -947,6 +1043,9 @@ fn optimize_fn(f: &mut IrFn, allow_unroll: bool, calls: &dyn Fn(FnId) -> Calls) 
     // Pass -1: Tail-Call Optimization — turn direct self-tail-recursion into a loop
     tco_fn(f);
 
+    // A local's life up to where its address is given away, in a slot of its own.
+    crate::early::live_apart_first(f);
+
     // Split aggregates whose address never escapes into their fields, so that Mem2Reg can
     // keep the fields in registers. It runs first: lowering forms field addresses with
     // `AddImm`, which is all it needs, and one optimizer run then covers everything.
@@ -976,6 +1075,9 @@ fn lies_right(off: i64, size: MemSize) -> bool {
     let bytes = mem_size_bytes(size);
     off % match size { MemSize::Row { n, .. } => bytes / n as i64, _ => bytes } == 0
 }
+
+/// So many bytes copied from one slot to another: the slot and the offset written, those read, and how many.
+type PieceCopy = ((SlotId, usize), (SlotId, usize), usize);
 
 /// Scalar replacement of aggregates. A slot of up to 64 bytes whose address is only used to
 /// load or store its fields at constant offsets, to zero whole fields, or to copy the whole
@@ -1029,10 +1131,10 @@ fn sroa_fn(f: &mut IrFn) -> bool {
     }
     let ns = f.slots.len();
     // A named local of a `--debug` build stays whole in its slot, where a debugger reads it.
-    let mut ok: Vec<bool> = f.slots.iter().map(|s| (2..=64).contains(&s.size) && s.align <= 8 && s.local.is_none()).collect();
+    let mut ok: Vec<bool> = f.slots.iter().map(|s| (1..=64).contains(&s.size) && s.align <= 8 && s.local.is_none()).collect();
     // The ranges each slot is loaded and stored in, with the access kind of each.
     let mut access: Vec<Vec<(usize, MemSize)>> = vec![Vec::new(); ns];
-    // Zeroing inside each slot: (start, length).
+    // Zeroing inside each slot, and copies into it and out of it: (start, length).
     let mut zeroed: Vec<Vec<(usize, usize)>> = vec![Vec::new(); ns];
     let mut used = Few::<4>::new();
     let mut copied = vec![false; ns];
@@ -1072,8 +1174,13 @@ fn sroa_fn(f: &mut IrFn) -> bool {
                         }
                         good
                     }
+                    // Of the whole slot, or of a part of it: the record in a record or null.
                     Instr::MemCopy { dst, src, size, .. } => {
-                        (dst == u) != (src == u) && o == 0 && size == f.slots[s].size
+                        let good = (dst == u) != (src == u) && in_slot(size);
+                        if good {
+                            zeroed[s].push((o as usize, size));
+                        }
+                        good
                     }
                     _ => false,
                 };
@@ -1099,6 +1206,36 @@ fn sroa_fn(f: &mut IrFn) -> bool {
                 }
             }
             _ => {}
+        }
+    }
+    // Two slots copied one to the other are cut alike: what one is asked for the other is too.
+    let mut copies: Vec<PieceCopy> = Vec::new();
+    for ins in f.blocks.iter().flat_map(|b| &b.instrs) {
+        if let Instr::MemCopy { dst, src, size, .. } = *ins
+            && let (Some(&(a, ao)), Some(&(b, bo))) = (at.get(&dst), at.get(&src))
+            && ok[a]
+            && ok[b]
+        {
+            copies.push(((a, ao as usize), (b, bo as usize), size));
+        }
+    }
+    for list in &mut access {
+        list.sort_by_key(|&(o, k)| (o, mem_size_bytes(k)));
+        list.dedup();
+    }
+    let mut more = !copies.is_empty();
+    while more {
+        more = false;
+        for &(a, b, size) in &copies {
+            for ((from, fo), (to, o)) in [(a, b), (b, a)] {
+                for k in 0..access[from].len() {
+                    let (p, kind) = access[from][k];
+                    if p >= fo && p + mem_size_bytes(kind) as usize <= fo + size && !access[to].contains(&(p - fo + o, kind)) {
+                        access[to].push((p - fo + o, kind));
+                        more = true;
+                    }
+                }
+            }
         }
     }
     // Each slot's pieces, in order: (offset, kind). Accesses that overlap without being the
@@ -1150,7 +1287,7 @@ fn sroa_fn(f: &mut IrFn) -> bool {
             continue;
         }
         fill(pos, size, &mut out);
-        // Zeroing must cover whole pieces.
+        // Zeroing and copies must cover whole pieces.
         for &(zo, zl) in &zeroed[s] {
             let starts = out.iter().any(|&(o, _)| o == zo);
             let ends = zo + zl == size || out.iter().any(|&(o, _)| o == zo + zl);
@@ -1158,18 +1295,28 @@ fn sroa_fn(f: &mut IrFn) -> bool {
                 ok[s] = false;
             }
         }
-        // A slot that would stay one piece gains nothing.
-        if out.len() < 2 && !((copied[s] || by_numbers[s]) && matches!(out[..], [(0, MemSize::Row { .. })])) {
+        // A slot that would stay one piece gains nothing, unless it is copied: a load and a store it is then, and
+        // the piece may be kept in a register.
+        if out.len() < 2 && !copied[s] && !(by_numbers[s] && matches!(out[..], [(0, MemSize::Row { .. })])) {
             ok[s] = false;
         }
         pieces[s] = out;
     }
+    // The pieces of a slot in a part of it, and which they are.
+    let within = |s: SlotId, o: i64, size: usize| {
+        let first = pieces[s].iter().take_while(|&&(p, _)| (p as i64) < o).count();
+        first..first + pieces[s][first..].iter().take_while(|&&(p, _)| (p as i64) < o + size as i64).count()
+    };
+    let alike = |(a, ao): (SlotId, i64), (b, bo): (SlotId, i64), size: usize| {
+        let (x, y) = (&pieces[a][within(a, ao, size)], &pieces[b][within(b, bo, size)]);
+        x.len() == y.len() && x.iter().zip(y).all(|(x, y)| x.0 as i64 - ao == y.0 as i64 - bo && x.1 == y.1)
+    };
     // A copy between two slots that are both split needs the same pieces on both sides.
     for bb in &f.blocks {
         for ins in &bb.instrs {
-            if let Instr::MemCopy { dst, src, .. } = *ins
-                && let (Some(&(a, _)), Some(&(b, _))) = (at.get(&dst), at.get(&src))
-                && (a == b || (ok[a] && ok[b] && pieces[a] != pieces[b]))
+            if let Instr::MemCopy { dst, src, size, .. } = *ins
+                && let (Some(&(a, ao)), Some(&(b, bo))) = (at.get(&dst), at.get(&src))
+                && (a == b || (ok[a] && ok[b] && !alike((a, ao), (b, bo), size)))
             {
                 ok[a] = false;
                 ok[b] = false;
@@ -1183,23 +1330,25 @@ fn sroa_fn(f: &mut IrFn) -> bool {
     }
     // Which pieces are read: those loaded, and those copied to where they are.
     let mut read: Vec<Vec<bool>> = (0..ns).map(|s| pieces[s].iter().map(|(o, _)| by_numbers[s] || loaded[s].contains(o)).collect()).collect();
-    let mut between: Vec<(SlotId, SlotId)> = Vec::new();
+    // From a piece of one slot to a piece of another.
+    let mut between: Vec<PieceCopy> = Vec::new();
     for ins in f.blocks.iter().flat_map(|b| &b.instrs) {
-        if let Instr::MemCopy { dst, src, .. } = *ins
-            && let Some(&(from, _)) = at.get(&src).filter(|a| ok[a.0])
+        if let Instr::MemCopy { dst, src, size, .. } = *ins
+            && let Some(&(from, o)) = at.get(&src).filter(|a| ok[a.0])
         {
+            let there = within(from, o, size);
             match at.get(&dst).filter(|a| ok[a.0]) {
-                Some(&(to, _)) => between.push((to, from)),
-                None => read[from].fill(true),
+                Some(&(to, at)) => between.push(((to, within(to, at, size).start), (from, there.start), there.len())),
+                None => read[from][there].fill(true),
             }
         }
     }
     let mut more = true;
     while more {
         more = false;
-        for &(to, from) in &between {
-            for k in 0..read[to].len() {
-                more |= read[to][k] && !std::mem::replace(&mut read[from][k], true);
+        for &((to, first), (from, start), n) in &between {
+            for k in 0..n {
+                more |= read[to][first + k] && !std::mem::replace(&mut read[from][start + k], true);
             }
         }
     }
@@ -1297,26 +1446,29 @@ fn sroa_fn(f: &mut IrFn) -> bool {
                     }
                 }
                 Instr::MemCopy { dst, src, size, .. } if split_at(dst).is_some() || split_at(src).is_some() => {
-                    let ds = split_at(dst).map(|(s, _)| s);
-                    let ss = split_at(src).map(|(s, _)| s);
-                    let list = pieces[ss.or(ds).unwrap()].clone();
+                    let part = |v: VReg| split_at(v).map(|(s, o)| (s, within(s, o, size), o));
+                    let (ds, ss) = (part(dst), part(src));
+                    let (of, range, from) = ss.clone().or(ds.clone()).unwrap();
+                    let list = pieces[of][range].to_vec();
                     debug_assert_eq!(list.iter().map(|&(_, k)| mem_size_bytes(k) as usize).sum::<usize>(), size);
+                    let any_read = ds.as_ref().is_some_and(|(d, r, _)| read[*d][r.clone()].contains(&true));
                     for (k, &(po, kind)) in list.iter().enumerate() {
-                        // From memory something is loaded all the same, so that a copy through an address
+                        let po = po as i64 - from;
+                        // From memory one piece is loaded all the same, so that a copy through an address
                         // that is none stops the program where it did.
-                        if ds.is_some_and(|d| !read[d][k] && (ss.is_some() || read[d].contains(&true))) {
+                        if ds.as_ref().is_some_and(|(d, r, _)| !read[*d][r.start + k] && (ss.is_some() || any_read || k > 0)) {
                             continue;
                         }
-                        let mut addr_of = |v: VReg, s: Option<SlotId>, out: &mut Vec<Instr>| -> VReg {
+                        let mut addr_of = |v: VReg, s: &Option<(SlotId, std::ops::Range<usize>, i64)>, out: &mut Vec<Instr>| -> VReg {
                             let a = fresh(IrTy::I64);
                             match s {
-                                Some(s) => out.push(Instr::SlotAddr { dst: a, slot: fields[s][k] }),
-                                None => out.push(Instr::AddImm { dst: a, src: v, imm: po as i64 }),
+                                Some((s, r, _)) => out.push(Instr::SlotAddr { dst: a, slot: fields[*s][r.start + k] }),
+                                None => out.push(Instr::AddImm { dst: a, src: v, imm: po }),
                             }
                             a
                         };
-                        let sa = addr_of(src, ss, &mut out);
-                        let da = addr_of(dst, ds, &mut out);
+                        let sa = addr_of(src, &ss, &mut out);
+                        let da = addr_of(dst, &ds, &mut out);
                         let t = fresh(ty_of(kind));
                         out.push(Instr::Load { dst: t, addr: sa, size: kind, signed: false });
                         out.push(Instr::Store { addr: da, val: t, size: kind });
@@ -1770,14 +1922,7 @@ fn fold_constants(f: &mut IrFn, def_count: &[usize]) -> bool {
                 }
                 Instr::Trunc { dst, src, size, signed } => {
                     if let Some(&v) = const_ints.get(src) {
-                        let bits = (mem_size_bytes(*size) * 8) as u32;
-                        let res = if bits >= 64 {
-                            v
-                        } else if *signed {
-                            (v << (64 - bits)) >> (64 - bits)
-                        } else {
-                            v & ((1i64 << bits) - 1)
-                        };
+                        let res = cut_to(v, *size, *signed);
                         let d = *dst;
                         *ins = Instr::ConstInt { dst: d, val: res };
                         if def_count[d] == 1 {
@@ -1957,6 +2102,8 @@ fn optimize_fn_inner(f: &mut IrFn, allow_unroll: bool, calls: &dyn Fn(FnId) -> C
 fn unroll_known_loops_fn(f: &mut IrFn) -> bool {
     const MAX_TRIPS: i64 = 16;
     const MAX_UNROLLED_INSTRS: usize = 600;
+    // With a call left in the body, which is a rare half: straight code would grow with nothing gained.
+    const MOST_WITH_A_CALL: usize = 100;
     /// How long a block is that is written out with the turn that leaves the loop by it.
     const WAY_OUT: usize = 8;
     let n = f.blocks.len();
@@ -2079,6 +2226,9 @@ fn unroll_known_loops_fn(f: &mut IrFn) -> bool {
         let Some(trips) = limit.checked_sub(start) else { continue };
         let size: usize = blocks.iter().map(|&b| code_len(&f.blocks[b].instrs) + 1).sum();
         if trips <= 0 || trips > MAX_TRIPS || size * trips as usize > MAX_UNROLLED_INSTRS {
+            continue;
+        }
+        if size * trips as usize > MOST_WITH_A_CALL && blocks.iter().any(|&b| f.blocks[b].instrs.iter().any(calls)) {
             continue;
         }
         // Values defined in the body that live within one trip: used nowhere else, and not
@@ -3247,6 +3397,54 @@ fn remove_dead_writes(f: &mut IrFn) {
     }
 }
 
+/// Remove a load nothing reads, where its block still goes to memory by the same address, within a
+/// page: an address that is none stops the program at that one, as it would have at this. A record
+/// given back is loaded whole before its caller, written around it, is seen to read one field.
+fn drop_unread_loads(f: &mut IrFn) {
+    let defs = count_defs(f);
+    let mut from: HashMap<VReg, (VReg, i64)> = HashMap::default();
+    let mut read = vec![false; f.vreg_types.len()];
+    let mut used = Few::<4>::new();
+    for bb in &f.blocks {
+        for ins in &bb.instrs {
+            if let Instr::AddImm { dst, src, imm } = *ins
+                && defs[dst] == 1
+                && defs[src] == 1
+            {
+                from.insert(dst, (src, imm));
+            }
+            used.clear();
+            collect_used_vregs(ins, &mut used);
+            for &u in &used {
+                read[u] = true;
+            }
+        }
+        crate::codegen::emit::for_each_term_use(&bb.term, |u| read[u] = true);
+    }
+    let place = |mut v: VReg| {
+        let mut off = 0i64;
+        while let Some(&(src, imm)) = from.get(&v) {
+            (v, off) = (src, off.wrapping_add(imm));
+        }
+        (v, off)
+    };
+    for bb in &mut f.blocks {
+        if !bb.instrs.iter().any(|i| matches!(*i, Instr::Load { dst, .. } if !read[dst])) {
+            continue;
+        }
+        let kept: Vec<(VReg, i64)> = bb.instrs.iter().filter_map(|i| match *i {
+            Instr::Load { dst, addr, .. } if read[dst] && defs[addr] == 1 => Some(place(addr)),
+            Instr::Store { addr, .. } if defs[addr] == 1 => Some(place(addr)),
+            _ => None,
+        }).collect();
+        let near = |addr: VReg| {
+            let (base, off) = place(addr);
+            defs[addr] == 1 && kept.iter().any(|&(b, o)| b == base && (o - off).abs() < 4096)
+        };
+        bb.instrs.retain(|i| !matches!(*i, Instr::Load { dst, addr, .. } if !read[dst] && near(addr)));
+    }
+}
+
 pub(crate) fn dce_fn(f: &mut IrFn) {
     loop {
         let mut used: HashSet<VReg> = HashSet::default();
@@ -3368,6 +3566,10 @@ fn thread_known_branches(f: &mut IrFn) -> bool {
                     let v = known[src];
                     known.insert(*dst, v);
                 }
+                Instr::Trunc { dst, src, size, signed } if known.contains_key(src) => {
+                    let v = cut_to(known[src], *size, *signed);
+                    known.insert(*dst, v);
+                }
                 other => {
                     if let Some(d) = instr_def_any(other) {
                         known.remove(&d);
@@ -3389,6 +3591,7 @@ fn thread_known_branches(f: &mut IrFn) -> bool {
             let value = match ins {
                 Instr::ConstInt { val, .. } => Some(*val),
                 Instr::Copy { src, .. } => known.get(src).copied(),
+                Instr::Trunc { src, size, signed, .. } => known.get(src).map(|&v| cut_to(v, *size, *signed)),
                 Instr::UnOp { op: UnaryOp::Not, src, ty: IrTy::I64, .. } => known.get(src).map(|&v| i64::from(v == 0)),
                 Instr::BinOp { op, lhs, rhs, ty: IrTy::I64, signed, .. }
                     if matches!(op, BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge) =>
@@ -3437,6 +3640,18 @@ fn thread_known_branches(f: &mut IrFn) -> bool {
     changed = true;
     }
     changed
+}
+
+/// The lowest `size` of `v`, with its sign or none.
+fn cut_to(v: i64, size: MemSize, signed: bool) -> i64 {
+    let bits = (mem_size_bytes(size) * 8) as u32;
+    if bits >= 64 {
+        v
+    } else if signed {
+        (v << (64 - bits)) >> (64 - bits)
+    } else {
+        v & ((1i64 << bits) - 1)
+    }
 }
 
 /// Take the addresses in the frame that block `b` works out to the start of the function, where they are

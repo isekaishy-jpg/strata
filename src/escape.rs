@@ -16,6 +16,8 @@
 //! through a fresh allocation, and calls through function values, which are taken to return
 //! a fresh allocation or what their arguments point at.
 
+use std::sync::{Mutex, OnceLock};
+
 use crate::quick::{BTreeSet, HashMap};
 
 use crate::diag::{Diagnostic, Span};
@@ -28,7 +30,8 @@ enum Origin {
     Local(usize),
     /// Memory local `n` owns: an allocation reached through it.
     Owned(usize),
-    /// The value of parameter `i`, or what it points at.
+    /// The value of parameter `i`, or what it points at. A field of a record given by value has a number of its own
+    /// (`field_of`), so that a function giving one field is not taken to give what the others point at.
     Param(usize),
     /// What is reached through parameter `i`.
     ParamDeep(usize),
@@ -37,6 +40,34 @@ enum Origin {
 }
 
 type Set = BTreeSet<Origin>;
+
+/// The number of field `k` of parameter `i`: `i` in the low bits, and `k`, counted from 1, above them.
+fn field_of(i: usize, k: usize) -> usize {
+    i | (k + 1) << 16
+}
+
+/// The parameter a number is, or is a field of.
+fn param_of(number: usize) -> usize {
+    number & 0xFFFF
+}
+
+/// What the arguments of a call may point into, with the type of each.
+struct Args(Vec<(Ty, Parts)>);
+
+impl Args {
+    /// Of the parameter, or field of one, with this number.
+    fn get(&self, number: usize, types: &TypeTable) -> Option<Set> {
+        let (ty, parts) = self.0.get(param_of(number))?;
+        match (ty.base(), number >> 16) {
+            (Ty::Struct(id), k) if k > 0 => {
+                let f = &types.structs[*id].fields[k - 1];
+                let end = f.offset + types.size_of(&f.ty);
+                Some(parts.iter().filter(|(off, len, _)| *off < end && f.offset < off.saturating_add(*len)).flat_map(|x| x.2.iter().copied()).collect())
+            }
+            _ => Some(together(parts)),
+        }
+    }
+}
 
 /// What a value may point into, by its bytes, `(offset, length, origins)`: a record's fields kept apart, and
 /// `(0, WHOLE)` for the whole of it.
@@ -67,71 +98,116 @@ struct Summary {
 /// Check the whole program.
 pub fn check(program: &TypedProgram) -> Result<(), Diagnostic> {
     let by_id: HashMap<FnId, usize> = program.functions.iter().enumerate().map(|(i, f)| (f.id, i)).collect();
-    // Every implementation of each interface method, from the places interface values are made.
+    // Every implementation of each interface method, from the places interface values are made, and who calls whom,
+    // directly or through an interface.
+    enum Met {
+        Made(InterfaceId, usize, FnId),
+        Called(FnId),
+        CalledThrough(InterfaceId, usize),
+    }
+    let met = crate::share::each(program.functions.iter().collect(), size, |f| {
+        let mut met = Vec::new();
+        walk_block(&f.body, &mut |e| match &e.kind {
+            TypedExprKind::MakeInterface { iface_id, method_fn_ids, .. } => met.extend(method_fn_ids.iter().enumerate().map(|(k, id)| Met::Made(*iface_id, k, *id))),
+            TypedExprKind::Call { fn_id, .. } => met.push(Met::Called(*fn_id)),
+            TypedExprKind::InterfaceCall { iface_id, method_idx, .. } => met.push(Met::CalledThrough(*iface_id, *method_idx)),
+            _ => {}
+        });
+        met
+    });
     let mut impls: HashMap<(InterfaceId, usize), BTreeSet<FnId>> = HashMap::default();
-    for f in &program.functions {
-        walk_block(&f.body, &mut |e| {
-            if let TypedExprKind::MakeInterface { iface_id, method_fn_ids, .. } = &e.kind {
-                for (k, id) in method_fn_ids.iter().enumerate() {
-                    impls.entry((*iface_id, k)).or_default().insert(*id);
-                }
-            }
-        });
+    for m in met.iter().flatten() {
+        if let Met::Made(iface, k, id) = *m {
+            impls.entry((iface, k)).or_default().insert(id);
+        }
     }
-    // Who calls whom, directly or through an interface, to look again only at the callers of
-    // a function whose summary grew.
-    let mut callers: Vec<Vec<usize>> = vec![Vec::new(); program.functions.len()];
-    for (i, f) in program.functions.iter().enumerate() {
-        walk_block(&f.body, &mut |e| {
-            let mut callee = |id: FnId| {
-                if let Some(&k) = by_id.get(&id)
-                    && !callers[k].contains(&i)
-                {
-                    callers[k].push(i);
-                }
-            };
-            match &e.kind {
-                TypedExprKind::Call { fn_id, .. } => callee(*fn_id),
-                TypedExprKind::InterfaceCall { iface_id, method_idx, .. } => {
-                    if let Some(ids) = impls.get(&(*iface_id, *method_idx)) {
-                        ids.iter().for_each(|id| callee(*id));
-                    }
-                }
-                _ => {}
+    let calls = met.into_iter().map(|met| {
+        let mut to: Vec<usize> = Vec::new();
+        for m in met {
+            match m {
+                Met::Called(id) => to.extend(by_id.get(&id)),
+                Met::CalledThrough(iface, k) => to.extend(impls.get(&(iface, k)).into_iter().flatten().filter_map(|id| by_id.get(id))),
+                Met::Made(..) => {}
             }
-        });
-    }
+        }
+        to.sort_unstable();
+        to.dedup();
+        to
+    });
+    let calls: Vec<Vec<usize>> = calls.collect();
     let givers = givers(program);
-    let mut summaries = vec![Summary::default(); program.functions.len()];
-    // Summaries only grow, and each is a set of a function's parameters: this ends. Origins
-    // only grow too, so an escape found on the way is one in the end: it is reported at once.
-    let mut queue: crate::quick::VecDeque<usize> = (0..program.functions.len()).collect();
-    let mut queued = vec![true; program.functions.len()];
-    while let Some(i) = queue.pop_front() {
-        queued[i] = false;
-        let mut fa = FnAnalysis::new(program, &program.functions[i], &summaries, &by_id, &impls, &givers);
-        fa.run();
-        if let Some(d) = fa.error {
-            return Err(d);
-        }
-        let outside = |s: &Set| -> Set { s.iter().copied().filter(|o| !matches!(o, Origin::Local(_) | Origin::Owned(_))).collect() };
-        let s = Summary {
-            result: fa.result.iter().map(|(off, len, s)| (*off, *len, outside(s))).filter(|x| !x.2.is_empty()).collect(),
-            error: outside(&fa.result_error),
-            fills: fa.fills.clone(),
-            keeps: fa.keeps.clone(),
-        };
-        if s != summaries[i] {
-            summaries[i] = s;
-            for &c in &callers[i] {
-                if !queued[c] {
-                    queued[c] = true;
-                    queue.push_back(c);
+    // A function is looked at once what it calls is known; those that call each other, again until none learns more.
+    // Summaries only grow, and each is a set of a function's parameters: that ends. Origins only grow too, so an
+    // escape found on the way is one in the end.
+    let ring = crate::inline::rings(&calls);
+    let (parts, needs) = crate::share::parts(&ring, 0..calls.len(), &calls);
+    let weights: Vec<usize> = parts.iter().map(|part| part.iter().map(|&i| size(&&program.functions[i])).sum()).collect();
+    let done: Vec<OnceLock<Summary>> = calls.iter().map(|_| OnceLock::new()).collect();
+    let errors: Mutex<Vec<(usize, Diagnostic)>> = Mutex::new(Vec::new());
+    crate::share::as_ready(&needs, &weights, |p| {
+        let part = &parts[p];
+        let mut known = Summaries { done: &done, ring: HashMap::default(), none: Summary::default() };
+        let again = part.len() > 1 || calls[part[0]].contains(&part[0]);
+        let mut more = true;
+        while std::mem::take(&mut more) {
+            for &i in part {
+                let mut fa = FnAnalysis::new(program, &program.functions[i], &known, &by_id, &impls, &givers);
+                fa.run();
+                if let Some(d) = fa.error {
+                    errors.lock().expect("held only to add to").push((i, d));
+                    // Nothing is told of those that call these.
+                    part.iter().for_each(|&i| done[i].set(Summary::default()).expect("each function is done once"));
+                    return;
+                }
+                let outside = |s: &Set| -> Set { s.iter().copied().filter(|o| !matches!(o, Origin::Local(_) | Origin::Owned(_))).collect() };
+                let s = Summary {
+                    result: fa.result.iter().map(|(off, len, s)| (*off, *len, outside(s))).filter(|x| !x.2.is_empty()).collect(),
+                    error: outside(&fa.result_error),
+                    fills: fa.fills,
+                    keeps: fa.keeps,
+                };
+                if s != *known.of(i) {
+                    more = again;
+                    known.ring.insert(i, s);
                 }
             }
         }
+        for &i in part {
+            done[i].set(known.ring.remove(&i).unwrap_or_default()).expect("each function is done once");
+        }
+    });
+    // The first in the program, however many threads there were.
+    let errors = errors.into_inner().expect("held only to add to");
+    errors.into_iter().min_by_key(|e| e.0).map_or(Ok(()), |e| Err(e.1))
+}
+
+/// About how much there is to look at in a function, in instructions.
+pub(crate) fn size(f: &&TypedFn) -> usize {
+    fn of(b: &TypedBlock) -> usize {
+        let inner = |s: &TypedStmt| match s {
+            TypedStmt::If { then_block, else_block, .. } => of(then_block) + else_block.as_ref().map_or(0, of),
+            TypedStmt::Loop { body, .. } => of(body),
+            TypedStmt::Block(b) => of(b),
+            TypedStmt::Match { arms, .. } => arms.iter().map(|a| of(&a.body)).sum(),
+            _ => 0,
+        };
+        b.stmts.iter().map(|s| 8 + inner(s)).sum()
     }
-    Ok(())
+    of(&f.body)
+}
+
+/// What is known of the functions by now.
+struct Summaries<'a> {
+    done: &'a [OnceLock<Summary>],
+    /// Those that call each other, and are not done.
+    ring: HashMap<usize, Summary>,
+    none: Summary,
+}
+
+impl Summaries<'_> {
+    fn of(&self, i: usize) -> &Summary {
+        self.done[i].get().or_else(|| self.ring.get(&i)).unwrap_or(&self.none)
+    }
 }
 
 /// The records that give out memory, an arena: what is left in one's memory is reached through what was given
@@ -167,13 +243,13 @@ pub(crate) fn walk_block(b: &TypedBlock, f: &mut dyn FnMut(&TypedExpr)) {
     });
 }
 
-pub(crate) fn visit_block(b: &TypedBlock, f: &mut dyn FnMut(Seen)) {
+pub(crate) fn visit_block<'t>(b: &'t TypedBlock, f: &mut dyn FnMut(Seen<'t>)) {
     for s in &b.stmts {
         visit_stmt(s, f);
     }
 }
 
-fn visit_stmt(s: &TypedStmt, f: &mut dyn FnMut(Seen)) {
+fn visit_stmt<'t>(s: &'t TypedStmt, f: &mut dyn FnMut(Seen<'t>)) {
     match s {
         TypedStmt::Let { init, .. } => visit_expr(init, f),
         TypedStmt::LetPattern { pattern, init, .. } => {
@@ -227,7 +303,7 @@ fn visit_stmt(s: &TypedStmt, f: &mut dyn FnMut(Seen)) {
     }
 }
 
-pub(crate) fn visit_expr(e: &TypedExpr, f: &mut dyn FnMut(Seen)) {
+pub(crate) fn visit_expr<'t>(e: &'t TypedExpr, f: &mut dyn FnMut(Seen<'t>)) {
     f(Seen::Expr(e));
     use TypedExprKind as K;
     match &e.kind {
@@ -337,7 +413,7 @@ fn holds_pointer(ty: &Ty, types: &TypeTable) -> bool {
 struct FnAnalysis<'a> {
     program: &'a TypedProgram,
     f: &'a TypedFn,
-    summaries: &'a [Summary],
+    summaries: &'a Summaries<'a>,
     by_id: &'a HashMap<FnId, usize>,
     impls: &'a HashMap<(InterfaceId, usize), BTreeSet<FnId>>,
     givers: &'a BTreeSet<usize>,
@@ -381,7 +457,7 @@ impl<'a> FnAnalysis<'a> {
     fn new(
         program: &'a TypedProgram,
         f: &'a TypedFn,
-        summaries: &'a [Summary],
+        summaries: &'a Summaries<'a>,
         by_id: &'a HashMap<FnId, usize>,
         impls: &'a HashMap<(InterfaceId, usize), BTreeSet<FnId>>,
         givers: &'a BTreeSet<usize>,
@@ -412,10 +488,17 @@ impl<'a> FnAnalysis<'a> {
             error: None,
             at: None,
         };
-        for (i, (name, _)) in f.params.iter().enumerate() {
+        for (i, (name, ty)) in f.params.iter().enumerate() {
             let n = fa.new_local(name);
             fa.scopes[0].push((name.clone(), n));
-            fa.add(n, &Set::from([Origin::Param(i)]));
+            if let Ty::Struct(id) = ty.base() {
+                for (k, field) in program.types.structs[*id].fields.iter().enumerate() {
+                    let origin = if holds_pointer(&field.ty, &program.types) { field_of(i, k) } else { i };
+                    fa.add_range(n, field.offset, program.types.size_of(&field.ty), &Set::from([Origin::Param(origin)]));
+                }
+            } else {
+                fa.add(n, &Set::from([Origin::Param(i)]));
+            }
             // Of a number that is given it is not known.
             fa.numbers.insert(n);
         }
@@ -902,15 +985,16 @@ impl<'a> FnAnalysis<'a> {
     }
 
     /// What a function called leaves of its arguments in what others of them reach.
-    fn keep(&mut self, id: FnId, args: &[Set]) {
+    fn keep(&mut self, id: FnId, args: &Args) {
         let Some(&i) = self.by_id.get(&id) else { return };
         let summaries = self.summaries;
-        for &(from, to) in &summaries[i].keeps {
-            let (Some(v), Some(at)) = (args.get(from), args.get(to)) else { continue };
-            for o in at {
+        for &(from, to) in &summaries.of(i).keeps {
+            let types = &self.program.types;
+            let (Some(v), Some(at)) = (args.get(from, types), args.get(to, types)) else { continue };
+            for o in &at {
                 match *o {
-                    Origin::Local(n) | Origin::Owned(n) => self.outlived(v, n),
-                    Origin::Param(k) | Origin::ParamDeep(k) => self.kept(v, k),
+                    Origin::Local(n) | Origin::Owned(n) => self.outlived(&v, n),
+                    Origin::Param(k) | Origin::ParamDeep(k) => self.kept(&v, k),
                     Origin::Fresh => {}
                 }
             }
@@ -921,7 +1005,7 @@ impl<'a> FnAnalysis<'a> {
     fn kept(&mut self, v: &Set, k: usize) {
         for o in v {
             if let Origin::Param(j) = *o
-                && j != k
+                && param_of(j) != param_of(k)
             {
                 self.changed |= self.keeps.insert((j, k));
             }
@@ -978,11 +1062,11 @@ impl<'a> FnAnalysis<'a> {
 
     /// A call to `id` storing fresh allocations through some of its arguments: what they point
     /// at comes to own memory (or, for this function's own parameters, is filled in turn).
-    fn fill(&mut self, id: FnId, args: &[Set]) {
+    fn fill(&mut self, id: FnId, args: &Args) {
         let Some(&i) = self.by_id.get(&id) else { return };
-        for &k in &self.summaries[i].fills {
-            let Some(a) = args.get(k) else { continue };
-            for o in a.clone() {
+        for &k in &self.summaries.of(i).fills {
+            let Some(a) = args.get(k, &self.program.types) else { continue };
+            for o in a {
                 match o {
                     Origin::Local(n) | Origin::Owned(n) => self.add(n, &Set::from([Origin::Fresh])),
                     Origin::Param(j) | Origin::ParamDeep(j) => {
@@ -996,25 +1080,25 @@ impl<'a> FnAnalysis<'a> {
 
     /// A call to `id` with arguments of origins `args`: its summary in terms of them, of the value it gives
     /// and of its error.
-    fn apply(&self, id: FnId, args: &[Set], ty: &Ty) -> (Parts, Set) {
+    fn apply(&self, id: FnId, args: &Args, ty: &Ty) -> (Parts, Set) {
         let Some(&i) = self.by_id.get(&id) else { return (vec![(0, WHOLE, Set::from([Origin::Fresh]))], Set::new()) };
-        let Summary { result, error, .. } = &self.summaries[i];
+        let Summary { result, error, .. } = self.summaries.of(i);
         let of_error = if let Ty::ErrorUnion { err, .. } = ty.base() { err } else { ty };
         (result.iter().map(|(off, len, s)| (*off, *len, self.in_terms_of(s, args, ty))).collect(), self.in_terms_of(error, args, of_error))
     }
 
-    fn in_terms_of(&self, result: &Set, args: &[Set], ty: &Ty) -> Set {
+    fn in_terms_of(&self, result: &Set, args: &Args, ty: &Ty) -> Set {
         let mut out = Set::new();
         for o in result {
             match *o {
                 Origin::Param(k) => {
-                    if let Some(a) = args.get(k) {
-                        out.extend(a.iter().copied());
+                    if let Some(a) = args.get(k, &self.program.types) {
+                        out.extend(a);
                     }
                 }
                 Origin::ParamDeep(k) => {
-                    if let Some(a) = args.get(k) {
-                        out.extend(self.deep(a, ty));
+                    if let Some(a) = args.get(k, &self.program.types) {
+                        out.extend(self.deep(&a, ty));
                     }
                 }
                 Origin::Fresh => {
@@ -1059,6 +1143,16 @@ impl<'a> FnAnalysis<'a> {
             }
             K::Call { .. } | K::InterfaceCall { .. } if !matches!(e.ty.base(), Ty::ErrorUnion { .. }) => return self.call(e).0,
             K::Try(x) => return self.eval_try(x),
+            // The value of a `?T` is at its start.
+            K::OptWrap(x) | K::OptValue(x) => return self.eval_parts(x),
+            K::IfExpr { cond, then_expr, else_expr } => {
+                self.eval(cond);
+                let mut parts = self.eval_parts(then_expr);
+                for (off, len, s) in self.eval_parts(else_expr) {
+                    put(&mut parts, off, len, &s);
+                }
+                return parts;
+            }
             // A field of what a call gave.
             K::Field { base, offset, is_ptr_auto_deref: false } if self.path(e).is_none() => {
                 let end = offset.saturating_add(self.program.types.size_of(&e.ty));
@@ -1112,14 +1206,15 @@ impl<'a> FnAnalysis<'a> {
     fn call(&mut self, e: &TypedExpr) -> (Parts, Set) {
         match &e.kind {
             TypedExprKind::Call { fn_id, args } => {
-                let a: Vec<Set> = args.iter().map(|x| self.eval(x)).collect();
+                let a = Args(args.iter().map(|x| (x.ty.clone(), self.eval_parts(x))).collect());
                 self.fill(*fn_id, &a);
                 self.keep(*fn_id, &a);
                 self.apply(*fn_id, &a, &e.ty)
             }
             TypedExprKind::InterfaceCall { receiver, iface_id, method_idx, args, .. } => {
-                let mut a = vec![self.eval(receiver)];
-                a.extend(args.iter().map(|x| self.eval(x)));
+                let mut a = vec![(receiver.ty.clone(), self.eval_parts(receiver))];
+                a.extend(args.iter().map(|x| (x.ty.clone(), self.eval_parts(x))));
+                let a = Args(a);
                 let mut out = (Parts::new(), Set::new());
                 if let Some(ids) = self.impls.get(&(*iface_id, *method_idx)) {
                     for id in ids {

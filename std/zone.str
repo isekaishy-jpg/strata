@@ -1,0 +1,480 @@
+//! Local time and time zones: the zone where the program runs and any by its name, `Europe/Vienna` or Windows' own, a time read
+//! on a zone's clocks and a reading on them as UTC. At a change of the clocks a reading happens twice (they go back) or never (they
+//! go forward), and is told as such, not guessed.
+//!
+//! ```strata
+//! let here = zone.now()                                  // here.time, here.offset_minutes, here.daylight
+//! let z = zone.named("Europe/Vienna")                    // null if there is none
+//! let there = z.to_local(date.now_utc())
+//! let utc = z.from_local(there.time).moment()
+//! ```
+//!
+//! The rules are Windows', which it keeps up to date, read once when the `Zone` is made; all else is arithmetic, for any year.
+//! Windows has them by the year from about 2003 on, which differs by zone, and what is before a zone's first year goes by the
+//! rules of that year. So a time before 2007 may be an hour off, and one before 1990 is in about a week of four.
+
+use std.date
+use std.dynlib
+use std.math
+use std.mem
+use std.utf8
+use std.vec
+use std.win32
+
+extern "kernel32.dll" fn GetDynamicTimeZoneInformation(info: *u8) -> u32
+extern "kernel32.dll" fn GetTimeZoneInformationForYear(year: u16, zone: *u8, out: *u8) -> i32
+extern "kernel32.dll" fn GetLocalTime(t: *SysTime)
+extern "advapi32.dll" fn EnumDynamicTimeZoneInformation(index: u32, info: *u8) -> u32
+
+let LOCAL_MACHINE: u64 = 0xFFFF_FFFF_8000_0002
+let KEY_READ: u32 = 0x20019
+let PLACE: str = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Time Zones\\"
+
+// Windows' date and time.
+type SysTime = { year: u16 = 0, month: u16 = 0, weekday: u16 = 0, day: u16 = 0, hour: u16 = 0, minute: u16 = 0, second: u16 = 0, millis: u16 = 0 }
+
+// The rules of a year as the registry has them (REG_TZI_FORMAT): in minutes behind UTC, and when each half begins on
+// the clocks before it.
+type Tzi = { bias: i32 = 0, standard_bias: i32 = 0, daylight_bias: i32 = 0, standard: SysTime = SysTime {}, daylight: SysTime = SysTime {} }
+
+// DYNAMIC_TIME_ZONE_INFORMATION.
+type Info = {
+    bias: i32 = 0,
+    standard_name: [32]u16 = [0; 32],
+    standard: SysTime = SysTime {},
+    standard_bias: i32 = 0,
+    daylight_name: [32]u16 = [0; 32],
+    daylight: SysTime = SysTime {},
+    daylight_bias: i32 = 0,
+    key: [128]u16 = [0; 128],
+    // Whether the clocks are set not to change; in 4 bytes with what fills them.
+    fixed: u32 = 0,
+}
+
+// A day of a year by its week, and the seconds into it: the `week`th `weekday` of `month`, the last for 5.
+type Change = { month: u8 = 0, week: u8 = 0, weekday: u8 = 0, second: i32 = 0 }
+
+// What holds from `year` on: minutes ahead of UTC, and when each half begins. `daylight.month` is 0 where nothing changes.
+type Rule = { year: i32 = 0, standard_offset: i16 = 0, daylight_offset: i16 = 0, standard: Change = Change {}, daylight: Change = Change {} }
+
+// Windows' zone with the most has 20.
+let RULES: i64 = 48
+
+/// A time zone: a plain value with all its rules, which any number of threads may read.
+up type Zone = {
+    n: i64 = 1,
+    rules: [48]Rule = [Rule {}; 48],
+    // Its key among Windows' zones; empty where it is none of them.
+    key: [128]u16 = [0; 128],
+}
+
+/// A moment as it reads on a zone's clocks: the reading, how far it is ahead of UTC (behind when negative), and whether
+/// daylight saving applies.
+up type Local = { time: date.DateTime, offset_minutes: i64, daylight: bool }
+
+/// The two moments a reading means when the clocks go back over it.
+up type Both = { earlier: date.DateTime, later: date.DateTime }
+
+/// What a reading on a zone's clocks is in UTC: one moment; two, when the clocks go back over it; or none, when they go forward
+/// over it. `Never` holds the moment it would be by the clocks before the change.
+up type Reading =
+    | Once(date.DateTime)
+    | Twice(Both)
+    | Never(date.DateTime)
+
+/// One moment for whoever has no use for the difference: the earlier of two, and for a reading that never happens as much after the
+/// change as it is past it on the clock. So Java, Python and JavaScript have it.
+up fn Reading.moment(r: Reading) -> date.DateTime {
+    match r {
+        Reading.Once(t) => return t
+        Reading.Twice(b) => return b.earlier
+        Reading.Never(t) => return t
+    }
+}
+
+fn change_of(t: SysTime) -> Change {
+    // The last moment of a day is written 23:59:59.999, and is the next day's first.
+    let second = t.hour as i32 * 3600 + t.minute as i32 * 60 + t.second as i32 + (if t.millis == 999 { 1 } else { 0 })
+    return Change { month: t.month as u8, week: t.day as u8, weekday: t.weekday as u8, second: second }
+}
+
+fn rule_of(year: i64, t: Tzi, fixed: bool) -> Rule {
+    let changes = t.daylight.month != 0 && !fixed
+    return Rule {
+        year: year as i32,
+        standard_offset: -(t.bias + t.standard_bias) as i16,
+        daylight_offset: -(t.bias + (if changes { t.daylight_bias } else { t.standard_bias })) as i16,
+        standard: if changes { change_of(t.standard) } else { Change {} },
+        daylight: if changes { change_of(t.daylight) } else { Change {} },
+    }
+}
+
+// The values of a key of the registry.
+type Key = { handle: u64 }
+
+fn open(path: str) -> ?Key {
+    let wide = utf8.wide_temp(path)
+    if wide == null { return null }
+    defer mem.free_temp(wide as ?^u8)
+    var k = Key { handle: 0 }
+    return if win32.RegOpenKeyExW(LOCAL_MACHINE, wide, 0, KEY_READ, &k.handle) == 0 { k } else { null }
+}
+
+fn Key.read[T](k: Key, name: [16]u16, out: *T) -> bool {
+    var size = sizeof(T) as u32
+    return win32.RegQueryValueExW(k.handle, ^name[0], null, null, out as ^u8, &size) == 0 && size as i64 == sizeof(T)
+}
+
+fn wide(s: str) -> [16]u16 {
+    var w: [16]u16 = [0; 16]
+    loop i in 0..s.len { w[i] = s[i] as u16 }
+    return w
+}
+
+fn digits(year: i64) -> [16]u16 {
+    var (w, left, i) = ($wide("0000"), year, 3)
+    loop i >= 0 {
+        w[i] = ('0' + (left % 10) as u8) as u16
+        left /= 10
+        i -= 1
+    }
+    return w
+}
+
+fn Zone.add(z: *Zone, r: Rule) {
+    if z.n > 0 {
+        // As the years before.
+        var same = r
+        same.year = z.rules[z.n - 1].year
+        if z.rules[z.n - 1] == same { return }
+    }
+    if z.n == RULES {
+        // More than there is room for: the oldest goes.
+        loop i in 1..RULES { z.rules[i - 1] = z.rules[i] }
+        z.n -= 1
+    }
+    z.rules[z.n] = r
+    z.n += 1
+}
+
+// The rules of the zone Windows keeps under `key`; null when there is none.
+fn from_registry(key: [128]u16, fixed: bool) -> ?Zone {
+    var path: [600]u8 = [0; 600]
+    loop i in 0..PLACE.len { path[i] = PLACE[i] }
+    var n = PLACE.len
+    loop c in key[..] {
+        if c == 0 { break }
+        // Every key is ASCII, and none has a `\`, which would lead elsewhere.
+        if c >= 128 || c == '\\' as u16 { return null }
+        path[n] = c as u8
+        n += 1
+    }
+    let k = open(path[0..n] as str)
+    if k == null { return null }
+    defer { let _ = win32.RegCloseKey(k.handle) }
+    var t = Tzi {}
+    if !k.read($wide("TZI"), &t) { return null }
+    var z = Zone { n: 0, key: key }
+    let years = "\\Dynamic DST"
+    loop i in 0..years.len { path[n + i] = years[i] }
+    let by_year = open(path[0..n + years.len] as str)
+    if by_year == null {
+        z.add(rule_of(0, t, fixed))
+        return z
+    }
+    defer { let _ = win32.RegCloseKey(by_year.handle) }
+    var first: u32 = 0
+    var last: u32 = 0
+    if by_year.read($wide("FirstEntry"), &first) && by_year.read($wide("LastEntry"), &last) && last < 10000 {
+        loop y in first as i64..last as i64 + 1 {
+            var one = Tzi {}
+            if by_year.read(digits(y), &one) { z.add(rule_of(y, one, fixed)) }
+        }
+    }
+    if z.n == 0 { z.add(rule_of(0, t, fixed)) }
+    return z
+}
+
+/// A zone whose clocks are always `offset_minutes` ahead of UTC: 0 is UTC itself.
+up fn fixed(offset_minutes: i64) -> Zone {
+    assert(math.abs(offset_minutes) <= 24 * 60)
+    var z = Zone {}
+    z.rules[0] = Rule { standard_offset: offset_minutes as i16, daylight_offset: offset_minutes as i16 }
+    return z
+}
+
+/// The zone where the program runs, as the system is set now; with the clocks set not to change, one that does not.
+up fn local() -> Zone {
+    var i = Info {}
+    if GetDynamicTimeZoneInformation(&i as *u8) == 0xFFFF_FFFF { return fixed(0) }
+    let fixed_clocks = (i.fixed & 0xFF) != 0
+    let z = from_registry(i.key, fixed_clocks)
+    if z != null { return z }
+    var own = Zone { n: 0, key: i.key }
+    own.add(rule_of(0, Tzi { bias: i.bias, standard_bias: i.standard_bias, daylight_bias: i.daylight_bias, standard: i.standard, daylight: i.daylight }, fixed_clocks))
+    return own
+}
+
+// The names given or changed since Windows 10's own list was made.
+let NEWER: [4][2]str = [
+    ["Europe/Kyiv", "FLE Standard Time"], ["America/Ciudad_Juarez", "Mountain Standard Time"],
+    ["America/Coyhaique", "Magallanes Standard Time"], ["Pacific/Kanton", "UTC+13"],
+]
+
+fn icu(name: str) -> *u8 ! dynlib.DynErr {
+    // Part of Windows since 2019; before that in two, of which this one has the calendars. It stays loaded.
+    let lib = dynlib.open("icu.dll") catch { try dynlib.open("icuin.dll") }
+    return lib.sym(name)
+}
+
+/// The zone of that name: one of the world's list, such as `Europe/Vienna`, or Windows' own, such as `W. Europe Standard Time`,
+/// letter case aside for the latter; null when there is none. The first name of the world's list loads a library of Windows' (ICU), which takes
+/// some milliseconds.
+up fn named(name: str) -> ?Zone {
+    if name.len == 0 || name.len > 127 { return null }
+    var key: [128]u16 = [0; 128]
+    loop i in 0..name.len {
+        if name[i] == 0 { return null }
+        key[i] = name[i] as u16
+    }
+    let own = from_registry(key, false)
+    if own != null { return own }
+    loop pair in NEWER[..] {
+        if pair[0] == name { return named(pair[1]) }
+    }
+    let f = icu("ucal_getWindowsTimeZoneID") catch { return null }
+    let find = f as extern fn(^u16, i32, ^u16, i32, *i32) -> i32
+    var out: [128]u16 = [0; 128]
+    var status: i32 = 0
+    let n = find(^key[0], name.len as i32, ^out[0], 127, &status)
+    return if status <= 0 && n > 0 { from_registry(out, false) } else { null }
+}
+
+// The text up to the first 0.
+fn text(w: []u16, alloc: mem.Allocator) -> str {
+    var n: i64 = 0
+    loop n < w.len && w[n] != 0 { n += 1 }
+    return utf8.from_wide(w.ptr, n, alloc)
+}
+
+/// The keys of every zone Windows keeps, each from `alloc`, in Windows' order.
+up fn keys(alloc: mem.Allocator) -> vec.Vec[str] {
+    var (all, i, index) = (vec.Vec.new[str](alloc), Info {}, 0 as u32)
+    loop EnumDynamicTimeZoneInformation(index, &i as *u8) == 0 {
+        all.push(text(i.key[..], alloc))
+        index += 1
+    }
+    return all
+}
+
+/// Windows' key of the zone, as it was asked for: what `named` finds it by. Empty for a `fixed` one.
+up fn Zone.key(z: *Zone, alloc: mem.Allocator) -> str { return text(z.key[..], alloc) }
+
+/// Its name in the world's list, `Europe/Berlin` for `W. Europe Standard Time`: one of the many places Windows' zone stands for. Null
+/// when it has none.
+up fn Zone.world_name(z: *Zone, alloc: mem.Allocator) -> ?str {
+    let f = icu("ucal_getTimeZoneIDForWindowsID") catch { return null }
+    let find = f as extern fn(^u16, i32, ?*u8, ^u16, i32, *i32) -> i32
+    var out: [128]u16 = [0; 128]
+    var status: i32 = 0
+    let n = find(^z.key[0], -1, null, ^out[0], 127, &status)
+    return if status <= 0 && n > 0 { text(out[..], alloc) } else { null }
+}
+
+// Windows' names for the zone, in the first part of what it gives.
+fn Zone.names(z: *Zone) -> Info {
+    var (ask, out) = (Info { key: z.key }, Info {})
+    let _ = GetTimeZoneInformationForYear(2020, &ask as *u8, &out as *u8)
+    return out
+}
+
+/// The name of its standard time, in the system's language; empty for a zone that is none of Windows'.
+up fn Zone.standard_name(z: *Zone, alloc: mem.Allocator) -> str { return text(z.names().standard_name[..], alloc) }
+
+/// The name of its daylight saving time, in the system's language; empty for a zone that is none of Windows'.
+up fn Zone.daylight_name(z: *Zone, alloc: mem.Allocator) -> str { return text(z.names().daylight_name[..], alloc) }
+
+// ---------------------------------------------------------------------------
+
+let DAY: i64 = 86400
+
+// The seconds, on the clocks before it, from 1970 to a change in `year`.
+fn Change.at(c: Change, year: i64) -> i64 {
+    let first = date.days_from_civil(year, c.month as i64, 1)
+    // Windows' way to write that a half has lasted since the year began.
+    if c.month == 1 && c.week == 1 && c.second == 0 { return -(1 << 60) }
+    // 1970-01-01 was a Thursday.
+    let weekday = math.mod_floor(first + 4, 7)
+    var day = first + math.mod_floor(c.weekday as i64 - weekday, 7) + (c.week as i64 - 1) * 7
+    if c.week == 5 && day >= first + date.days_in_month(year, c.month as i64) { day -= 7 }
+    return day * DAY + c.second as i64
+}
+
+type Offset = { minutes: i64, daylight: bool }
+
+// The offset at `utc` by the rules of `year`.
+fn Zone.offset_in(z: *Zone, year: i64, utc: i64) -> Offset {
+    var i = z.n - 1
+    loop i > 0 && z.rules[i].year as i64 > year { i -= 1 }
+    let r = &z.rules[i]
+    let (standard, daylight) = (r.standard_offset as i64, r.daylight_offset as i64)
+    if r.daylight.month == 0 { return Offset { minutes: standard, daylight: false } }
+    let (from, to) = (r.daylight.at(year) - standard * 60, r.standard.at(year) - daylight * 60)
+    let on = if from < to { utc >= from && utc < to } else { utc >= from || utc < to }
+    return Offset { minutes: if on { daylight } else { standard }, daylight: on }
+}
+
+// The offset at `utc`, in seconds since 1970. A year's rules hold from when the clocks reach it by those of the year before.
+fn Zone.offset(z: *Zone, utc: i64) -> Offset {
+    let day = math.div_floor(utc, DAY)
+    let (year, month, of_month) = date.civil_from_days(day)
+    if month == 1 && of_month == 1 {
+        let old = z.offset_in(year - 1, utc)
+        if utc + old.minutes * 60 < day * DAY { return old }
+    }
+    let now = z.offset_in(year, utc)
+    if month == 12 && of_month == 31 && utc + now.minutes * 60 >= (day + 1) * DAY { return z.offset_in(year + 1, utc) }
+    return now
+}
+
+fn moment(secs: i64, of: date.DateTime) -> date.DateTime {
+    var t = date.from_unix_secs(secs)
+    t.millis = of.millis
+    return t
+}
+
+/// `utc` as it reads on the zone's clocks, with the offset then and whether daylight saving applies. 90 ns.
+up fn Zone.to_local(z: *Zone, utc: date.DateTime) -> Local {
+    let secs = utc.to_unix_secs()
+    let o = z.offset(secs)
+    return Local { time: moment(secs + o.minutes * 60, utc), offset_minutes: o.minutes, daylight: o.daylight }
+}
+
+/// Now, on the clocks of the zone where the program runs.
+up fn now() -> Local {
+    let utc = date.now_utc()
+    var here = SysTime {}
+    GetLocalTime(&here)
+    let reading = date.DateTime { year: here.year as i64, month: here.month as i64, day: here.day as i64, hour: here.hour as i64, minute: here.minute as i64, second: here.second as i64, millis: 0 }
+    // The two were asked for one after the other: the nearest minute is the offset.
+    let secs = utc.to_unix_secs()
+    let minutes = math.div_floor(reading.to_unix_secs() - secs + 30, 60)
+    var i = Info {}
+    return Local { time: moment(secs + minutes * 60, utc), offset_minutes: minutes, daylight: GetDynamicTimeZoneInformation(&i as *u8) == 2 }
+}
+
+fn joined(a: str, b: str, alloc: mem.Allocator) -> str {
+    let p = mem.alloc_array[u8](alloc, a.len + b.len)
+    mem.copy_bytes(p, a.ptr, a.len)
+    mem.copy_bytes(^p[a.len], b.ptr, b.len)
+    return p[0..a.len + b.len] as str
+}
+
+/// As ISO 8601 and RFC 3339 have it, `2024-07-01T14:00:00+02:00`, which `date.parse_iso8601` reads. From `alloc`.
+up fn Local.format_iso8601(l: Local, alloc: mem.Allocator) -> str {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    let t = l.time.format_iso8601(&arena)
+    let size = math.abs(l.offset_minutes)
+    let off = [if l.offset_minutes < 0 { '-' } else { '+' }, '0' + (size / 600) as u8, '0' + (size / 60 % 10) as u8, ':', '0' + (size % 60 / 10) as u8, '0' + (size % 10) as u8]
+    // Without the `Z`.
+    return joined(t[0..t.len - 1] as str, off[..] as str, alloc)
+}
+
+/// How far the zone's clocks are ahead of UTC at `utc`, in minutes (behind when negative).
+up fn Zone.offset_at(z: *Zone, utc: date.DateTime) -> i64 { return z.offset(utc.to_unix_secs()).minutes }
+
+/// What `reading`, a time on the zone's clocks, is in UTC: once, twice when the clocks go back over it, or never
+/// when they go forward over it. 206 ns.
+up fn Zone.from_local(z: *Zone, reading: date.DateTime) -> Reading {
+    let secs = reading.to_unix_secs()
+    // Clocks are at most 14 hours ahead and 12 behind: what they were before any change near it, and after.
+    let (before, after) = (z.offset(secs - 15 * 3600).minutes * 60, z.offset(secs + 13 * 3600).minutes * 60)
+    let (a, b) = (secs - before, secs - after)
+    let (first, second) = (z.offset(a).minutes * 60 == before, z.offset(b).minutes * 60 == after)
+    if a == b || first != second { return Reading.Once(moment(if first { a } else { b }, reading)) }
+    if !first { return Reading.Never(moment(a, reading)) }
+    return Reading.Twice(Both { earlier: moment(math.min(a, b), reading), later: moment(math.max(a, b), reading) })
+}
+
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+test fn at(year: i64, month: i64, day: i64, hour: i64, minute: i64) -> date.DateTime {
+    return date.DateTime { year: year, month: month, day: day, hour: hour, minute: minute, second: 0, millis: 0 }
+}
+
+test fn zone_of(name: str) -> Zone {
+    let z = named(name)
+    assert(z != null)
+    return z
+}
+
+test "a zone by Windows' name and by the world's" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    var z = zone_of("pacific standard time")
+    assert(z.standard_name(&arena).len > 0 && z.daylight_name(&arena).len > 0)
+    assert(z.offset_at(at(2024, 7, 1, 0, 0)) == -420 && z.offset_at(at(2024, 1, 1, 0, 0)) == -480)
+    assert(named("No Such Zone Anywhere") == null && named("") == null && named("UTC\0x") == null && named("Tokyo Standard Time\\Dynamic DST") == null && named("Nowhere/Land") == null)
+    let all = keys(&arena)
+    var has_utc = false
+    loop k in all.slice() {
+        if k == "UTC" { has_utc = true }
+        let one = zone_of(k)
+        assert(one.key(&arena) == k && one.n >= 1)
+    }
+    assert(all.len > 50 && has_utc)
+    var vienna = zone_of("Europe/Vienna")
+    assert(vienna.key(&arena) == "W. Europe Standard Time" && vienna.offset_at(at(2024, 7, 1, 0, 0)) == 120)
+    let name = vienna.world_name(&arena)
+    assert(name != null && name == "Europe/Berlin")
+    assert(zone_of("Europe/Kyiv") == zone_of("Europe/Kiev") && zone_of("Asia/Kolkata").offset_at(at(2024, 1, 1, 0, 0)) == 330)
+}
+
+test "UTC read on a zone's clocks, either side of a change" {
+    var z = zone_of("Pacific Standard Time")
+    // 2024-03-10, 02:00 PST: the clocks go to 03:00 PDT.
+    assert(z.to_local(at(2024, 3, 10, 9, 59)) == Local { time: at(2024, 3, 10, 1, 59), offset_minutes: -480, daylight: false })
+    assert(z.to_local(at(2024, 3, 10, 10, 0)) == Local { time: at(2024, 3, 10, 3, 0), offset_minutes: -420, daylight: true })
+    // No daylight saving, and an offset that is not whole hours.
+    var india = zone_of("India Standard Time")
+    assert(india.to_local(at(2024, 7, 1, 12, 0)) == Local { time: at(2024, 7, 1, 17, 30), offset_minutes: 330, daylight: false })
+    // Any year.
+    assert(z.to_local(at(-1200, 7, 1, 12, 0)).offset_minutes == -420 && z.to_local(at(40000, 1, 1, 12, 0)).offset_minutes == -480)
+    var utc = fixed(0)
+    assert(utc.to_local(at(2024, 7, 1, 12, 0)).time == at(2024, 7, 1, 12, 0) && utc.world_name(&mem.heap) == null)
+}
+
+test "a reading that happens once, twice, or never" {
+    var z = zone_of("Pacific Standard Time")
+    assert(z.from_local(at(2024, 3, 10, 1, 30)) == Reading.Once(at(2024, 3, 10, 9, 30)))
+    // The hour skipped in March: by the clocks before, 02:30 PST is 10:30 UTC, which reads 03:30.
+    let never = z.from_local(at(2024, 3, 10, 2, 30))
+    assert(never == Reading.Never(at(2024, 3, 10, 10, 30)) && never.moment() == at(2024, 3, 10, 10, 30))
+    // The hour repeated in November: 01:30 PDT, then 01:30 PST.
+    let twice = z.from_local(at(2024, 11, 3, 1, 30))
+    assert(twice == Reading.Twice(Both { earlier: at(2024, 11, 3, 8, 30), later: at(2024, 11, 3, 9, 30) }) && twice.moment() == at(2024, 11, 3, 8, 30))
+    // In the south the clocks go back in April: Sydney, 2024-04-07, 03:00 AEDT to 02:00 AEST.
+    var sydney = zone_of("Australia/Sydney")
+    assert(sydney.from_local(at(2024, 4, 7, 2, 30)) == Reading.Twice(Both { earlier: at(2024, 4, 6, 15, 30), later: at(2024, 4, 6, 16, 30) }))
+}
+
+test "the zone where the program runs, and a time with its offset as text" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    let (z, here) = (local(), now())
+    var there = z.to_local(date.now_utc())
+    assert(here.offset_minutes == there.offset_minutes && here.daylight == there.daylight)
+    let back = z.from_local(here.time)
+    match back {
+        Reading.Once(t) => { assert(z.to_local(t) == here) }
+        Reading.Twice(b) => { assert(z.to_local(b.earlier) == here || z.to_local(b.later) == here) }
+        Reading.Never(_) => { assert(false) }
+    }
+    let t = Local { time: at(2024, 7, 1, 14, 5), offset_minutes: -210, daylight: true }
+    assert(t.format_iso8601(&arena) == "2024-07-01T14:05:00-03:30")
+    assert((date.parse_iso8601("2024-07-01T14:05:00-03:30") catch { at(1, 1, 1, 1, 1) }) == at(2024, 7, 1, 17, 35))
+}

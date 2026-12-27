@@ -27,7 +27,6 @@ pub enum Builtin {
     /// `offsetof(S, field)`: a constant.
     Offsetof,
     /// A `std.fmt` call with a format checked when compiling: `fmt.print("n = {}", n)`.
-    Format(FormatFn),
     /// `type_info(T)`: a `*reflect.TypeInfo`, a read-only description of `T` built when
     /// compiling.
     TypeInfo,
@@ -149,7 +148,7 @@ pub enum Intrinsic {
     /// Combine `args[1]` into the value at `args[0]` (`lock xadd` for adding and subtracting, a
     /// `lock cmpxchg` loop otherwise) and give the value it held.
     AtomicFetch { op: AtomicRmw, bytes: u8, signed: bool, order: MemOrder },
-    /// A fence: `mfence` for a sequentially consistent one; otherwise only the compiler's, as
+    /// A fence: a locked instruction for a sequentially consistent one; otherwise only the compiler's, as
     /// x86 orders loads and stores as the others ask.
     Fence { order: MemOrder },
     /// `pause`, in a spin-wait loop.
@@ -315,37 +314,6 @@ const fn bits(name: &'static str, op: BitsOp, doc: &'static str) -> Def {
     Def { name, module: Some("std.bits"), op: Builtin::Bits(op), args: Args::Declared, ret: Ret::Void, doc }
 }
 
-/// The `std.fmt` calls whose format the compiler checks (`fmt.print("n = {}", n)`): each becomes
-/// a call of `std.fmt`'s function of the same name with `_args`, its values gathered as
-/// `[]reflect.Any`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FormatFn {
-    Print,
-    Println,
-    Write,
-    Format,
-}
-
-impl FormatFn {
-    /// The `std.fmt` function a call becomes.
-    pub fn runtime(self) -> &'static str {
-        match self {
-            FormatFn::Print => "print_args",
-            FormatFn::Println => "println_args",
-            FormatFn::Write => "write_args",
-            FormatFn::Format => "format_args",
-        }
-    }
-
-    /// How many values come before the format: the writer, or the allocator.
-    pub fn leading(self) -> usize {
-        match self {
-            FormatFn::Print | FormatFn::Println => 0,
-            FormatFn::Write | FormatFn::Format => 1,
-        }
-    }
-}
-
 /// One place for a value in a format, `{}` or `{:...}`: what its value must be.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FormatPlace {
@@ -353,14 +321,20 @@ pub struct FormatPlace {
     pub text: String,
     /// `x`, `X`, `b` or `o`: an integer in another base.
     pub radix: Option<char>,
+    /// `e`: a float as a digit, decimals and a power of ten.
+    pub power: bool,
+    /// `+`: a sign before a number that is not below zero.
+    pub plus: bool,
     /// `.N`: a float's decimals.
     pub precision: bool,
     /// `0`: zeros after the sign, for a number.
     pub zeros: bool,
+    /// A width.
+    pub wide: bool,
 }
 
 /// The places for values in a format string, in order; or what is wrong with it. A place is
-/// `{}` or `{:[[fill]align][0][width][.precision][type]}`, with `<`, `>` or `^` for the
+/// `{}` or `{:[[fill]align][+][0][width][.precision][type]}`, with `<`, `>` or `^` for the
 /// alignment and `x`, `X`, `b` or `o` for the type; `{{` and `}}` are a brace.
 pub fn format_places(f: &str) -> Result<Vec<FormatPlace>, String> {
     let chars: Vec<char> = crate::ast::text_said(f).chars().collect();
@@ -385,7 +359,7 @@ pub fn format_places(f: &str) -> Result<Vec<FormatPlace>, String> {
         };
         let inner: String = chars[i + 1..i + 1 + len].iter().collect();
         let text = format!("{{{inner}}}");
-        let mut place = FormatPlace { text: text.clone(), radix: None, precision: false, zeros: false };
+        let mut place = FormatPlace { text: text.clone(), radix: None, power: false, plus: false, precision: false, zeros: false, wide: false };
         if !inner.is_empty() {
             let Some(spec) = inner.strip_prefix(':') else {
                 return Err(format!("`{text}`: a place for a value is `{{}}`, or `{{:` and a format for the value, such as `{{:x}}` or `{{:.2}}`"));
@@ -399,12 +373,17 @@ pub fn format_places(f: &str) -> Result<Vec<FormatPlace>, String> {
             } else {
                 0
             };
+            if s.get(k) == Some(&'+') {
+                place.plus = true;
+                k += 1;
+            }
             if s.get(k) == Some(&'0') {
                 place.zeros = true;
                 k += 1;
             }
             let width = digits(&s, k);
             k += width;
+            place.wide = width > 0;
             let mut decimals = 0;
             if s.get(k) == Some(&'.') {
                 decimals = digits(&s, k + 1);
@@ -419,14 +398,14 @@ pub fn format_places(f: &str) -> Result<Vec<FormatPlace>, String> {
                 return Err(format!("`{text}`: a width and a number of decimals are of at most 18 digits"));
             }
             if let Some(&t) = s.get(k) {
-                if !matches!(t, 'x' | 'X' | 'b' | 'o') {
-                    return Err(format!("`{text}`: `{t}` is not a format; one is `x` or `X` (base 16), `b` (base 2) or `o` (base 8), after an alignment (`<`, `>`, `^`), `0`, a width and `.` with decimals"));
+                if !matches!(t, 'x' | 'X' | 'b' | 'o' | 'e') {
+                    return Err(format!("`{text}`: `{t}` is not a format; one is `x` or `X` (base 16), `b` (base 2), `o` (base 8) or `e` (a float with a power of ten), after an alignment (`<`, `>`, `^`), `+`, `0`, a width and `.` with decimals"));
                 }
-                place.radix = Some(t);
+                if t == 'e' { place.power = true } else { place.radix = Some(t) }
                 k += 1;
             }
             if k != s.len() {
-                return Err(format!("`{text}`: the format is `[[fill]align][0][width][.decimals][x|X|b|o]`"));
+                return Err(format!("`{text}`: the format is `[[fill]align][+][0][width][.decimals][x|X|b|o|e]`"));
             }
         }
         places.push(place);
@@ -435,19 +414,11 @@ pub fn format_places(f: &str) -> Result<Vec<FormatPlace>, String> {
     Ok(places)
 }
 
-const fn format_fn(name: &'static str, op: FormatFn, doc: &'static str) -> Def {
-    Def { name, module: Some("std.fmt"), op: Builtin::Format(op), args: Args::Declared, ret: Ret::Void, doc }
-}
-
 /// Every built-in.
 pub static TABLE: &[Def] = &[
     global("sizeof", Builtin::Sizeof, Args::Type, Ret::I64, "the size of a type in bytes"),
     global("alignof", Builtin::Alignof, Args::Type, Ret::I64, "the alignment of a type in bytes"),
     global("offsetof", Builtin::Offsetof, Args::TypeAndField, Ret::I64, "a struct field's offset in bytes, by name"),
-    format_fn("print", FormatFn::Print, "write a format to standard output, its places filled with the values after it"),
-    format_fn("println", FormatFn::Println, "`fmt.print` and a line end"),
-    format_fn("write", FormatFn::Write, "write a format into an `io.Writer`, its places filled with the values after it"),
-    format_fn("format", FormatFn::Format, "a format with its places filled, as a new string from an allocator"),
     global("type_info", Builtin::TypeInfo, Args::Type, Ret::Void, "a read-only description of a type, as a `*reflect.TypeInfo`"),
     global(
         "debug_build",
@@ -531,6 +502,12 @@ pub enum Instead {
     /// Its own body, but where a side of the table fills a register: that is turned about its diagonal by
     /// shuffles, which lowering makes.
     Turned,
+    /// Its own body, but where the numbers fill registers: those are halved by shuffles, which lowering makes, and
+    /// added in the body's order. Of one row, or of the products of two.
+    Joined,
+    /// Nothing at all when a program without `--debug`'s checks runs: what it gives is whatever the memory it
+    /// goes to held. Its own body for a number, when compiling and with the checks.
+    Unfilled,
 }
 
 /// What a function of `std.math` is of rows of floats.
@@ -601,7 +578,11 @@ pub fn instead_of(module: &str, name: &str) -> Option<Instead> {
             _ => None,
         };
     }
-    if module != "std.math" {
+    if module == "std.mem" && name == "unfilled" {
+        return Some(Instead::Unfilled);
+    }
+    // The comparisons, which `std.math` gives on.
+    if module == "std.cmp" && !matches!(name, "lt" | "le" | "gt" | "ge" | "eq" | "ne") || !matches!(module, "std.math" | "std.cmp") {
         return None;
     }
     let both: [(&str, &str, MathOp); 10] = [
@@ -644,6 +625,7 @@ pub fn instead_of(module: &str, name: &str) -> Option<Instead> {
         "sign" => Instead::OnRows(OnRows::Sign),
         "select" => Instead::OnRows(OnRows::Select),
         "transpose" => Instead::Turned,
+        "sum_row" | "dot_row" => Instead::Joined,
         "lt" => Instead::OnRows(OnRows::Compare(BinaryOp::Lt)),
         "le" => Instead::OnRows(OnRows::Compare(BinaryOp::Le)),
         "gt" => Instead::OnRows(OnRows::Compare(BinaryOp::Gt)),
@@ -702,6 +684,37 @@ mod tests {
             for b in &TABLE[i + 1..] {
                 assert!(!(a.name == b.name && a.module == b.module), "`{}` is in the table twice", a.name);
                 assert_ne!(a.op, b.op, "`{}` and `{}` are the same built-in", a.name, b.name);
+            }
+        }
+    }
+
+    /// A function of `std` that moves to another module, or takes another name, is no longer known here, and nothing
+    /// would say so: it is only slower.
+    #[test]
+    fn what_is_known_by_name_is_in_std() {
+        let std = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("std");
+        let declared = |module: &str| -> Vec<String> {
+            let file = std.join(module).with_extension("str");
+            let text = std::fs::read_to_string(&file).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
+            let name = |l: &str| Some(l.strip_prefix("up ").unwrap_or(l).strip_prefix("fn ")?.split(['(', '[']).next()?.trim().to_string());
+            text.lines().filter_map(name).collect()
+        };
+        let modules = ["bits", "map", "hash", "num", "mem", "math", "cmp"].map(|m| (m, declared(m)));
+        // Every name `instead_of` has, as it is written there.
+        let source = include_str!("builtins.rs");
+        let from = source.find("pub fn instead_of(").expect("it is here");
+        let written = &source[from..from + source[from..].find("\n}\n").expect("it ends")];
+        let mut names: Vec<&str> = written.split('"').skip(1).step_by(2).filter(|n| !n.starts_with("std.")).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert!(names.len() > 60, "{names:?}");
+        for name in names {
+            let there = modules.iter().any(|(m, fns)| instead_of(&format!("std.{m}"), name).is_some() && fns.iter().any(|f| f == name));
+            assert!(there, "`{name}` is known by its name, and no module of `std` has it where it is looked for");
+        }
+        for def in TABLE {
+            if let Some(module) = def.module {
+                assert!(declared(&module["std.".len()..]).iter().any(|f| f == def.name), "`{module}` has no `{}`", def.name);
             }
         }
     }

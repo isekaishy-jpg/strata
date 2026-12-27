@@ -322,6 +322,20 @@ pub(crate) fn gives(types: &TypeTable, ty: &Ty) -> Option<Gives> {
     Some(g)
 }
 
+/// How each half of a 16-byte value given in two registers is read and written. A half that is one number and room
+/// left over goes as that number: a `?i64` whose byte was just written, read as eight bytes, would be waited for.
+pub(crate) fn halves(types: &TypeTable, ty: &Ty) -> [(IrTy, MemSize); 2] {
+    let mut parts = Vec::new();
+    let known = take_apart(types, ty, 0, &mut parts).is_some();
+    [0, 8].map(|at| {
+        let mut here = parts.iter().filter(|p| (at..at + 8).contains(&p.off));
+        match (here.next(), here.next()) {
+            (Some(p), None) if known && p.off == at && !p.shared && mem_size_bytes(p.size) <= 8 => (type_of(p.size), p.size),
+            _ => (IrTy::I64, MemSize::B8),
+        }
+    })
+}
+
 fn take_apart(types: &TypeTable, ty: &Ty, off: usize, out: &mut Vec<Part>) -> Option<()> {
     if out.len() > 4 || off > 32 {
         return None;

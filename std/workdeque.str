@@ -1,7 +1,7 @@
 //! A work-stealing deque (Chase and Lev, in the form of Lê, Pop, Cohen and Zappa Nardelli, 2013,
 //! for weak memory): one thread, the owner, pushes and pops work at the bottom; any thread steals
-//! from the top. Each item is a 64-bit value (an index, a handle, an address held as an integer),
-//! read and written atomically, so a thief reading an item never races the owner writing one.
+//! from the top. An item is a whole number or a pointer, read and written atomically, so that a thief reading one
+//! never races the owner writing it.
 //!
 //! The buffer is a ring of a power-of-two size that doubles when full; a grown-out buffer is kept
 //! until the deque is freed, since a thief may still be reading it. `push` and `pop` are the
@@ -17,74 +17,78 @@ test use std.sync
 test use std.vec
 
 // One ring of items: its size (a power of two) and the next ring grown out, to free at the end.
-type Ring = {
+type Ring[T] = {
     cap: i64,
-    items: ^u64,
+    items: ^T,
     older: u64,
 }
 
 /// What a steal found: nothing, a race lost for the last item, or an item.
-up type Steal =
+up type Steal[T] =
     | Empty
     | Lost
-    | Took(u64)
+    | Took(T)
 
-/// A work-stealing deque of 64-bit items. Share it by address.
-up type WorkDeque = {
+/// A work-stealing deque. Share it by address.
+up type WorkDeque[T] = {
     alloc: mem.Allocator,
+    // The ring in use, as an address (`*Ring[T]`).
+    ring: u64,
+    // Thieves write `top` and the owner `bottom`: each has a cache line to itself.
+    pad_a: [6]i64 = [0; 6],
     top: i64 = 0,
+    pad_b: [7]i64 = [0; 7],
     bottom: i64 = 0,
-    // The ring in use, as an address (`*Ring`).
-    ring: u64 = 0,
+    pad_c: [7]i64 = [0; 7],
 }
 
-fn ring_new(alloc: mem.Allocator, cap: i64, older: u64) -> *Ring {
-    let r = mem.create[Ring](alloc)
+fn ring_new[T](alloc: mem.Allocator, cap: i64, older: u64) -> *Ring[T] {
+    let r = mem.create[Ring[T]](alloc)
     r.cap = cap
-    r.items = mem.alloc_array[u64](alloc, cap)
+    r.items = mem.alloc_array[T](alloc, cap)
     r.older = older
     return r
 }
 
-fn Ring.get(r: *Ring, i: i64) -> u64 {
+fn Ring.get[T](r: *Ring[T], i: i64) -> T {
     return atomic.load(&r.items[i & r.cap - 1], atomic.Order.Relaxed)
 }
 
-fn Ring.put(r: *Ring, i: i64, v: u64) {
+fn Ring.put[T](r: *Ring[T], i: i64, v: T) {
     atomic.store(&r.items[i & r.cap - 1], v, atomic.Order.Relaxed)
 }
 
 /// An empty deque with room for `cap` items before it first grows (rounded up to a power of two,
 /// at least 8), its memory from `alloc`.
-up fn WorkDeque.new(alloc: mem.Allocator, cap: i64) -> WorkDeque {
+up fn WorkDeque.new[T](alloc: mem.Allocator, cap: i64) -> WorkDeque[T] {
     var n: i64 = 8
     loop n < cap {
         n *= 2
     }
-    return WorkDeque { alloc: alloc, ring: ring_new(alloc, n, 0) as u64 }
+    return WorkDeque[T] { alloc: alloc, ring: ring_new[T](alloc, n, 0) as u64 }
 }
 
 /// Free the deque and every ring it has had. No thread may use it after.
-up fn WorkDeque.free(d: *WorkDeque) {
+up fn WorkDeque.free[T](d: *WorkDeque[T]) {
     var r = d.ring
     loop r != 0 {
-        let ring = r as *Ring
+        let ring = r as *Ring[T]
         r = ring.older
-        mem.free_array[u64](d.alloc, ring.items, ring.cap)
-        mem.destroy[Ring](d.alloc, ring)
+        mem.free_array[T](d.alloc, ring.items, ring.cap)
+        mem.destroy[Ring[T]](d.alloc, ring)
     }
     d.ring = 0
 }
 
 /// How many items it holds, as seen now: other threads may change it at once.
-up fn WorkDeque.len(d: *WorkDeque) -> i64 {
+up fn WorkDeque.len[T](d: *WorkDeque[T]) -> i64 {
     let n = atomic.load(&d.bottom, atomic.Order.Relaxed) - atomic.load(&d.top, atomic.Order.Relaxed)
     return if n < 0 { 0 } else { n }
 }
 
 // A ring twice the size, with the items from `t` to `b`, published for thieves.
-fn WorkDeque.grow(d: *WorkDeque, old: *Ring, t: i64, b: i64) -> *Ring {
-    let r = ring_new(d.alloc, old.cap * 2, old as u64)
+fn WorkDeque.grow[T](d: *WorkDeque[T], old: *Ring[T], t: i64, b: i64) -> *Ring[T] {
+    let r = ring_new[T](d.alloc, old.cap * 2, old as u64)
     var i = t
     loop i < b {
         r.put(i, old.get(i))
@@ -95,10 +99,10 @@ fn WorkDeque.grow(d: *WorkDeque, old: *Ring, t: i64, b: i64) -> *Ring {
 }
 
 /// Add `v` at the bottom. The owner's alone.
-up fn WorkDeque.push(d: *WorkDeque, v: u64) {
+up fn WorkDeque.push[T](d: *WorkDeque[T], v: T) {
     let b = atomic.load(&d.bottom, atomic.Order.Relaxed)
     let t = atomic.load(&d.top, atomic.Order.Acquire)
-    var r = atomic.load(&d.ring, atomic.Order.Relaxed) as *Ring
+    var r = atomic.load(&d.ring, atomic.Order.Relaxed) as *Ring[T]
     if b - t > r.cap - 1 {
         r = d.grow(r, t, b)
     }
@@ -108,9 +112,9 @@ up fn WorkDeque.push(d: *WorkDeque, v: u64) {
 }
 
 /// Take the item at the bottom, the last pushed, or `null` when there is none. The owner's alone.
-up fn WorkDeque.pop(d: *WorkDeque) -> ?u64 {
+up fn WorkDeque.pop[T](d: *WorkDeque[T]) -> ?T {
     let b = atomic.load(&d.bottom, atomic.Order.Relaxed) - 1
-    let r = atomic.load(&d.ring, atomic.Order.Relaxed) as *Ring
+    let r = atomic.load(&d.ring, atomic.Order.Relaxed) as *Ring[T]
     atomic.store(&d.bottom, b, atomic.Order.Relaxed)
     atomic.fence(atomic.Order.SeqCst)
     let t = atomic.load(&d.top, atomic.Order.Relaxed)
@@ -133,14 +137,14 @@ up fn WorkDeque.pop(d: *WorkDeque) -> ?u64 {
 }
 
 /// Take the item at the top, the first pushed of those left. Any thread may.
-up fn WorkDeque.steal(d: *WorkDeque) -> Steal {
+up fn WorkDeque.steal[T](d: *WorkDeque[T]) -> Steal[T] {
     let t = atomic.load(&d.top, atomic.Order.Acquire)
     atomic.fence(atomic.Order.SeqCst)
     let b = atomic.load(&d.bottom, atomic.Order.Acquire)
     if t >= b {
         return Steal.Empty
     }
-    let r = atomic.load(&d.ring, atomic.Order.Acquire) as *Ring
+    let r = atomic.load(&d.ring, atomic.Order.Acquire) as *Ring[T]
     let v = r.get(t)
     if atomic.compare_exchange(&d.top, t, t + 1, atomic.Order.SeqCst) != t {
         return Steal.Lost
@@ -151,7 +155,7 @@ up fn WorkDeque.steal(d: *WorkDeque) -> Steal {
 // ---------------------------------------------------------------- tests
 
 test "the owner pops last in, first out; a thief steals first in, first out" {
-    var d = WorkDeque.new(&testing.alloc, 4)
+    var d = WorkDeque.new[u64](&testing.alloc, 4)
     defer d.free()
     loop i in 1..6 {
         d.push(i as u64)
@@ -182,7 +186,7 @@ test "the owner pops last in, first out; a thief steals first in, first out" {
 }
 
 test "it grows and keeps every item in order" {
-    var d = WorkDeque.new(&testing.alloc, 8)
+    var d = WorkDeque.new[u64](&testing.alloc, 8)
     defer d.free()
     loop i in 0..1000 {
         d.push(i as u64)
@@ -208,7 +212,7 @@ test "it grows and keeps every item in order" {
 // The shared state of the test below: the deque, how many items were made, and a count for each
 // item of how many times it was taken.
 type Work = {
-    d: WorkDeque,
+    d: WorkDeque[u64],
     n: i64,
     taken: ^u32,
     done: u32 = 0,
@@ -228,7 +232,7 @@ test "every item is taken once while two thieves steal and the owner pops" {
     // Small enough for rails to run in many thread orders, large enough to grow the ring.
     let n: i64 = 64
     let taken = mem.alloc_array[u32](&testing.alloc, n)
-    defer mem.free_array[u32](&testing.alloc, taken, n)
+    defer mem.free_array(&testing.alloc, taken, n)
     mem.zero_bytes(taken as ^u8, n * 4)
     var w = Work { d: WorkDeque.new(&testing.alloc, 8), n: n, taken: taken }
     defer w.d.free()

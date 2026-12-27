@@ -236,16 +236,6 @@ up fn Words.name(w: *Words, alloc: mem.Allocator) -> str ! Wrong {
     return ok(room[0..n] as str)
 }
 
-fn place(p: *u8, by: i64) -> *u8 { return (p as i64 + by) as *u8 }
-fn put_whole(p: *u8, size: i64, x: i64) {
-    match size {
-        1 => { p.* = (x & 0xFF) as u8 }
-        2 => { (p as *u16).* = (x & 0xFFFF) as u16 }
-        4 => { (p as *u32).* = (x & 0xFFFFFFFF) as u32 }
-        _ => { (p as *i64).* = x }
-    }
-}
-
 // Whether a choice's kind holds two records or more, and nothing else.
 fn several(v: *reflect.Variant) -> bool {
     loop k in 0..v.fields.len { if v.fields[k].info.kind != reflect.Kind.Record { return false } }
@@ -254,70 +244,66 @@ fn several(v: *reflect.Variant) -> bool {
 
 snode reading {
     // The fields of `of`, or of the records that a kind of a choice holds.
-    fn fields(w: *Words, p: *u8, of: *reflect.TypeInfo, kind: ?*reflect.Variant, alloc: mem.Allocator) -> void ! Wrong {
+    fn fields(w: *Words, a: reflect.Any, kind: ?*reflect.Variant, alloc: mem.Allocator) -> void ! Wrong {
         if !w.pass("{") { return err(w.wrong(w.look(), What.NotHere, null)) }
         loop !w.pass("}") {
             let word = w.next()
             var found = false
             loop r in 0..if kind != null { kind.fields.len } else { 1 } {
-                let (info, from) = if kind != null { (kind.fields[r].info, kind.fields[r].offset) } else { (of, 0) }
-                loop k in 0..info.fields.len {
-                    let f = &info.fields[k]
+                let part = if kind != null { a.field(&kind.fields[r]) } else { a }
+                loop k in 0..part.info.fields.len {
+                    let f = &part.info.fields[k]
                     if found || !same(f.name, word) { continue }
                     found = true
-                    try value(w, place(p, from + f.offset), f.info, alloc)
+                    try value(w, part.field(f), alloc)
                 }
             }
-            if !found { return err(w.wrong(word, if word.len > 0 { What.NoName } else { What.NotHere }, if kind != null { kind.fields[0].info } else { of })) }
+            if !found { return err(w.wrong(word, if word.len > 0 { What.NoName } else { What.NotHere }, if kind != null { kind.fields[0].info } else { a.info })) }
         }
         return ok()
     }
 
     // Reads into what is there already: what is not said stays.
-    fn value(w: *Words, p: *u8, of: *reflect.TypeInfo, alloc: mem.Allocator) -> void ! Wrong {
-        let word = w.look()
+    fn value(w: *Words, a: reflect.Any, alloc: mem.Allocator) -> void ! Wrong {
+        let (word, of) = (w.look(), a.info)
         if of == type_info(str) {
-            (p as *str).* = try w.name(alloc)
+            let _ = a.set_text(try w.name(alloc))
             return ok()
         }
         match of.kind {
             Bool => {
                 if word != "true" && word != "false" { return err(w.wrong(word, What.NotHere, null)) }
                 w.at += word.len
-                p.* = if word == "true" { 1 } else { 0 }
+                let _ = a.set_bool(word == "true")
             }
             Float => {
-                let x = try w.number()
-                if of.size == 4 { (p as *f32).* = x as f32 } else { (p as *f64).* = x }
+                let _ = a.set_float(try w.number())
             }
             Int | Uint => {
                 let x = try w.number()
-                let bits = of.size * 8 - (if of.kind == reflect.Kind.Int { 1 } else { 0 })
-                let most = math.exp2(math.min(bits, 63) as f64)
-                if x != math.floor(x) || !(x < most) || x < (if of.kind == reflect.Kind.Int { -most } else { 0.0 }) { return err(w.wrong(word, What.NoFit, null)) }
-                put_whole(p, of.size, x as i64)
+                if x != math.floor(x) || !(math.abs(x) < 9.0e18) || !a.set_int(x as i64) { return err(w.wrong(word, What.NoFit, null)) }
             }
-            Record => { return fields(w, p, of, null, alloc) }
+            Record => { return fields(w, a, null, alloc) }
             Array => {
-                let e = of.elem
-                if e == null || !w.pass("[") { return err(w.wrong(word, What.NotHere, null)) }
+                if !w.pass("[") { return err(w.wrong(word, What.NotHere, null)) }
                 var i = 0
                 loop !w.pass("]") {
-                    if i == of.len { return err(w.wrong(w.look(), What.NotHere, null)) }
-                    try value(w, place(p, i * e.size), e, alloc)
+                    let e = if i < of.len { a.element(i) } else { null }
+                    if e == null { return err(w.wrong(w.look(), What.NotHere, null)) }
+                    try value(w, e, alloc)
                     i += 1
                 }
             }
             Optional => {
-                let e = of.elem
-                if e == null || of.flag_at < 0 { return err(w.wrong(word, What.NotHere, null)) }
                 if w.pass("none") {
-                    place(p, of.flag_at).* = 0
+                    let _ = a.set_null()
                     return ok()
                 }
-                if place(p, of.flag_at).* == 0 { mem.zero_bytes(p as ^u8, e.size) }
-                try value(w, p, e, alloc)
-                place(p, of.flag_at).* = 1
+                let was = a.target() != null
+                let e = a.fill()
+                if e == null || of.flag_at < 0 { return err(w.wrong(word, What.NotHere, null)) }
+                if !was { e.start() }
+                try value(w, e, alloc)
             }
             Choice => {
                 var found = -1
@@ -326,13 +312,13 @@ snode reading {
                 w.at += word.len
                 let v = &of.variants[found]
                 // Another one than is there has nothing said before.
-                let now = reflect.Any { ptr: p, info: of }.variant()
+                let now = a.variant()
                 if now == null || now.tag != v.tag {
-                    mem.zero_bytes(p as ^u8, of.size)
-                    put_whole(p, of.tag_size, v.tag)
+                    let _ = a.set_variant(v)
+                    loop k in 0..v.fields.len { a.field(&v.fields[k]).start() }
                 }
-                if several(v) { return fields(w, p, of, v, alloc) }
-                loop k in 0..v.fields.len { try value(w, place(p, v.fields[k].offset), v.fields[k].info, alloc) }
+                if several(v) { return fields(w, a, v, alloc) }
+                loop k in 0..v.fields.len { try value(w, a.field(&v.fields[k]), alloc) }
             }
             _ => { return err(w.wrong(word, What.NotHere, of)) }
         }
@@ -342,7 +328,7 @@ snode reading {
 
 /// Reads the fields of a record, `{ ... }`, into `into`: what is not said stays as it is. Texts in it come from
 /// `alloc`.
-up fn read_into[T](w: *Words, into: *T, alloc: mem.Allocator) -> void ! Wrong { return value(w, into as *u8, type_info(T), alloc) }
+up fn read_into[T](w: *Words, into: *T, alloc: mem.Allocator) -> void ! Wrong { return value(w, reflect.of(into), alloc) }
 
 /// Reads a choice: its name, and what it holds. `all` has one of each kind, from which it begins.
 up fn read[T](w: *Words, all: []T, alloc: mem.Allocator) -> T ! Wrong {
@@ -351,7 +337,7 @@ up fn read[T](w: *Words, all: []T, alloc: mem.Allocator) -> T ! Wrong {
         let v = reflect.of(&all[k]).variant()
         if v == null || !same(v.name, word) { continue }
         var x = all[k]
-        try value(w, (&x) as *u8, of, alloc)
+        try value(w, reflect.of(&x), alloc)
         return ok(x)
     }
     return err(w.wrong(word, if word.len > 0 { What.NoName } else { What.NotHere }, of))

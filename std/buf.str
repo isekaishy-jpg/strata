@@ -1,7 +1,8 @@
 //! Growable contiguous streaming byte buffer (`ByteBuf`) for network & IPC framing.
-//! Automatically compacts consumed prefix space before growing, keeping `peek()`
+//! Automatically compacts consumed prefix space before growing, keeping `slice()`
 //! a zero-copy contiguous `[]u8` slice ready for protocol parsers.
 
+use std.io
 use std.mem
 test use std.testing
 
@@ -18,17 +19,22 @@ up type ByteBuf = {
     scanned: i64 = 0,
 }
 
-/// A new `ByteBuf` with at least `initial_cap` bytes (minimum 64), from `alloc`, which must
-/// outlive it.
-up fn ByteBuf.new(alloc: mem.Allocator, initial_cap: i64) -> ByteBuf {
-    let cap = if initial_cap < 64 { 64 } else { initial_cap }
-    return ByteBuf { ptr: mem.alloc_array[u8](alloc, cap), head: 0, tail: 0, cap: cap, alloc: alloc }
+/// An empty one with room for `initial_cap` bytes before it grows, from `alloc`, which must outlive it.
+up fn ByteBuf.with_capacity(alloc: mem.Allocator, initial_cap: i64) -> ByteBuf {
+    let cap = if initial_cap < 0 { 0 } else { initial_cap }
+    let ptr = if cap == 0 { 1 as ^u8 } else { mem.alloc_array(alloc, cap) }
+    return ByteBuf { ptr: ptr, head: 0, tail: 0, cap: cap, alloc: alloc }
+}
+
+/// An empty one, whose memory comes from `alloc` with the first byte.
+up fn ByteBuf.new(alloc: mem.Allocator) -> ByteBuf {
+    return ByteBuf.with_capacity(alloc, 0)
 }
 
 /// Give the memory owned by `b` back to its allocator. The buffer may be used again.
 up fn ByteBuf.free(b: *ByteBuf) {
     if b.cap > 0 {
-        mem.free_array[u8](b.alloc, b.ptr, b.cap)
+        mem.free_array(b.alloc, b.ptr, b.cap)
         // No room now: the pointer is only aligned, and never read.
         b.ptr = 1 as ^u8
         b.head = 0
@@ -45,16 +51,18 @@ up fn ByteBuf.clear(b: *ByteBuf) {
     b.scanned = 0
 }
 
+/// How many bytes are there to be read.
 up fn ByteBuf.len(b: *ByteBuf) -> i64 {
     return b.tail - b.head
 }
 
+/// Whether there is nothing to be read.
 up fn ByteBuf.is_empty(b: *ByteBuf) -> bool {
     return b.tail <= b.head
 }
 
 /// Return a zero-copy contiguous view of all currently readable bytes.
-up fn ByteBuf.peek(b: *ByteBuf) -> []u8 {
+up fn ByteBuf.slice(b: *ByteBuf) -> []u8 {
     let n = b.tail - b.head
     if n <= 0 {
         return b.ptr[0..0]
@@ -63,8 +71,8 @@ up fn ByteBuf.peek(b: *ByteBuf) -> []u8 {
 }
 
 /// Return a zero-copy `str` view of all currently readable bytes.
-up fn ByteBuf.peek_str(b: *ByteBuf) -> str {
-    let s = b.peek()
+up fn ByteBuf.as_str(b: *ByteBuf) -> str {
+    let s = b.slice()
     return s.ptr[0..s.len] as str
 }
 
@@ -90,7 +98,7 @@ fn buf_reserve(b: *ByteBuf, extra: i64) {
         mem.move_bytes(new_ptr, ^b.ptr[b.head], live)
     }
     if b.cap > 0 {
-        mem.free_array[u8](b.alloc, b.ptr, b.cap)
+        mem.free_array(b.alloc, b.ptr, b.cap)
     }
     b.ptr = new_ptr
     b.head = 0
@@ -98,38 +106,39 @@ fn buf_reserve(b: *ByteBuf, extra: i64) {
     b.cap = new_cap
 }
 
-/// Append raw bytes `data` to the back of `b`.
-up fn ByteBuf.write(b: *ByteBuf, data: []u8) {
-    if data.len <= 0 {
-        return
-    }
-    // `data` may be a view of this buffer (`b.write(b.peek())`). Making room moves the held
-    // bytes, and may give their block back, so such a view is found again from where it lay
-    // among them.
+// Room for `data`, which may be a view of this buffer (`b.write_some(b.slice())`): where it is then. Making room moves
+// the held bytes, and may give their block back, so such a view is found again from where it lay among them.
+fn room_for(b: *ByteBuf, data: []u8) -> ^u8 {
     let base = b.ptr as u64
     let at = data.ptr as u64
     let inside = b.cap > 0 && at >= base && at < base + (b.cap as u64)
     let from_head = (at -% base) as i64 - b.head
     buf_reserve(b, data.len)
-    let src = if inside { ^b.ptr[b.head + from_head] } else { data.ptr }
-    mem.copy_bytes(^b.ptr[b.tail], src, data.len)
-    b.tail += data.len
+    return if inside { ^b.ptr[b.head + from_head] } else { data.ptr }
 }
 
-/// Append string `s` to the back of `b`, giving the bytes written: the `write_str` an
-/// `io.Writer` asks for, so a `ByteBuf` is a `Writer`.
+/// Append `data` to the back of `b`, all of it: how many bytes that was, as an `io.Writer` says it.
 up fn ByteBuf.write_some(b: *ByteBuf, data: []u8) -> i64 {
-    b.write(data)
+    if data.len <= 0 {
+        return 0
+    }
+    var src = data.ptr
+    if data.len > b.cap - b.tail { src = room_for(b, data) }
+    mem.copy_bytes(^b.ptr[b.tail], src, data.len)
+    b.tail += data.len
     return data.len
 }
 
+/// The bytes of `s`, as `write_some`; gives how many.
 up fn ByteBuf.write_str(b: *ByteBuf, s: str) -> i64 {
     return b.write_some(^s[..])
 }
 
 /// Append a single byte to the back of `b`.
 up fn ByteBuf.write_byte(b: *ByteBuf, byte: u8) {
-    buf_reserve(b, 1)
+    if b.tail >= b.cap {
+        buf_reserve(b, 1)
+    }
     b.ptr[b.tail] = byte
     b.tail += 1
 }
@@ -151,21 +160,21 @@ up fn ByteBuf.consume(b: *ByteBuf, n: i64) {
 
 /// Read up to `dst.len` bytes from the front of `b` into `dst`, consuming them.
 /// Returns the number of bytes actually read.
-up fn ByteBuf.read(b: *ByteBuf, dst: []u8) -> i64 {
+up fn ByteBuf.read_some(b: *ByteBuf, dst: []u8) -> i64 ! io.IoErr {
     let live = b.tail - b.head
     if live <= 0 || dst.len <= 0 {
-        return 0
+        return ok(0)
     }
     let take = if dst.len < live { dst.len } else { live }
     mem.copy_bytes(dst.ptr, ^b.ptr[b.head], take)
     b.consume(take)
-    return take
+    return ok(take)
 }
 
 /// If a complete `\n`-terminated line is buffered, copy it (without trailing `\r\n` or `\n`)
 /// into `arena`, consume it from `b`, and return it; null when no whole line is buffered yet.
 up fn ByteBuf.read_line(b: *ByteBuf, arena: mem.Allocator) -> ?str {
-    let view = b.peek()
+    let view = b.slice()
     // What an earlier call looked through holds no line end: a line that arrives in pieces is
     // looked through once, not once for every piece.
     var i: i64 = b.scanned
@@ -197,21 +206,21 @@ test "buf" {
     var arena = mem.Arena.pages(8192)
     defer arena.destroy()
 
-    var b = ByteBuf.new(&testing.alloc, 64)
+    var b = ByteBuf.with_capacity(&testing.alloc, 64)
     defer b.free()
     assert(b.is_empty() && b.len() == 0)
 
     // 1. Write, peek, partial read, consume
     b.write_str("hello world")
     assert(b.len() == 11)
-    assert(b.peek_str() == "hello world")
+    assert(b.as_str() == "hello world")
 
     var tmp: [5]u8 = [0, 0, 0, 0, 0]
-    let n = b.read(tmp[0..5])
+    let n = try b.read_some(tmp[0..5])
     assert(n == 5 && tmp[0..5].ptr[0..5] as str == "hello")
-    assert(b.peek_str() == " world")
+    assert(b.as_str() == " world")
     b.consume(1)
-    assert(b.peek_str() == "world")
+    assert(b.as_str() == "world")
 
     // 2. Streaming line framing (CRLF + LF + partial chunk)
     b.clear()
@@ -242,23 +251,23 @@ test "buf" {
 
 test "bug285 a byte buffer appends a view of itself" {
     // Growing: 60 bytes held in a block of 64, which is given back.
-    var b = ByteBuf.new(&testing.alloc, 64)
+    var b = ByteBuf.with_capacity(&testing.alloc, 64)
     defer b.free()
     loop i in 0..60 { b.write_byte((i + 1) as u8) }
-    b.write(b.peek())
+    b.write_some(b.slice())
     assert(b.len() == 120)
-    let all = b.peek()
+    let all = b.slice()
     loop i in 0..120 { assert(all[i] == ((i % 60) + 1) as u8) }
 
     // Moving down in place: 40 bytes held at the end of a block of 64, of which 30 are added.
-    var c = ByteBuf.new(&testing.alloc, 64)
+    var c = ByteBuf.with_capacity(&testing.alloc, 64)
     defer c.free()
     loop i in 0..60 { c.write_byte((i + 1) as u8) }
     c.consume(20)
-    let held = c.peek()
+    let held = c.slice()
     assert(c.write_str(held.ptr[10..40] as str) == 30)
     assert(c.len() == 70)
-    let got = c.peek()
+    let got = c.slice()
     loop i in 0..40 { assert(got[i] == (i + 21) as u8) }
     loop i in 0..30 { assert(got[40 + i] == (i + 31) as u8) }
 }
@@ -266,7 +275,7 @@ test "bug285 a byte buffer appends a view of itself" {
 test "bug296 a line that arrives in pieces is looked through once" {
     var arena = mem.Arena.pages(1 << 16)
     defer arena.destroy()
-    var b = ByteBuf.new(&testing.alloc, 64)
+    var b = ByteBuf.with_capacity(&testing.alloc, 64)
     defer b.free()
     // No line end yet, however often it is asked for: what was looked through is remembered.
     loop i in 0..50 {
@@ -280,7 +289,7 @@ test "bug296 a line that arrives in pieces is looked through once" {
     b.write_str("end\r\nnext")
     let line = b.read_line(&arena)
     assert(line != null && line.len == 403 && line[400..403] == "end")
-    assert(b.scanned == 0 && b.peek_str() == "next")
+    assert(b.scanned == 0 && b.as_str() == "next")
     assert(b.read_line(&arena) == null && b.scanned == 4)
     b.write_str("\none\ntwo\n")
     let a1 = b.read_line(&arena)

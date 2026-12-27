@@ -13,10 +13,14 @@ fn home() -> PathBuf {
 
 /// Run `SOURCE`'s tests under `strata-rails` with `args`: exit code, output, errors.
 fn rails(name: &str, args: &[&str]) -> (i32, String, String) {
+    rails_of(name, SOURCE, args)
+}
+
+fn rails_of(name: &str, source: &str, args: &[&str]) -> (i32, String, String) {
     let dir = std::env::temp_dir().join(format!("strata_rails_threads_{name}_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("t.str"), SOURCE).unwrap();
+    fs::write(dir.join("t.str"), source).unwrap();
     let out = Command::new(RAILS)
         .args(args)
         .arg("t.str")
@@ -39,8 +43,8 @@ const SOURCE: &str = "use std.sync\nuse std.atomic\n\n\
     fn publish_relaxed(p: *u8) -> u32 {\n    let s = p as *Shared\n    s.data = 42\n    atomic.store(&s.flag, 1 as u32, atomic.Order.Relaxed)\n    return 0\n}\n\n\
     fn publish_release(p: *u8) -> u32 {\n    let s = p as *Shared\n    s.data = 42\n    atomic.store(&s.flag, 1 as u32, atomic.Order.Release)\n    return 0\n}\n\n\
     test \"unlocked\" {\n    var s = Shared {}\n    let t1 = sync.spawn(bump, &s as *u8)\n    let t2 = sync.spawn(bump, &s as *u8)\n    t1.join()\n    t2.join()\n}\n\n\
-    test \"locked\" {\n    var s = Shared {}\n    s.m.init()\n    let t1 = sync.spawn(bump_locked, &s as *u8)\n    let t2 = sync.spawn(bump_locked, &s as *u8)\n    t1.join()\n    t2.join()\n    assert(s.count == 6)\n}\n\n\
-    test \"both orders\" {\n    var s = Shared {}\n    s.a.init()\n    s.b.init()\n    let t1 = sync.spawn(a_then_b, &s as *u8)\n    t1.join()\n    let t2 = sync.spawn(b_then_a, &s as *u8)\n    t2.join()\n}\n\n\
+    test \"locked\" {\n    var s = Shared {}\n    let t1 = sync.spawn(bump_locked, &s as *u8)\n    let t2 = sync.spawn(bump_locked, &s as *u8)\n    t1.join()\n    t2.join()\n    assert(s.count == 6)\n}\n\n\
+    test \"both orders\" {\n    var s = Shared {}\n    let t1 = sync.spawn(a_then_b, &s as *u8)\n    t1.join()\n    let t2 = sync.spawn(b_then_a, &s as *u8)\n    t2.join()\n}\n\n\
     test \"relaxed\" {\n    var s = Shared {}\n    let t = sync.spawn(publish_relaxed, &s as *u8)\n    loop atomic.load(&s.flag, atomic.Order.Relaxed) == 0 {\n        atomic.spin_hint()\n    }\n    assert(s.data == 42)\n    t.join()\n}\n\n\
     test \"acquire\" {\n    var s = Shared {}\n    let t = sync.spawn(publish_release, &s as *u8)\n    loop atomic.load(&s.flag, atomic.Order.Acquire) == 0 {\n        atomic.spin_hint()\n    }\n    assert(s.data == 42)\n    t.join()\n}\n";
 
@@ -85,7 +89,7 @@ fn std_sync_is_clean_in_every_order_tried() {
         .output()
         .unwrap();
     let err = String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n");
-    assert!(err.contains("rails threads: 8 tests: 8 clean, 0 with findings"), "{err}");
+    assert!(err.contains("rails threads: 11 tests: 11 clean, 0 with findings"), "{err}");
 }
 
 #[test]
@@ -107,4 +111,74 @@ fn a_program_that_one_order_stops_is_told_with_that_order() {
         assert!(err.contains("two came first") && err.contains("the program stopped itself, with exit code 1") && err.contains(order) && !err.contains("all clean"), "{err}");
     }
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// What `std.sync` does with no lock hands on what was written as its locks do, and hides no race beside it.
+const HANDED_ON: &str = r#"use std.atomic
+use std.sync
+type Box = { n: i64 = 0, sem: sync.Semaphore = sync.Semaphore {}, once: sync.Once = sync.Once {}, wg: sync.WaitGroup = sync.WaitGroup {}, got: i64 = 0 }
+fn take(b: *Box) -> u32 { b.sem.acquire() assert(b.n == 5) b.n = 6 b.wg.done() return 0 }
+test "a semaphore hands on what was written" {
+    var b = Box {}
+    b.wg.add(1)
+    let t = sync.spawn(take, &b)
+    b.n = 5
+    b.sem.release(1)
+    b.wg.wait()
+    assert(b.n == 6)
+    t.join()
+}
+fn peek(b: *Box) -> u32 { b.n = 5 b.sem.release(1) return 0 }
+test "try_acquire hands on what was written" {
+    var b = Box {}
+    let t = sync.spawn(peek, &b)
+    loop !b.sem.try_acquire() { atomic.spin_hint() }
+    b.n += 1
+    t.join()
+    assert(b.n == 6)
+}
+fn setup(b: *Box) -> u32 { if b.once.begin() { b.n = 7 b.once.finish() } assert(b.n == 7) return 0 }
+test "a once hands on what was written" {
+    var b = Box {}
+    let t = sync.spawn(setup, &b)
+    let u = sync.spawn(setup, &b)
+    t.join()
+    u.join()
+}
+fn racy(b: *Box) -> u32 { b.n = 5 b.wg.done() b.got = 1 return 0 }
+test "a race beside a wait group" {
+    var b = Box {}
+    b.wg.add(1)
+    let t = sync.spawn(racy, &b)
+    b.wg.wait()
+    assert(b.n == 5)
+    b.got = 2
+    t.join()
+}
+type Three = { b: sync.Barrier, n: [3]i64 = [0; 3], who: i64 = 0 }
+fn meet(t: *Three) -> u32 {
+    let me = atomic.fetch_add(&t.who, 1, atomic.Order.SeqCst)
+    t.n[me] = me + 1
+    let _ = t.b.wait()
+    assert(t.n[0] + t.n[1] + t.n[2] == 6)
+    return 0
+}
+test "a barrier hands on what was written" {
+    var t = Three { b: sync.Barrier.new(3) }
+    let a = sync.spawn(meet, &t)
+    let b = sync.spawn(meet, &t)
+    let _ = meet(&t)
+    a.join()
+    b.join()
+}
+"#;
+
+#[test]
+fn what_std_sync_does_without_a_lock_hands_on_what_was_written() {
+    let (_, _, err) = rails_of("handed_on", HANDED_ON, &["--threads", "--exact", "--test"]);
+    for name in ["a semaphore", "try_acquire", "a once", "a barrier"] {
+        assert!(err.contains(&format!("test \"{name} hands on what was written\" ... ok")), "{name}: {err}");
+    }
+    assert!(err.contains("test \"a race beside a wait group\" ... finding: the program races with thread 8"), "{err}");
+    assert!(err.contains("5 tests: 4 clean, 1 with findings, 0 failed on their own"), "{err}");
 }

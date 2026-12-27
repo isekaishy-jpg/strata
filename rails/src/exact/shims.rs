@@ -24,6 +24,16 @@ const LARGEST: u64 = 1 << 31;
 const INVALID: u64 = u64::MAX;
 const NO_ATTRIBUTES: u64 = 0xFFFF_FFFF;
 const UTF8: u64 = 65001;
+/// The sizes of a TIME_ZONE_INFORMATION and a DYNAMIC_TIME_ZONE_INFORMATION; where the latter has its key.
+const ZONE: usize = 172;
+const KEYED_ZONE: usize = 432;
+const ZONE_KEY: usize = 172;
+/// Where Windows keeps the rules of the time zones: the one part of the registry rails reads. They
+/// are Windows' and no user's, so a program that is isolated sees them too.
+const ZONES: &str = r"software\microsoft\windows nt\currentversion\time zones";
+/// `HKEY_LOCAL_MACHINE` and `KEY_READ`.
+const LOCAL_MACHINE: u64 = 0xFFFF_FFFF_8000_0002;
+const KEY_READ: u64 = 0x2_0019;
 
 /// The handles rails gives out that are fixed: the process heap and the standard streams.
 pub const HEAP: u64 = HANDLE_TAG | 0x10;
@@ -41,6 +51,8 @@ pub enum Handle {
     Semaphore,
     /// Whether it stays gone off once a wait has seen it (`CREATE_WAITABLE_TIMER_MANUAL_RESET`).
     Timer(bool),
+    /// A key of the registry open to read: Windows' own handle.
+    Key(isize),
 }
 
 /// Calls to the real Windows, for what only the machine knows: rails' own memory, never the
@@ -55,6 +67,15 @@ mod win {
         pub fn FileTimeToSystemTime(ft: *const u64, st: *mut u16) -> i32;
         pub fn SystemTimeToFileTime(st: *const u16, ft: *mut u64) -> i32;
         pub fn GlobalMemoryStatusEx(status: *mut u8) -> i32;
+        pub fn GetDynamicTimeZoneInformation(zone: *mut u8) -> u32;
+        pub fn GetTimeZoneInformationForYear(year: u16, zone: *const u8, out: *mut u8) -> i32;
+    }
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        pub fn EnumDynamicTimeZoneInformation(index: u32, zone: *mut u8) -> u32;
+        pub fn RegOpenKeyExW(root: isize, name: *const u16, options: u32, rights: u32, key: *mut isize) -> u32;
+        pub fn RegQueryValueExW(key: isize, name: *const u16, none: *const u32, kind: *mut u32, data: *mut u8, size: *mut u32) -> u32;
+        pub fn RegCloseKey(key: isize) -> u32;
     }
 }
 
@@ -90,7 +111,7 @@ impl Machine<'_> {
     }
 
     /// The UTF-16 text at `addr`, up to its NUL.
-    fn wide(&mut self, addr: u64) -> Result<String, Stop> {
+    pub(super) fn wide(&mut self, addr: u64) -> Result<String, Stop> {
         Ok(String::from_utf16_lossy(&self.units_at(addr)?))
     }
 
@@ -153,7 +174,7 @@ impl Machine<'_> {
         Ok(())
     }
 
-    fn put_u64(&mut self, at: u64, v: u64) -> Result<(), Stop> {
+    pub(super) fn put_u64(&mut self, at: u64, v: u64) -> Result<(), Stop> {
         if at != 0 {
             self.write_all(at, &v.to_le_bytes())?;
         }
@@ -178,6 +199,7 @@ impl Machine<'_> {
     pub(super) fn shim(&mut self, dll: &str, name: &str, args: &[(u64, u8)], dst: Option<VReg>) -> Result<Option<Option<u64>>, Stop> {
         match dll {
             "kernel32.dll" => {}
+            "advapi32.dll" => return self.zones(name, args),
             "ole32.dll" => return self.cotask(name, args),
             "shell32.dll" if name == "SHGetKnownFolderPath" => return self.known_folder(args),
             "bcryptprimitives.dll" if name == "ProcessPrng" => {
@@ -359,6 +381,33 @@ impl Machine<'_> {
                 self.write_all(arg(0), &bytes)?;
                 None
             }
+            // An isolated program is where the clocks are UTC's, as `GetLocalTime` has it.
+            "GetDynamicTimeZoneInformation" => {
+                let mut zone = [0; KEYED_ZONE];
+                let mut says = 0;
+                if self.host.isolate {
+                    for (i, b) in "UTC".bytes().enumerate() {
+                        zone[4 + 2 * i] = b;
+                        zone[ZONE_KEY + 2 * i] = b;
+                    }
+                } else {
+                    // SAFETY: `zone` has the bytes the call fills.
+                    says = unsafe { win::GetDynamicTimeZoneInformation(zone.as_mut_ptr()) };
+                }
+                self.write_all(arg(0), &zone)?;
+                Some(says as u64)
+            }
+            "GetTimeZoneInformationForYear" if arg(1) != 0 => {
+                let ask = self.read_in(arg(1), KEYED_ZONE)?;
+                let mut zone = [0; ZONE];
+                // SAFETY: both have the bytes the call reads and fills.
+                if unsafe { win::GetTimeZoneInformationForYear(arg(0) as u16, ask.as_ptr(), zone.as_mut_ptr()) } == 0 {
+                    self.fail_as_windows()
+                } else {
+                    self.write_all(arg(2), &zone)?;
+                    Some(1)
+                }
+            }
             "FileTimeToSystemTime" => {
                 let ft = self.mem.load_written(arg(0), 8)?;
                 let mut st = [0u16; 8];
@@ -390,6 +439,17 @@ impl Machine<'_> {
                     Some(v) => Some(if w { self.give_wide(arg(1), arg(2), &v)? } else { self.give_narrow(arg(1), arg(2), &v)? }),
                     None => self.fail(err::ENVVAR_NOT_FOUND, 0),
                 }
+            }
+            "GetEnvironmentStringsW" => {
+                let mut vars = self.host.vars.clone();
+                vars.sort_by_key(|(n, _)| n.to_uppercase());
+                // Each ends with a NUL, and the last with another.
+                let all: String = vars.iter().map(|(n, v)| format!("{n}={v}\0")).collect();
+                Some(self.give_new(Source::Environment, &all)?)
+            }
+            "FreeEnvironmentStringsW" => {
+                self.free(Source::Environment, arg(0))?;
+                Some(1)
             }
             "SetEnvironmentVariableW" => {
                 let key = self.wide(arg(0))?;
@@ -518,12 +578,13 @@ impl Machine<'_> {
             "CreateFileW" | "CreateFileA" => {
                 let path = if name.ends_with('W') { self.name_at(arg(0))? } else { self.narrow(arg(0))? };
                 let (access, share, disposition, flags) = (arg(1) as u32, arg(2) as u32, arg(4) as u32, arg(5) as u32);
-                // A folder opens only with FILE_FLAG_BACKUP_SEMANTICS, and one opened for overlapped
-                // reading or like another file is for what rails does not make; nor does an isolated file
-                // keep attributes, or go when it is closed.
+                // A folder opens only with FILE_FLAG_BACKUP_SEMANTICS, and is given only to be asked what it is
+                // (no access, `OPEN_EXISTING`). A file opened for overlapped reading or like another is for what
+                // rails does not make; nor does an isolated file keep attributes, or go when it is closed.
                 let there = self.host.about(&path, self.steps);
                 let lost = flags & 0x0400_0007 != 0 && self.host.isolate;
-                if flags & 0x4000_0000 != 0 || arg(6) != 0 || lost || flags & 0x0200_0000 != 0 && there.is_ok_and(|a| a.dir()) {
+                let asks = access == 0 && disposition == 3 && !self.host.isolate;
+                if flags & 0x4000_0000 != 0 || arg(6) != 0 || lost || flags & 0x0200_0000 != 0 && !asks && there.is_ok_and(|a| a.dir()) {
                     return Ok(None);
                 }
                 match self.host.open(&path, access, share, disposition, flags) {
@@ -635,6 +696,42 @@ impl Machine<'_> {
                 },
                 _ => self.fail(err::INVALID_HANDLE, 0),
             },
+            "GetFileInformationByHandle" => {
+                let told = match self.handles.get(&arg(0)) {
+                    Some(Handle::File(f)) => self.host.info(f, self.steps),
+                    _ => Err(err::INVALID_HANDLE),
+                };
+                self.told(arg(1), told)?
+            }
+            // FileAttributeTagInfo
+            "GetFileInformationByHandleEx" if arg(1) as u32 == 9 && arg(3) as u32 >= 8 => {
+                let told = match self.handles.get(&arg(0)) {
+                    Some(Handle::File(f)) => self.host.tag(f),
+                    _ => Err(err::INVALID_HANDLE),
+                };
+                self.told(arg(2), told)?
+            }
+            "DeviceIoControl" if arg(1) as u32 == super::host::LEADS && arg(7) == 0 => {
+                let led = match self.handles.get(&arg(0)) {
+                    Some(Handle::File(f)) => self.host.leads(f, arg(5) as u32 as usize),
+                    _ => Err(err::INVALID_HANDLE),
+                };
+                match led {
+                    Ok(bytes) => {
+                        self.write_all(arg(4), &bytes)?;
+                        self.put_u32(arg(6), bytes.len() as u64)?;
+                        Some(1)
+                    }
+                    Err(e) => self.fail(e, 0),
+                }
+            }
+            "CreateSymbolicLinkW" => {
+                let (at, to) = (self.name_at(arg(0))?, self.name_at(arg(1))?);
+                match self.host.link(&at, &to, arg(2) as u32) {
+                    Ok(()) => Some(1),
+                    Err(e) => self.fail(e, 0),
+                }
+            }
             "CloseHandle" => {
                 let h = arg(0);
                 if [STDIN, STDOUT, STDERR].contains(&h) {
@@ -781,6 +878,85 @@ impl Machine<'_> {
         Ok(Some(r))
     }
 
+    /// What Windows tells of an open file, into the words at `at`; or why not.
+    fn told<const N: usize>(&mut self, at: u64, words: Result<[u32; N], u32>) -> Result<Option<u64>, Stop> {
+        Ok(match words {
+            Ok(words) => {
+                self.write_all(at, &words.map(u32::to_le_bytes).concat())?;
+                Some(1)
+            }
+            Err(e) => self.fail(e, 0),
+        })
+    }
+
+    /// `text` and its NUL in a block of its own from `source`.
+    pub(super) fn give_new(&mut self, source: Source, text: &str) -> Result<u64, Stop> {
+        let units = text.encode_utf16().count() as u64 + 1;
+        let at = self.alloc(source, 2 * units, false)?;
+        self.give_wide(at, units, text)?;
+        Ok(at)
+    }
+
+    /// The time zones Windows knows (`advapi32.dll`), and their rules in its registry.
+    fn zones(&mut self, name: &str, args: &[(u64, u8)]) -> Result<Option<Option<u64>>, Stop> {
+        let arg = |i: usize| args.get(i).map_or(0, |a| a.0);
+        let told = match name {
+            "EnumDynamicTimeZoneInformation" => {
+                let mut zone = [0; KEYED_ZONE];
+                // SAFETY: `zone` has the bytes the call fills.
+                let says = unsafe { win::EnumDynamicTimeZoneInformation(arg(0) as u32, zone.as_mut_ptr()) };
+                if says == 0 {
+                    self.write_all(arg(1), &zone)?;
+                }
+                says
+            }
+            "RegOpenKeyExW" if arg(0) == LOCAL_MACHINE && arg(2) as u32 == 0 && arg(3) == KEY_READ => {
+                let mut path = self.units_at(arg(1))?;
+                let rest = String::from_utf16_lossy(&path).to_lowercase();
+                if rest.strip_prefix(ZONES).is_none_or(|r| !r.is_empty() && !r.starts_with('\\')) {
+                    return Ok(None);
+                }
+                path.push(0);
+                let mut key = 0;
+                // SAFETY: `path` ends with a NUL.
+                let says = unsafe { win::RegOpenKeyExW(LOCAL_MACHINE as isize, path.as_ptr(), 0, KEY_READ as u32, &mut key) };
+                if says == 0 {
+                    let h = self.new_handle(Handle::Key(key));
+                    self.put_u64(arg(4), h)?;
+                }
+                says
+            }
+            "RegQueryValueExW" => {
+                let Some(Handle::Key(key)) = self.handles.get(&arg(0)) else { return Ok(None) };
+                let key = *key;
+                let mut value = self.units_at(arg(1))?;
+                value.push(0);
+                let mut size = if arg(5) == 0 { 0 } else { u32::from_le_bytes(self.read_in(arg(5), 4)?.try_into().expect("four bytes were read")) };
+                let (mut kind, mut data) = (0, vec![0; size as usize]);
+                let into = if arg(4) == 0 { std::ptr::null_mut() } else { data.as_mut_ptr() };
+                // SAFETY: the key is open, the name ends with a NUL, and `data` has `size` bytes.
+                let says = unsafe { win::RegQueryValueExW(key, value.as_ptr(), std::ptr::null(), &mut kind, into, &mut size) };
+                if says == 0 && arg(4) != 0 {
+                    self.write_all(arg(4), &data[..size as usize])?;
+                }
+                // Told too where there was no room: how much there must be.
+                const MORE_DATA: u32 = 234;
+                if says == 0 || says == MORE_DATA {
+                    self.put_u32(arg(3), kind as u64)?;
+                    self.put_u32(arg(5), size as u64)?;
+                }
+                says
+            }
+            "RegCloseKey" => match self.handles.remove(&arg(0)) {
+                // SAFETY: rails opened it, and has not closed it.
+                Some(Handle::Key(key)) => unsafe { win::RegCloseKey(key) },
+                _ => return Err(Stop::Finding(format!("closes registry key {:#x}, which is not open: never opened, or closed already", arg(0)))),
+            },
+            _ => return Ok(None),
+        };
+        Ok(Some(Some(told as u64)))
+    }
+
     /// `SHGetKnownFolderPath`: one of the user's folders, in memory from CoTaskMemAlloc.
     fn known_folder(&mut self, args: &[(u64, u8)]) -> Result<Option<Option<u64>>, Stop> {
         let (id, flags, user, out) = (args[0].0, args[1].0 as u32, args[2].0, args[3].0);
@@ -793,9 +969,7 @@ impl Machine<'_> {
             // HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)
             return Ok(Some(Some(0x8007_0002)));
         };
-        let units = path.encode_utf16().count() as u64 + 1;
-        let at = self.alloc(Source::CoTask, 2 * units, false)?;
-        self.give_wide(at, units, &path)?;
+        let at = self.give_new(Source::CoTask, &path)?;
         self.put_u64(out, at)?;
         Ok(Some(Some(0)))
     }
@@ -944,6 +1118,7 @@ impl Machine<'_> {
         let (name, about) = e;
         let mut data = vec![0u8; if wide { 592 } else { 320 }];
         data[0..36].copy_from_slice(&about_bytes(about));
+        data[36..40].copy_from_slice(&about.tag.to_le_bytes());
         if wide {
             for (i, u) in name.encode_utf16().take(259).enumerate() {
                 data[44 + 2 * i..46 + 2 * i].copy_from_slice(&u.to_le_bytes());

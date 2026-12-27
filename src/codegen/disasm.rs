@@ -397,7 +397,7 @@ fn decode_one(
                 (true, true) => "qword ptr ",
                 (true, false) => "dword ptr ",
             };
-            return (format!("{mnem} {width}{rm_str}, {imm}"), pos, None);
+            return (format!("{prefix}{mnem} {width}{rm_str}, {imm}"), pos, None);
         }
         0x69 | 0x6B => {
             let (reg, rm_str, next, _) = decode_modrm(code, rex_x, pos, rex_r, rex_b, rex_w, false, false);

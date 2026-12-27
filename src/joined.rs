@@ -608,6 +608,7 @@ pub(crate) fn drop_cuts(f: &mut IrFn) {
             Instr::Math { op, .. } if op.asks() => 1,
             Instr::Select { yes, no, .. } => of(yes).max(of(no)),
             Instr::BinOp { op, .. } if crate::choices::is_comparison(op) => 1,
+            Instr::BinOp { op: BinaryOp::Rotl32 | BinaryOp::Rotr32, .. } => 32,
             Instr::BinOp { op, lhs, rhs, ty: IrTy::I64, .. } => match op {
                 BinaryOp::BitAnd => of(lhs).min(of(rhs)),
                 BinaryOp::BitOr | BinaryOp::BitXor => of(lhs).max(of(rhs)),
@@ -619,6 +620,84 @@ pub(crate) fn drop_cuts(f: &mut IrFn) {
         };
     }
     if any {
+        crate::opt::forward_copies(f, &defs);
+        crate::opt::dce_fn(f);
+    }
+}
+
+/// Take out what cuts a number whose high bits nobody reads. In a sum of 32-bit numbers each addition is cut
+/// and only the last cut is seen, since what is above bit 31 never comes down: neither in a sum, a difference
+/// or a product, nor bit by bit, nor in what is stored in four bytes, turned round as 32 bits, or cut again.
+/// So it goes backwards from who reads, also round a loop; `drop_cuts` asks what a number holds already.
+pub(crate) fn drop_unread_cuts(f: &mut IrFn) {
+    if !f.blocks.iter().flat_map(|b| &b.instrs).any(|i| matches!(i, Instr::Trunc { .. })) {
+        return;
+    }
+    // How many of its low bits somebody reads. It only grows, from none, until nothing asks for more.
+    let mut read: Vec<u32> = vec![0; f.vreg_types.len()];
+    for b in &f.blocks {
+        match &b.term {
+            Terminator::None | Terminator::Jump(_) | Terminator::Ret(None) => {}
+            Terminator::Branch { cond: v, .. } | Terminator::Ret(Some((v, _))) | Terminator::Switch { val: v, .. } => read[*v] = 64,
+            Terminator::TailCall { target, args } => {
+                args.iter().for_each(|a| read[a.0] = 64);
+                if let crate::ir::TailTarget::Indirect(v) = target {
+                    read[*v] = 64;
+                }
+            }
+        }
+    }
+    loop {
+        let mut more = false;
+        for ins in f.blocks.iter().rev().flat_map(|b| b.instrs.iter().rev()) {
+            let of = instr_def_any(ins).map_or(64, |d| read[d]);
+            let mut ask = |v: VReg, bits: u32| {
+                if read[v] < bits {
+                    read[v] = bits;
+                    more = true;
+                }
+            };
+            match *ins {
+                Instr::Store { addr, val, size } => {
+                    ask(addr, 64);
+                    ask(val, mem_size_bytes(size) as u32 * 8);
+                }
+                Instr::Trunc { src, size, .. } => ask(src, of.min(mem_size_bytes(size) as u32 * 8)),
+                Instr::Copy { src, .. } | Instr::AddImm { src, .. } | Instr::MulImm { src, .. } => ask(src, of),
+                Instr::ShlImm { src, shift, .. } => ask(src, of.saturating_sub(shift as u32)),
+                Instr::ShrImm { src, shift, .. } if of > 0 => ask(src, (of + shift as u32).min(64)),
+                Instr::ShrImm { .. } => {}
+                Instr::UnOp { op: UnaryOp::BitNot | UnaryOp::Neg, src, ty: IrTy::I64, .. } => ask(src, of),
+                Instr::BinOp { op: BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor, lhs, rhs, ty: IrTy::I64, .. } => {
+                    ask(lhs, of);
+                    ask(rhs, of);
+                }
+                Instr::BinOp { op: BinaryOp::Shl, lhs, rhs, ty: IrTy::I64, .. } => {
+                    ask(lhs, of);
+                    ask(rhs, 64);
+                }
+                Instr::BinOp { op: BinaryOp::Rotl32 | BinaryOp::Rotr32, lhs, rhs, .. } => {
+                    ask(lhs, 32);
+                    ask(rhs, 64);
+                }
+                _ => for_each_use(ins, |v| ask(v, 64)),
+            }
+        }
+        if !more {
+            break;
+        }
+    }
+    let mut any = false;
+    for ins in f.blocks.iter_mut().flat_map(|b| &mut b.instrs) {
+        if let Instr::Trunc { dst, src, size, .. } = *ins
+            && read[dst] <= mem_size_bytes(size) as u32 * 8
+        {
+            *ins = Instr::Copy { dst, src };
+            any = true;
+        }
+    }
+    if any {
+        let defs = count_defs(f);
         crate::opt::forward_copies(f, &defs);
         crate::opt::dce_fn(f);
     }

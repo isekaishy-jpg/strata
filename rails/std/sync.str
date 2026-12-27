@@ -3,8 +3,6 @@
 //! variables. Each starts as its zero value (`Mutex {}`), holds no handle and needs no freeing; none
 //! may be moved once a thread uses it.
 
-test use std.atomic
-test use std.time
 
 // RAILS' COPY, for its `native` check (REFERENCE.md §12; M327): built in place of `std.sync` when
 // rails runs a program for real. A `Mutex`, an `RwLock` and a `Once` know their owner, and a thread
@@ -18,20 +16,9 @@ test use std.time
 use std.atomic
 use std.mem
 use std.trace
+use std.utf8
 use std.win32
-test use std.testing
 
-extern "kernel32.dll" fn CreateThread(
-    sec_attrs: ?*u8,
-    stack_size: u64,
-    start_addr: ?*u8,
-    param: ?*u8,
-    creation_flags: u32,
-    thread_id: ?*u32,
-) -> ?*u8
-extern "kernel32.dll" fn WaitForSingleObject(handle: ?*u8, ms: u32) -> u32
-extern "kernel32.dll" fn CloseHandle(handle: ?*u8) -> i32
-extern "kernel32.dll" fn InitializeSRWLock(srw: ?*u8)
 extern "kernel32.dll" fn AcquireSRWLockExclusive(srw: ?*u8)
 extern "kernel32.dll" fn ReleaseSRWLockExclusive(srw: ?*u8)
 extern "kernel32.dll" fn TryAcquireSRWLockExclusive(srw: ?*u8) -> u8
@@ -43,19 +30,23 @@ extern "kernel32.dll" fn InitOnceComplete(once: ?*u8, flags: u32, context: ?*u8)
 extern "kernel32.dll" fn SleepConditionVariableSRW(cv: ?*u8, srw: ?*u8, ms: u32, flags: u32) -> i32
 extern "kernel32.dll" fn WakeConditionVariable(cv: ?*u8)
 extern "kernel32.dll" fn WakeAllConditionVariable(cv: ?*u8)
-extern "kernel32.dll" fn GetCurrentThreadId() -> u32
 extern "kernel32.dll" fn GetThreadId(thread: ?*u8) -> u32
-extern "kernel32.dll" fn GetTickCount64() -> u64
+extern "kernel32.dll" fn GetCurrentThread() -> ?*u8
+extern "kernel32.dll" fn SetThreadDescription(thread: ?*u8, name: ?^u16) -> i32
+extern "kernel32.dll" fn GetThreadDescription(thread: ?*u8, name: *?^u16) -> i32
 
 let INFINITE: u32 = 0xFFFFFFFF
 // What WaitForSingleObject gives when the thread has ended.
 let WAIT_OBJECT_0: u32 = 0
 
+/// A thread started here, to be `join`ed.
 up type Thread = {
     // Null when the thread could not be started.
     handle: ?*u8,
 }
 
+/// A lock one thread holds at a time, 8 bytes; its zero value is ready to use, and it needs no freeing. A thread
+/// that locks it again while holding it waits for ever. Never move one in use.
 up type Mutex = {
     srw: ?*u8 = null,
     // Rails native: the thread that holds it (0: none), and its number among the program's locks, given
@@ -241,13 +232,13 @@ extern fn rails_thread_start(p: *u8) -> u32 {
 fn rails_start(entry: fn(*u8) -> u32, arg: *u8, stack: u64, flags: u32) -> Thread {
     let id = mem.rails_race_spawn()
     if id >= 64 {
-        return Thread { handle: rails_opened(CreateThread(null, stack, entry as *u8, arg, flags, null)) }
+        return Thread { handle: rails_opened(win32.CreateThread(null, stack, entry as *u8, arg, flags, null)) }
     }
     let s = &starts[id as i64]
     s.entry = (entry as *u8) as u64
     s.arg = arg as u64
     s.id = id
-    let h = rails_opened(CreateThread(null, stack, rails_thread_start as *u8, s as *u8, flags, null))
+    let h = rails_opened(win32.CreateThread(null, stack, rails_thread_start as *u8, s as *u8, flags, null))
     mem.rails_race_spawned(h as u64, id)
     return Thread { handle: h }
 }
@@ -271,28 +262,34 @@ up fn spawn_with_stack[T](entry: fn(*T) -> u32, arg: *T, stack_bytes: u64) -> Th
     return rails_start((entry as *u8) as fn(*u8) -> u32, arg as *u8, stack_bytes, STACK_SIZE_PARAM_IS_A_RESERVATION)
 }
 
+/// Wait until it has ended, and end the use of it: once for each thread. One that could not be started has ended.
 up fn Thread.join(t: Thread) {
     if t.handle != null {
-        if WaitForSingleObject(t.handle, INFINITE) == 0xFFFFFFFF {
+        if win32.WaitForSingleObject(t.handle, INFINITE) == 0xFFFFFFFF {
             rails_stop("waits for a thread whose handle was closed (joined before?)")
         }
         mem.rails_race_joined(t.handle as u64)
-        if CloseHandle(t.handle) == 0 {
+        if win32.CloseHandle(t.handle) == 0 {
             rails_stop("closes a thread's handle that was closed before")
         }
         mem.rails_shut()
     }
 }
 
-/// Wait up to `ms` milliseconds for the thread to end: true if it did, and it is then joined;
+// A limit as Windows takes one, whose largest number is "for ever": below 0 is 0, and past 49 days is 49 days.
+fn within(limit_ms: i64) -> u32 {
+    return if limit_ms <= 0 { 0 } else if limit_ms >= INFINITE as i64 { INFINITE - 1 } else { limit_ms as u32 }
+}
+
+/// Wait up to `limit_ms` milliseconds for the thread to end: true if it did, and it is then joined;
 /// false if it is still running, and it may be waited for again. A thread that could not be
 /// started has ended.
-up fn Thread.join_ms(t: *Thread, ms: u32) -> bool {
+up fn Thread.join_within(t: *Thread, limit_ms: i64) -> bool {
     let h = t.handle
     if h == null { return true }
-    if WaitForSingleObject(h, ms) != WAIT_OBJECT_0 { return false }
+    if win32.WaitForSingleObject(h, within(limit_ms)) != WAIT_OBJECT_0 { return false }
     mem.rails_race_joined(h as u64)
-    if CloseHandle(h) != 0 {
+    if win32.CloseHandle(h) != 0 {
         mem.rails_shut()
     }
     t.handle = null
@@ -300,7 +297,7 @@ up fn Thread.join_ms(t: *Thread, ms: u32) -> bool {
 }
 
 /// The thread's id, as Windows numbers threads (`thread_id()` gives the running thread's), or 0
-/// for a thread that could not be started or that `join_ms` has joined. `join` takes the thread
+/// for a thread that could not be started or that `join_within` has joined. `join` takes the thread
 /// by value: the `Thread` it was called on is not to be used after.
 up fn Thread.id(t: *Thread) -> u32 {
     let h = t.handle
@@ -310,17 +307,32 @@ up fn Thread.id(t: *Thread) -> u32 {
 
 /// The id of the thread running it.
 up fn thread_id() -> u32 {
-    return GetCurrentThreadId()
+    return win32.GetCurrentThreadId()
 }
 
-up fn Mutex.init(m: *Mutex) {
-    InitializeSRWLock((&m.srw) as *u8)
-    m.owner = 0
-    m.id = 0
+/// Name the running thread, as debuggers and profilers show it: true if it was, which text that is not UTF-8 is not.
+up fn set_thread_name(name: str) -> bool {
+    let wide = utf8.wide_temp(name)
+    if wide == null { return false }
+    defer mem.free_temp(wide as ?^u8)
+    return SetThreadDescription(GetCurrentThread(), wide) >= 0
 }
 
+/// The running thread's name, in memory from `arena`; empty for one never named.
+up fn thread_name(arena: mem.Allocator) -> str {
+    var wide: ?^u16 = null
+    let _ = GetThreadDescription(GetCurrentThread(), &wide)
+    let text = wide
+    if text == null { return "" }
+    defer win32.LocalFree(text as *u8)
+    var n: i64 = 0
+    loop text[n] != 0 { n += 1 }
+    return utf8.from_wide(text, n, arena)
+}
+
+/// Take it, waiting while another thread has it. Whoever waits longest need not be next.
 up fn Mutex.lock(m: *Mutex) {
-    let me = GetCurrentThreadId()
+    let me = win32.GetCurrentThreadId()
     if m.owner == me {
         rails_stop("takes a lock it already holds, which it would wait for forever")
     }
@@ -331,8 +343,9 @@ up fn Mutex.lock(m: *Mutex) {
     m.owner = me
 }
 
+/// Give it back: only by the thread that holds it.
 up fn Mutex.unlock(m: *Mutex) {
-    let me = GetCurrentThreadId()
+    let me = win32.GetCurrentThreadId()
     if m.owner == 0 {
         rails_stop("releases a lock no thread holds")
     }
@@ -350,7 +363,7 @@ up fn Mutex.unlock(m: *Mutex) {
 up fn Mutex.try_lock(m: *Mutex) -> bool {
     if TryAcquireSRWLockExclusive((&m.srw) as *u8) == 0 { return false }
     mem.rails_race_acquire(m as u64)
-    m.owner = GetCurrentThreadId()
+    m.owner = win32.GetCurrentThreadId()
     rails_held(rails_number(&m.id))
     return true
 }
@@ -370,8 +383,9 @@ fn rails_readers(l: *RwLock) -> u64 {
     return (l as u64) + 1
 }
 
+/// Hold it to read, along with any others that read, waiting while a thread writes.
 up fn RwLock.lock_read(l: *RwLock) {
-    if l.owner == GetCurrentThreadId() {
+    if l.owner == win32.GetCurrentThreadId() {
         rails_stop("takes a lock to read that it already holds to write, which it would wait for forever")
     }
     let n = rails_number(&l.id)
@@ -392,6 +406,7 @@ up fn RwLock.try_lock_read(l: *RwLock) -> bool {
     return true
 }
 
+/// Give back what `lock_read` took.
 up fn RwLock.unlock_read(l: *RwLock) {
     let at = rails_reading(rails_number(&l.id))
     if at >= 0 {
@@ -406,7 +421,7 @@ up fn RwLock.unlock_read(l: *RwLock) {
 
 /// Hold it to write, waiting until no other thread holds it at all.
 up fn RwLock.lock(l: *RwLock) {
-    let me = GetCurrentThreadId()
+    let me = win32.GetCurrentThreadId()
     if l.owner == me {
         rails_stop("takes a lock it already holds, which it would wait for forever")
     }
@@ -427,16 +442,17 @@ up fn RwLock.try_lock(l: *RwLock) -> bool {
     if TryAcquireSRWLockExclusive((&l.srw) as *u8) == 0 { return false }
     mem.rails_race_acquire(l as u64)
     mem.rails_race_acquire(rails_readers(l))
-    l.owner = GetCurrentThreadId()
+    l.owner = win32.GetCurrentThreadId()
     rails_held(rails_number(&l.id))
     return true
 }
 
+/// Give back what `lock` took.
 up fn RwLock.unlock(l: *RwLock) {
     if l.owner == 0 {
         rails_stop("releases a lock no thread holds")
     }
-    if l.owner != GetCurrentThreadId() {
+    if l.owner != win32.GetCurrentThreadId() {
         rails_stop("releases a lock another thread holds")
     }
     l.owner = 0
@@ -445,29 +461,29 @@ up fn RwLock.unlock(l: *RwLock) {
     ReleaseSRWLockExclusive((&l.srw) as *u8)
 }
 
-let ONCE_CHECK: u32 = 1
 let ONCE_FAILED: u32 = 4
 
-/// Something set up once, by whichever thread is first to want it:
-///
-///     if table_once.begin() {
-///         fill(&table)
-///         table_once.finish()
-///     }
-///     // The table is ready here, on every thread.
+/// Something set up once, by whichever thread is first to want it:  if table_once.begin() { fill(&table)
+/// table_once.finish() } // The table is ready here, on every thread. Once it is done, asking costs 0.7 ns.
 up type Once = {
     state: ?*u8 = null,
     // Rails native: the thread setting it up (0: none).
     owner: u32 = 0,
+    // 1 once it is set up: `begin` is asked at every use of the thing, and then costs a load.
+    done: u32 = 0,
 }
 
 /// True for the one thread that is to do the setting up, which then calls `finish` or `fail`. Others wait
 /// for it, and get false once it has finished; if it failed, one of them gets true. That thread must
 /// not call `begin` again before then: it would wait for itself.
 up fn Once.begin(o: *Once) -> bool {
-    let me = GetCurrentThreadId()
+    let me = win32.GetCurrentThreadId()
     if o.owner == me {
         rails_stop("begins a one-time setup it has begun and not finished, which it would wait for forever")
+    }
+    if atomic.load(&o.done, atomic.Order.Acquire) == 1 {
+        mem.rails_race_acquire(o as u64)
+        return false
     }
     var pending: i32 = 0
     let _ = InitOnceBeginInitialize((&o.state) as *u8, 0, &pending, null)
@@ -477,7 +493,7 @@ up fn Once.begin(o: *Once) -> bool {
 }
 
 fn rails_set_up(o: *Once) {
-    if o.owner != GetCurrentThreadId() {
+    if o.owner != win32.GetCurrentThreadId() {
         rails_stop("finishes a one-time setup it did not begin")
     }
     o.owner = 0
@@ -487,6 +503,7 @@ fn rails_set_up(o: *Once) {
 up fn Once.finish(o: *Once) {
     rails_set_up(o)
     mem.rails_race_release(o as u64)
+    atomic.store(&o.done, 1, atomic.Order.Release)
     let _ = InitOnceComplete((&o.state) as *u8, 0, null)
 }
 
@@ -499,8 +516,7 @@ up fn Once.fail(o: *Once) {
 
 /// Whether it is set up, without waiting.
 up fn Once.is_done(o: *Once) -> bool {
-    var pending: i32 = 0
-    if InitOnceBeginInitialize((&o.state) as *u8, ONCE_CHECK, &pending, null) == 0 || pending != 0 { return false }
+    if atomic.load(&o.done, atomic.Order.Acquire) != 1 { return false }
     mem.rails_race_acquire(o as u64)
     return true
 }
@@ -522,7 +538,7 @@ up type Cond = {
 
 /// Release `m`, which the thread holds, wait to be woken, and hold `m` again.
 up fn Cond.wait(c: *Cond, m: *Mutex) {
-    if m.owner != GetCurrentThreadId() {
+    if m.owner != win32.GetCurrentThreadId() {
         rails_stop("waits on a condition variable without holding the lock it names")
     }
     rails_taken_again(rails_number(&m.id))
@@ -530,21 +546,21 @@ up fn Cond.wait(c: *Cond, m: *Mutex) {
     mem.rails_race_release(m as u64)
     let _ = SleepConditionVariableSRW((&c.cv) as *u8, (&m.srw) as *u8, INFINITE, 0)
     mem.rails_race_acquire(m as u64)
-    m.owner = GetCurrentThreadId()
+    m.owner = win32.GetCurrentThreadId()
 }
 
-/// Like `wait`, for at most `ms` milliseconds: false if the time ran out. Either way `m` is held
+/// Like `wait`, for at most `limit_ms` milliseconds: false if the time ran out. Either way `m` is held
 /// again when it returns.
-up fn Cond.wait_ms(c: *Cond, m: *Mutex, ms: u32) -> bool {
-    if m.owner != GetCurrentThreadId() {
+up fn Cond.wait_within(c: *Cond, m: *Mutex, limit_ms: i64) -> bool {
+    if m.owner != win32.GetCurrentThreadId() {
         rails_stop("waits on a condition variable without holding the lock it names")
     }
     rails_taken_again(rails_number(&m.id))
     m.owner = 0
     mem.rails_race_release(m as u64)
-    let woke = SleepConditionVariableSRW((&c.cv) as *u8, (&m.srw) as *u8, ms, 0) != 0
+    let woke = SleepConditionVariableSRW((&c.cv) as *u8, (&m.srw) as *u8, within(limit_ms), 0) != 0
     mem.rails_race_acquire(m as u64)
-    m.owner = GetCurrentThreadId()
+    m.owner = win32.GetCurrentThreadId()
     return woke
 }
 
@@ -559,11 +575,10 @@ up fn Cond.broadcast(c: *Cond) {
 }
 
 // The milliseconds from now to `deadline` (of GetTickCount64), 0 once it has passed.
-fn ms_until(deadline: u64) -> u32 {
-    let now = GetTickCount64()
+fn ms_until(deadline: u64) -> i64 {
+    let now = win32.GetTickCount64()
     if now >= deadline { return 0 }
-    let left = deadline - now
-    return if left >= INFINITE as u64 { INFINITE - 1 } else { left as u32 }
+    return (deadline - now) as i64
 }
 
 /// A flag threads wait for. Set, it lets every waiter through until it is reset; made with
@@ -576,10 +591,12 @@ up type Event = {
     auto_reset: bool = false,
 }
 
+/// One that is not set.
 up fn Event.new(auto_reset: bool) -> Event {
     return Event { auto_reset: auto_reset }
 }
 
+/// Set it, waking who waits: one of them if it resets itself, and otherwise all.
 up fn Event.set(e: *Event) {
     e.mu.lock()
     e.on = true
@@ -587,12 +604,14 @@ up fn Event.set(e: *Event) {
     e.mu.unlock()
 }
 
+/// Take it back: who comes now waits.
 up fn Event.reset(e: *Event) {
     e.mu.lock()
     e.on = false
     e.mu.unlock()
 }
 
+/// Whether it is set at this moment.
 up fn Event.is_set(e: *Event) -> bool {
     e.mu.lock()
     let on = e.on
@@ -608,9 +627,9 @@ up fn Event.wait(e: *Event) {
     e.mu.unlock()
 }
 
-/// Wait at most `ms` milliseconds for the event to be set: false if it was not.
-up fn Event.wait_ms(e: *Event, ms: u32) -> bool {
-    let deadline = GetTickCount64() + ms as u64
+/// Wait at most `limit_ms` milliseconds for the event to be set: false if it was not.
+up fn Event.wait_within(e: *Event, limit_ms: i64) -> bool {
+    let deadline = win32.GetTickCount64() + within(limit_ms) as u64
     e.mu.lock()
     loop !e.on {
         let left = ms_until(deadline)
@@ -618,230 +637,176 @@ up fn Event.wait_ms(e: *Event, ms: u32) -> bool {
             e.mu.unlock()
             return false
         }
-        let _ = e.cv.wait_ms(&e.mu, left)
+        let _ = e.cv.wait_within(&e.mu, left as i64)
     }
     if e.auto_reset { e.on = false }
     e.mu.unlock()
     return true
 }
 
-/// A count of what may be taken: `acquire` takes one, waiting while there is none, and `release`
-/// gives some back. Started at 0, it waits for work to finish: each job releases one and the
-/// waiter acquires as many as there are jobs.
+/// A count of what may be taken: `acquire` takes one, waiting while there is none, and `release` gives some back.
+/// Started at 0, it waits for work to finish: each job releases one and the waiter acquires as many as there are
+/// jobs. Taken and given back with nobody waiting: 13 ns.
 up type Semaphore = {
+    // Taken from and given to with no lock while there are any; who finds none waits by the two below.
+    count: i64 = 0,
+    waiting: i64 = 0,
     mu: Mutex = Mutex {},
     cv: Cond = Cond {},
-    count: i64 = 0,
 }
 
+/// One with `count` to be taken.
 up fn Semaphore.new(count: i64) -> Semaphore {
     return Semaphore { count: count }
 }
 
-up fn Semaphore.acquire(s: *Semaphore) {
-    s.mu.lock()
-    loop s.count <= 0 { s.cv.wait(&s.mu) }
-    s.count -= 1
-    s.mu.unlock()
-}
-
 /// Take one if there is one, without waiting: true if it was taken.
 up fn Semaphore.try_acquire(s: *Semaphore) -> bool {
+    var n = atomic.load(&s.count, atomic.Order.SeqCst)
+    loop n > 0 {
+        let was = atomic.compare_exchange(&s.count, n, n - 1, atomic.Order.SeqCst)
+        if was == n {
+            mem.rails_race_acquire(s as u64)
+            return true
+        }
+        n = was
+    }
+    return false
+}
+
+// Wait for one, for ever or up to `deadline`. A thread says that it waits before it looks again, and `release` looks
+// for one that waits after it has given: one of the two sees the other.
+fn wait_for_one(s: *Semaphore, deadline: ?u64) -> bool {
     s.mu.lock()
-    let took = s.count > 0
-    if took { s.count -= 1 }
+    let _ = atomic.fetch_add(&s.waiting, 1, atomic.Order.SeqCst)
+    var took = s.try_acquire()
+    loop !took {
+        if deadline == null {
+            s.cv.wait(&s.mu)
+        } else {
+            let left = ms_until(deadline)
+            if left == 0 { break }
+            let _ = s.cv.wait_within(&s.mu, left as i64)
+        }
+        took = s.try_acquire()
+    }
+    let _ = atomic.fetch_sub(&s.waiting, 1, atomic.Order.SeqCst)
     s.mu.unlock()
     return took
 }
 
-/// Take one, waiting at most `ms` milliseconds: false if there was none in that time.
-up fn Semaphore.acquire_ms(s: *Semaphore, ms: u32) -> bool {
-    let deadline = GetTickCount64() + ms as u64
-    s.mu.lock()
-    loop s.count <= 0 {
-        let left = ms_until(deadline)
-        if left == 0 {
-            s.mu.unlock()
-            return false
-        }
-        let _ = s.cv.wait_ms(&s.mu, left)
-    }
-    s.count -= 1
-    s.mu.unlock()
-    return true
+/// Take one, waiting while there is none.
+up fn Semaphore.acquire(s: *Semaphore) {
+    if !s.try_acquire() { let _ = wait_for_one(s, null) }
+}
+
+/// Take one, waiting at most `limit_ms` milliseconds: false if there was none in that time.
+up fn Semaphore.acquire_within(s: *Semaphore, limit_ms: i64) -> bool {
+    return s.try_acquire() || wait_for_one(s, win32.GetTickCount64() + within(limit_ms) as u64)
 }
 
 /// Give back `n`, waking as many waiters.
 up fn Semaphore.release(s: *Semaphore, n: i64) {
     if n <= 0 { return }
+    mem.rails_race_release(s as u64)
+    let _ = atomic.fetch_add(&s.count, n, atomic.Order.SeqCst)
+    if atomic.load(&s.waiting, atomic.Order.SeqCst) == 0 { return }
+    // One that waits holds the lock until it sleeps, so it is woken and not missed.
     s.mu.lock()
-    s.count += n
     if n == 1 { s.cv.signal() } else { s.cv.broadcast() }
     s.mu.unlock()
 }
 
 /// How many could be taken now.
 up fn Semaphore.available(s: *Semaphore) -> i64 {
-    s.mu.lock()
-    let n = s.count
-    s.mu.unlock()
+    let n = atomic.load(&s.count, atomic.Order.SeqCst)
+    mem.rails_race_acquire(s as u64)
     return n
 }
 
-// =================================================================================
-// Tests
-// =================================================================================
-
-test type Shared = {
-    atomic_count: i64 = 0,
-    locked_count: i64 = 0,
-    mu: Mutex = Mutex {},
-}
-
-test fn worker(st: *Shared) -> u32 {
-    loop i in 0..10000 {
-        atomic.fetch_add(&st.atomic_count, 1, atomic.Order.SeqCst)
-        st.mu.lock()
-        st.locked_count += 1
-        st.mu.unlock()
-    }
-    return 0
-}
-
-test "sync threads mutex and x86 atomics" {
-    var st = Shared {}
-    st.mu.init()
-
-    let t1 = spawn(worker, &st)
-    let t2 = spawn(worker, &st)
-    let t3 = spawn(worker, &st)
-    let t4 = spawn(worker, &st)
-
-    t1.join()
-    t2.join()
-    t3.join()
-    t4.join()
-
-    // Also test atomic_cas
-    var cas_val: i64 = 10
-    let old1 = atomic.compare_exchange(&cas_val, 10, 99, atomic.Order.SeqCst)
-    let old2 = atomic.compare_exchange(&cas_val, 10, 777, atomic.Order.SeqCst)
-
-    testing.outln_i64(st.atomic_count)
-    testing.outln_i64(st.locked_count)
-    testing.outln_i64(old1)
-    testing.outln_i64(old2)
-    testing.outln_i64(cas_val)
-    assert(testing.printed() == "40000\n40000\n10\n99\n99\n")
-}
-
-// What the waiting tests share with their threads.
-test type Board = {
+/// A place where `count` threads wait for one another: none goes on before all have come. It may be used again
+/// and again, as by threads that work a step at a time.
+up type Barrier = {
+    count: i64,
+    // How many have still to come, and how many times all have.
+    left: i64,
+    turn: i64 = 0,
     mu: Mutex = Mutex {},
     cv: Cond = Cond {},
-    done: i64 = 0,
-    go: Event = Event {},
-    jobs: Semaphore = Semaphore {},
-    ids: [4]u32 = [0; 4],
-    next: i64 = 0,
 }
 
-// Count itself done under the mutex and wake the waiter; record its thread id.
-test fn finisher(b: *Board) -> u32 {
-    b.mu.lock()
-    b.ids[b.next] = thread_id()
-    b.next += 1
-    b.done += 1
-    b.cv.broadcast()
-    b.mu.unlock()
-    return 0
+/// One for `count` threads.
+up fn Barrier.new(count: i64) -> Barrier {
+    return Barrier { count: count, left: count }
 }
 
-// Wait for the event, then release one job.
-test fn gated(b: *Board) -> u32 {
-    b.go.wait()
-    b.jobs.release(1)
-    return 0
-}
+// How often it is looked whether all have come before the thread sleeps, which costs far more than steps of one
+// length are apart.
+let LOOKS: i64 = 100
 
-test "a condition variable waits for threads to finish, each with its own id" {
-    var b = Board {}
-    var ts: [4]Thread = [Thread { handle: null }; 4]
-    loop i in 0..4 { ts[i] = spawn(finisher, &b) }
-    b.mu.lock()
-    loop b.done < 4 { b.cv.wait(&b.mu) }
-    b.mu.unlock()
-    let me = thread_id()
-    assert(me != 0)
-    loop i in 0..4 {
-        let id = ts[i].id()
-        assert(id != 0 && id != me)
-        // Each thread recorded the id its handle has.
-        var found = false
-        loop k in 0..4 {
-            if b.ids[k] == id { found = true }
-        }
-        assert(found)
-        assert(ts[i].join_ms(5000))
-        assert(ts[i].id() == 0)
+/// Wait until all have come: true for one of them, the last, which may then do what is to be done once.
+up fn Barrier.wait(b: *Barrier) -> bool {
+    let turn = atomic.load(&b.turn, atomic.Order.Acquire)
+    mem.rails_race_release(b as u64)
+    if atomic.fetch_sub(&b.left, 1, atomic.Order.SeqCst) == 1 {
+        mem.rails_race_acquire(b as u64)
+        // The others go on, and may come again, only once `turn` says so.
+        atomic.store(&b.left, b.count, atomic.Order.Relaxed)
+        b.mu.lock()
+        atomic.store(&b.turn, turn + 1, atomic.Order.Release)
+        b.mu.unlock()
+        b.cv.broadcast()
+        return true
     }
-    // A wait that nothing signals runs out.
+    loop i in 0..LOOKS {
+        if atomic.load(&b.turn, atomic.Order.Acquire) != turn {
+            mem.rails_race_acquire(b as u64)
+            return false
+        }
+        atomic.spin_hint()
+    }
     b.mu.lock()
-    let t0 = time.now_ns()
-    assert(!b.cv.wait_ms(&b.mu, 30))
+    loop atomic.load(&b.turn, atomic.Order.Acquire) == turn { b.cv.wait(&b.mu) }
     b.mu.unlock()
-    assert(time.now_ns() - t0 >= 15000000)
+    mem.rails_race_acquire(b as u64)
+    return false
 }
 
-test "an event lets threads go, and a semaphore counts the jobs they finish" {
-    var b = Board {}
-    var ts: [4]Thread = [Thread { handle: null }; 4]
-    loop i in 0..4 { ts[i] = spawn(gated, &b) }
-    // Nothing has finished before the event is set, and a wait for one runs out.
-    assert(!b.jobs.acquire_ms(30))
-    assert(!b.jobs.try_acquire() && !b.go.is_set())
-    // A thread still waiting is not joined in time, and may be waited for again.
-    assert(!ts[0].join_ms(10))
-    b.go.set()
-    assert(b.go.is_set())
-    loop i in 0..4 { b.jobs.acquire() }
-    assert(b.jobs.available() == 0)
-    loop i in 0..4 { assert(ts[i].join_ms(5000)) }
-    b.go.reset()
-    assert(!b.go.is_set() && !b.go.wait_ms(20))
-    b.jobs.release(3)
-    assert(b.jobs.try_acquire() && b.jobs.available() == 2)
+/// Work handed out and not yet done: `add` before handing it out, `done` as each piece ends, `wait` until none is left.
+/// Its zero value is ready to use. Never move one in use.
+up type WaitGroup = { mu: Mutex = Mutex {}, cv: Cond = Cond {}, count: i64 = 0 }
+
+/// `n` more pieces of work are to be done.
+up fn WaitGroup.add(g: *WaitGroup, n: i64) {
+    g.mu.lock()
+    g.count += n
+    g.mu.unlock()
 }
 
-test "an auto-reset event lets one waiter through for each set" {
-    var e = Event.new(true)
-    assert(!e.wait_ms(10))
-    e.set()
-    assert(e.is_set())
-    assert(e.wait_ms(10))
-    // It reset itself as it let that wait through.
-    assert(!e.is_set() && !e.wait_ms(10))
+/// One piece is done. More of them than were added stop the program.
+up fn WaitGroup.done(g: *WaitGroup) {
+    g.mu.lock()
+    g.count -= 1
+    assert(g.count >= 0)
+    // Wake while still holding the lock: once it is released a waiter may return and free the group, so
+    // nothing may touch it afterwards.
+    if g.count == 0 { g.cv.broadcast() }
+    g.mu.unlock()
 }
 
-test "try_lock takes a free mutex and not a held one" {
-    var m = Mutex {}
-    assert(m.try_lock())
-    // Held, even by this thread, it is not taken again.
-    assert(!m.try_lock())
-    m.unlock()
-    assert(m.try_lock())
-    m.unlock()
+/// Block until nothing is left. From inside a job of a `std.jobs.Pool` use the pool's `wait` instead.
+up fn WaitGroup.wait(g: *WaitGroup) {
+    g.mu.lock()
+    loop g.count > 0 { g.cv.wait(&g.mu) }
+    g.mu.unlock()
 }
 
-test "an event set twice before anyone waits lets one waiter go" {
-    // BUG 252: setting an event that is set does nothing.
-    var e = Event.new(true)
-    e.set()
-    e.set()
-    assert(e.wait_ms(10))
-    assert(!e.wait_ms(10))
-    var m = Event.new(false)
-    m.set()
-    m.set()
-    assert(m.wait_ms(10) && m.wait_ms(10) && m.is_set())
+/// Block until nothing is left or `limit_ms` have passed; whether nothing is.
+up fn WaitGroup.wait_within(g: *WaitGroup, limit_ms: i64) -> bool {
+    let deadline = win32.GetTickCount64() + within(limit_ms) as u64
+    g.mu.lock()
+    loop g.count > 0 && ms_until(deadline) > 0 { let _ = g.cv.wait_within(&g.mu, ms_until(deadline)) }
+    let none = g.count <= 0
+    g.mu.unlock()
+    return none
 }

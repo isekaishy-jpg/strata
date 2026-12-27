@@ -50,7 +50,7 @@ fn std_sync_runs_its_threads_locks_conditions_events_and_semaphores_on_rails() {
     assert_eq!(code, 0, "{err}");
     // Each test in a run of its own, through the test runner's protocol.
     assert!(err.contains("rails memory: test \"try_lock takes a free mutex and not a held one\" ... ok"), "{err}");
-    assert!(err.contains("rails memory: 8 tests: 8 clean, 0 with findings, 0 failed on their own, 0 not checked to the end"), "{err}");
+    assert!(err.contains("rails memory: 11 tests: 11 clean, 0 with findings, 0 failed on their own, 0 not checked to the end"), "{err}");
 }
 
 const TWO_LOCKS: &str = "use std.sync\n\n\
@@ -165,7 +165,7 @@ fn a_time_limit_runs_out_beside_a_thread_that_never_waits() {
              loop atomic.load(&s.late, atomic.Order.SeqCst) == 0 {{\n        atomic.spin_hint()\n    }}\n    t.join()\n    return 5\n}}\n"
         )
     };
-    for (name, ask) in [("limit_cond", "let _ = s.go.wait_ms(5)"), ("limit_handle", "let _ = WaitForSingleObject(CreateEventW(null, 1, 0, null), 5)")] {
+    for (name, ask) in [("limit_cond", "let _ = s.go.wait_within(5)"), ("limit_handle", "let _ = WaitForSingleObject(CreateEventW(null, 1, 0, null), 5)")] {
         let (code, _, err) = rails(name, &wait(ask), &[]);
         assert_eq!(code, 0, "{err}");
         assert!(err.contains("rails memory: the program ended with exit code 5"), "{name}: {err}");
@@ -323,8 +323,8 @@ fn a_link_to_a_folder_is_one_and_a_name_that_is_not_text_is_not_checked() {
     let program = "use std.fs\nuse std.io\nuse std.mem\n\nup fn main() -> i64 {\n    var a = mem.Arena.new(&mem.heap)\n    defer a.destroy()\n    \
         let all = fs.list_dir(\"tree\", &a) catch { return 1 }\n    \
         if all.len != 1 || !all.ptr[0].is_dir || !all.ptr[0].is_link { return 2 }\n    \
-        fs.remove_dir_all(\"link\", &a) catch { return 3 }\n    \
-        fs.remove_dir_all(\"tree\", &a) catch { return 4 }\n    \
+        fs.rmdir_all(\"link\", &a) catch { return 3 }\n    \
+        fs.rmdir_all(\"tree\", &a) catch { return 4 }\n    \
         io.println(\"removed\")\n    let _ = fs.exists(\"half\\xED\\xA0\\x80\")\n    return 0\n}\n";
     fs::write(dir.join("p.str"), program).unwrap();
     let (code, out, err) = run_in(&dir, "p.str", &[]);
@@ -670,4 +670,49 @@ fn odd_calls_are_answered_as_windows_answers_them() {
         assert!(err.contains("rails memory: 5 tests: 5 clean"), "{extra:?}: {err}");
     }
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// What `std` asks Windows that the exact engine had no answer to: a thread's name, what is at a path that is a
+/// link and where that leads, and the time zones.
+#[test]
+fn names_of_threads_links_and_time_zones_are_answered() {
+    let dir = std::env::temp_dir().join(format!("strata_rails_shim_asked_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("kept")).unwrap();
+    let made = Command::new("cmd").args(["/c", "mklink", "/J", "link"]).arg(dir.join("kept")).current_dir(&dir).output().unwrap();
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    let named = "use std.date\nuse std.fmt\nuse std.fs\nuse std.mem\nuse std.sync\nuse std.zone\n\n\
+        fn other(n: *i64) -> u32 {\n    var a = mem.Arena.new(&mem.heap)\n    defer a.destroy()\n    \
+        assert(sync.thread_name(&a) == \"\" && sync.set_thread_name(\"d\u{fc}rer\") && sync.thread_name(&a) == \"d\u{fc}rer\")\n    return 0\n}\n\n\
+        up fn main() -> i64 {\n    var a = mem.Arena.new(&mem.heap)\n    defer a.destroy()\n    var n: i64 = 0\n    \
+        assert(sync.set_thread_name(\"first\"))\n    let t = sync.spawn(other, &n)\n    t.join()\n    assert(sync.thread_name(&a) == \"first\")\n    \
+        let z = zone.named(\"W. Europe Standard Time\")\n    assert(z != null)\n    \
+        let l = z.to_local(date.DateTime { year: 2024, month: 7, day: 1, hour: 12, minute: 0, second: 0, millis: 0 })\n    \
+        assert(l.offset_minutes == 120 && l.daylight && z.standard_name(&a).len > 0 && zone.keys(&a).len > 50)\n    \
+        let own = zone.local()\n    fmt.println(\"{}\", own.key(&a))\n";
+    let links = "    let i = fs.info(\"link\") catch { return 2 }\n    if !i.is_link || !i.is_dir { return 3 }\n    \
+        let to = fs.read_link(\"link\", &a) catch { return 4 }\n    let none = fs.read_link(\"kept\", &a) catch \"\"\n    if none != \"\" { return 5 }\n    fmt.println(\"{}\", to)\n";
+    let here = dir.join("kept").display().to_string();
+    fs::write(dir.join("p.str"), format!("{named}{links}    return 0\n}}\n")).unwrap();
+    let (code, out, err) = run_in(&dir, "p.str", &[]);
+    fs::write(dir.join("i.str"), format!("{named}    fs.symlink(\"a\", \"b\") catch {{ return 7 }}\n    return 0\n}}\n")).unwrap();
+    let (_, isolated, why) = run_in(&dir, "i.str", &["--isolate"]);
+    let _ = fs::remove_dir_all(&dir);
+    assert!(code == 0 && err.contains("exit code 0") && !err.contains("finding") && out.trim_end().ends_with(&here), "{out}{err}");
+    // An isolated program is in UTC, and may make no link.
+    assert!(isolated == "UTC\n" && why.contains("exit code 7") && !why.contains("finding"), "{isolated}{why}");
+}
+
+#[test]
+fn every_variable_is_given_in_order_and_its_block_given_back() {
+    let src = "use std.env\nuse std.mem\n\nextern \"kernel32.dll\" fn GetEnvironmentStringsW() -> ?^u16\n\nup fn main() -> i64 {\n    var a = mem.Arena.new(&mem.heap)\n    defer a.destroy()\n    \
+        env.set(\"RAILS_b\", \"1=2\") catch { return 1 }\n    env.set(\"RAILS_A\", \"d\u{fc}rer\") catch { return 2 }\n    let all = env.all(&a) catch { return 3 }\n    \
+        var at: i64 = -1\n    loop i, v in all.slice() { if v.name == \"RAILS_A\" { at = i } }\n    if at < 0 { return 4 }\n    \
+        let (x, y) = (all.ptr[at], all.ptr[at + 1])\n    if x.value != \"d\u{fc}rer\" || y.name != \"RAILS_b\" || y.value != \"1=2\" { return 5 }\n    \
+        let _ = GetEnvironmentStringsW()\n    return 0\n}\n";
+    for extra in [&[][..], &["--isolate"]] {
+        let (_, _, err) = rails("variables", src, extra);
+        assert!(err.contains("exit code 0") && err.matches("finding").count() == 1, "{err}");
+        assert!(err.contains("a block from GetEnvironmentStringsW") && err.matches("never freed").count() == 1, "{err}");
+    }
 }

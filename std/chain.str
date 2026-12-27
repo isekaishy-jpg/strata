@@ -1,0 +1,272 @@
+//! `Chain`: a list through records that stay where they are, such as a `std.pool`'s, by a `Link` each has as a field.
+//! A record joins, leaves from anywhere and is moved in one step, is in as many chains at once as it has links, and
+//! nothing is allocated. For what is ready, what is due, what was used last, the children of a node.
+//!
+//!     type Job = { id: i64, ready: chain.Link = chain.Link {} }
+//!     var ready = chain.Chain.new[Job](offsetof(Job, ready))
+//!     ready.push_back(job)
+//!     loop j in ready.items() { run(j) }
+//!
+//! 100,000 records in a `Pool`: walked 2.5 ns each in the order they were made and 11 in any other, moved to the front 12.
+
+test use std.testing
+test use std.pool
+
+/// A record's place in a chain. Start it as `Link {}`, which is in none.
+up type Link = {
+    // The records before and after, by address; `END` where there is none, and 0 in no chain.
+    prev: u64 = 0,
+    next: u64 = 0,
+}
+
+let END: u64 = 1
+
+/// A list through records by one of their links. A record in it must neither move nor go before it is taken out: the
+/// program stops when a neighbour is found not to point back. It is 32 bytes, so each of many records may have its own.
+up type Chain[T] = {
+    first: u64 = 1,
+    last: u64 = 1,
+    // How far into a record its link lies.
+    link: i64,
+    len: i64 = 0,
+}
+
+/// An empty chain by the `Link` that lies `link` bytes into each record: `Chain.new[Job](offsetof(Job, ready))`.
+up fn Chain.new[T](link: i64) -> Chain[T] { return Chain[T] { link: link } }
+
+fn link_of[T](c: *Chain[T], at: u64) -> *Link { return (at + c.link as u64) as *Link }
+
+fn astray() { panic("a record in a chain was moved, or gone, or is in another chain by the same link") }
+
+// Put the record at `x` between `before` and `after`, neighbours in the chain, either of them `END`.
+fn join[T](c: *Chain[T], x: u64, before: u64, after: u64) {
+    let l = link_of(c, x)
+    if l.next != 0 { panic("a record was put into a chain by a link that is in one") }
+    l.prev = before
+    l.next = after
+    if before == END { c.first = x } else { link_of(c, before).next = x }
+    if after == END { c.last = x } else { link_of(c, after).prev = x }
+    c.len += 1
+}
+
+/// Put `x` at the end. Its link must be in no chain.
+up fn Chain.push_back[T](c: *Chain[T], x: *T) { join(c, x as u64, c.last, END) }
+
+/// Put `x` at the front. Its link must be in no chain.
+up fn Chain.push_front[T](c: *Chain[T], x: *T) { join(c, x as u64, END, c.first) }
+
+/// Put `x`, whose link must be in no chain, right after `at`, which must be in this one.
+up fn Chain.insert_after[T](c: *Chain[T], at: *T, x: *T) {
+    let next = link_of(c, at as u64).next
+    if next == 0 { astray() }
+    join(c, x as u64, at as u64, next)
+}
+
+/// Put `x`, whose link must be in no chain, right before `at`, which must be in this one.
+up fn Chain.insert_before[T](c: *Chain[T], at: *T, x: *T) {
+    let prev = link_of(c, at as u64).prev
+    if prev == 0 { astray() }
+    join(c, x as u64, prev, at as u64)
+}
+
+/// Whether `x` is in a chain by this chain's link.
+up fn Chain.contains[T](c: *Chain[T], x: *T) -> bool { return link_of(c, x as u64).next != 0 }
+
+/// Take `x`, which must be in it, out of the chain.
+up fn Chain.remove[T](c: *Chain[T], x: *T) {
+    let at = x as u64
+    let l = link_of(c, at)
+    let prev = l.prev
+    let next = l.next
+    if next == 0 { panic("a record was taken out of a chain it is not in") }
+    let to_me = if prev == END { &c.first } else { &link_of(c, prev).next }
+    let back = if next == END { &c.last } else { &link_of(c, next).prev }
+    if to_me.* != at || back.* != at { astray() }
+    to_me.* = next
+    back.* = prev
+    l.prev = 0
+    l.next = 0
+    c.len -= 1
+}
+
+/// Whether nothing is in the chain.
+up fn Chain.is_empty[T](c: *Chain[T]) -> bool { return c.first == END }
+
+/// The first record, or null when there is none.
+up fn Chain.first[T](c: *Chain[T]) -> ?*T { return if c.first == END { null } else { c.first as *T } }
+
+/// The last record, or null when there is none.
+up fn Chain.last[T](c: *Chain[T]) -> ?*T { return if c.last == END { null } else { c.last as *T } }
+
+/// Take out the first record, or null when there is none.
+up fn Chain.pop_front[T](c: *Chain[T]) -> ?*T {
+    if c.first == END { return null }
+    let x = c.first as *T
+    c.remove(x)
+    return x
+}
+
+/// Take out the last record, or null when there is none.
+up fn Chain.pop_back[T](c: *Chain[T]) -> ?*T {
+    if c.last == END { return null }
+    let x = c.last as *T
+    c.remove(x)
+    return x
+}
+
+/// Take every record out: a step for each.
+up fn Chain.clear[T](c: *Chain[T]) { loop c.pop_front() != null {} }
+
+/// A walk along a chain. The record just given may be taken out meanwhile, and others put in; no other may be taken out.
+up type ChainIter[T] = {
+    chain: *Chain[T],
+    at: u64,
+    back: bool,
+}
+
+/// The next record, or null past the last.
+up fn ChainIter.next[T](w: *ChainIter[T]) -> ?*T {
+    let at = w.at
+    if at == END { return null }
+    let l = link_of(w.chain, at)
+    w.at = if w.back { l.prev } else { l.next }
+    if w.at == 0 { astray() }
+    return at as *T
+}
+
+/// The records from first to last.
+up fn Chain.items[T](c: *Chain[T]) -> ChainIter[T] { return ChainIter[T] { chain: c, at: c.first, back: false } }
+
+/// The records from last to first.
+up fn Chain.items_back[T](c: *Chain[T]) -> ChainIter[T] { return ChainIter[T] { chain: c, at: c.last, back: true } }
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+test type Job = { id: i64, ready: Link = Link {}, late: Link = Link {} }
+
+test fn said(c: *Chain[Job], back: bool) -> i64 {
+    var n: i64 = 0
+    var w = if back { c.items_back() } else { c.items() }
+    loop j in w { n = n * 10 + j.id }
+    return n
+}
+
+test "a record is in two chains at once, and leaves either from anywhere" {
+    var j: [6]Job = [Job { id: 0 }; 6]
+    var ready = Chain.new[Job](offsetof(Job, ready))
+    var late = Chain.new[Job](offsetof(Job, late))
+    assert(ready.first() == null && ready.last() == null && ready.pop_back() == null)
+    loop i in 0..6 {
+        j[i].id = i
+        ready.push_back(&j[i])
+        late.push_front(&j[i])
+    }
+    assert(said(&ready, false) == 12345 && said(&late, false) == 543210)
+    ready.remove(&j[0])
+    ready.remove(&j[3])
+    ready.remove(&j[5])
+    assert(!ready.contains(&j[3]) && late.contains(&j[3]))
+    ready.insert_after(&j[4], &j[0])
+    ready.insert_after(&j[1], &j[3])
+    ready.insert_before(&j[1], &j[5])
+    assert(said(&ready, false) == 513240 && said(&ready, true) == 42315 && ready.len == 6)
+    loop x in late.items() { late.remove(x) }
+    assert(late.len == 0 && late.pop_front() == null)
+    let one = ready.pop_front()
+    let end = ready.pop_back()
+    assert(one != null && one.id == 5 && end != null && end.id == 0 && ready.len == 4)
+    ready.clear()
+    assert(ready.is_empty() && ready.len == 0 && !ready.contains(&j[1]))
+}
+
+test "whatever is done, a chain is what a plain list is" {
+    var p = pool.Pool.new[Job](&testing.alloc)
+    defer p.free()
+    var c = Chain.new[Job](offsetof(Job, ready))
+    var at: [32]*Job = [alignof(Job) as *Job; 32]
+    loop i in 0..32 {
+        let x = p.get_ptr(p.insert(Job { id: i }))
+        if x != null { at[i] = x }
+    }
+    var list: [32]i64 = [0; 32]
+    var n: i64 = 0
+    var r: u64 = 88172645463325252
+    loop turn in 0..20000 {
+        r ^= r << 13
+        r ^= r >> 7
+        r ^= r << 17
+        let i = (r % 32) as i64
+        let how = (r >> 20) % 5
+        var was: i64 = -1
+        loop k in 0..n { if list[k] == i { was = k } }
+        assert(c.contains(at[i]) == (was >= 0))
+        if was >= 0 {
+            c.remove(at[i])
+            loop k in was..n - 1 { list[k] = list[k + 1] }
+            n -= 1
+            continue
+        }
+        var to: i64 = n
+        if how == 0 || n == 0 {
+            c.push_back(at[i])
+        } else if how == 1 {
+            c.push_front(at[i])
+            to = 0
+        } else {
+            to = (r >> 30) as i64 % n
+            if how == 2 { c.insert_before(at[list[to]], at[i]) } else {
+                c.insert_after(at[list[to]], at[i])
+                to += 1
+            }
+        }
+        var k = n
+        loop k > to {
+            list[k] = list[k - 1]
+            k -= 1
+        }
+        list[to] = i
+        n += 1
+        if turn % 16 == 0 {
+            k = 0
+            loop j in c.items() {
+                assert(j.id == list[k])
+                k += 1
+            }
+            assert(k == n && c.len == n)
+            loop j in c.items_back() {
+                k -= 1
+                assert(j.id == list[k])
+            }
+        }
+    }
+}
+
+test "a record put in twice is refused" expects panic("a record was put into a chain by a link that is in one") {
+    var j = Job { id: 1 }
+    var c = Chain.new[Job](offsetof(Job, ready))
+    c.push_back(&j)
+    c.push_back(&j)
+}
+
+test "a record taken out of another chain is found out" expects panic("a record in a chain was moved, or gone, or is in another chain by the same link") {
+    var j: [2]Job = [Job { id: 1 }; 2]
+    var a = Chain.new[Job](offsetof(Job, ready))
+    var b = Chain.new[Job](offsetof(Job, ready))
+    a.push_back(&j[0])
+    b.push_back(&j[1])
+    a.remove(&j[1])
+}
+
+test "a record written over while in a chain is found out" expects panic("a record in a chain was moved, or gone, or is in another chain by the same link") {
+    var p = pool.Pool.new[Job](&testing.alloc)
+    defer p.free()
+    var c = Chain.new[Job](offsetof(Job, ready))
+    let a = p.insert(Job { id: 1 })
+    let x = p.get_ptr(a)
+    if x != null { c.push_back(x) }
+    p.remove(a)
+    p.insert(Job { id: 2 })
+    loop j in c.items() { assert(j.id == 0) }
+}

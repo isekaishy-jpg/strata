@@ -12,106 +12,62 @@ test use std.buf
 test use std.str
 test use std.testing
 
+/// Text put together piece by piece, in memory that grows as a `Vec`'s does. It is an `io.Writer`, so `write(&sb,
+/// "{}", x)` adds to it.
 up type StringBuilder = {
     buf: vec.Vec[u8],
 }
 
+/// An empty one, whose memory comes from `alloc` with the first byte.
 up fn StringBuilder.new(alloc: mem.Allocator) -> StringBuilder {
-    return StringBuilder { buf: vec.Vec.new[u8](alloc) }
+    return StringBuilder { buf: vec.Vec.new(alloc) }
 }
 
+/// An empty one with room for `n` bytes before it grows.
+up fn StringBuilder.with_capacity(alloc: mem.Allocator, n: i64) -> StringBuilder {
+    return StringBuilder { buf: vec.Vec.with_capacity(alloc, n) }
+}
+
+/// Give its memory back. It is empty afterwards and may be written to again.
 up fn StringBuilder.free(sb: *StringBuilder) {
     sb.buf.free()
 }
 
+/// Take the text away and keep the room.
 up fn StringBuilder.clear(sb: *StringBuilder) {
     sb.buf.len = 0
 }
 
-up fn StringBuilder.push_byte(sb: *StringBuilder, b: u8) {
+/// One byte.
+up fn StringBuilder.write_byte(sb: *StringBuilder, b: u8) {
     sb.buf.push(b)
 }
 
-up fn StringBuilder.push_str(sb: *StringBuilder, s: str) {
-    if s.len == 0 {
-        return
-    }
-    // `s` may be some of the builder's own text, which moves when the buffer grows. Room is
-    // made first, and the text is then read from where it is.
-    let base = sb.buf.ptr as i64
-    let from = s.ptr as i64
-    let inside = from >= base && from < base + sb.buf.cap
+// Room for `s`, which may be some of the builder's own text and moves with it: where `s` is then.
+fn room_for(sb: *StringBuilder, s: str) -> ^u8 {
+    let from = s.ptr as i64 - sb.buf.ptr as i64
+    let inside = from >= 0 && from < sb.buf.cap
     sb.buf.reserve(s.len)
-    let src = if inside { ^sb.buf.ptr[from - base] } else { s.ptr }
+    return if inside { ^sb.buf.ptr[from] } else { s.ptr }
+}
+
+/// Append the bytes of `s`, which may be some of the builder's own text: how many that was.
+up fn StringBuilder.write_str(sb: *StringBuilder, s: str) -> i64 {
+    var src = s.ptr
+    if s.len > sb.buf.cap - sb.buf.len { src = room_for(sb, s) }
     // Room is there now: the bytes go in as one block (BUG 300). They never overlap where
     // they go, which is past the end of what the builder holds.
     mem.copy_bytes(^sb.buf.ptr[sb.buf.len], src, s.len)
     sb.buf.len += s.len
+    return s.len
 }
 
-up fn StringBuilder.push_bool(sb: *StringBuilder, v: bool) {
-    if v {
-        sb.push_str("true")
-    } else {
-        sb.push_str("false")
-    }
+/// Append `b`, as an `io.Writer` does: how many bytes that was, always all of them.
+up fn StringBuilder.write_some(sb: *StringBuilder, b: []u8) -> i64 {
+    return sb.write_str(b as str)
 }
 
-// Decimal digits of an unsigned magnitude. Signed callers pass `0 - (n as u64)` for a
-// negative `n`, because `-n` overflows for the minimum i64.
-fn push_magnitude(sb: *StringBuilder, n: u64) {
-    if n == 0 {
-        sb.push_byte('0')
-        return
-    }
-    var v = n
-    var tmp: [32]u8 = [
-        0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0,
-    ]
-    var idx: i64 = 31
-    loop v > 0 {
-        tmp[idx] = 48 + ((v % 10) as u8)
-        idx -= 1
-        v /= 10
-    }
-    loop i in (idx + 1)..32 {
-        sb.push_byte(tmp[i])
-    }
-}
-
-up fn StringBuilder.push_i64(sb: *StringBuilder, n: i64) {
-    var mag: u64 = n as u64
-    if n < 0 {
-        sb.push_byte('-')
-        mag = 0 -% mag
-    }
-    push_magnitude(sb, mag)
-}
-
-up fn StringBuilder.push_hex(sb: *StringBuilder, n: u64) {
-    sb.push_str("0x")
-    if n == 0 {
-        sb.push_byte('0')
-        return
-    }
-    let digits = "0123456789ABCDEF"
-    var tmp: [16]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-    var idx: i64 = 15
-    var v = n
-    loop v > 0 {
-        let nib = (v & 15) as i64
-        tmp[idx] = digits[nib]
-        idx -= 1
-        v >>= 4
-    }
-    loop i in (idx + 1)..16 {
-        sb.push_byte(tmp[i])
-    }
-}
-
+/// The text so far, where it is: good until more is written.
 up fn StringBuilder.as_str(sb: *StringBuilder) -> str {
     if sb.buf.len == 0 {
         return ""
@@ -119,69 +75,19 @@ up fn StringBuilder.as_str(sb: *StringBuilder) -> str {
     return sb.buf.ptr[0..sb.buf.len] as str
 }
 
+/// How many bytes it has.
 up fn StringBuilder.len(sb: *StringBuilder) -> i64 {
     return sb.buf.len
 }
 
-up fn StringBuilder.push_repeat(sb: *StringBuilder, ch: u8, count: i64) {
+/// Append `ch` `count` times, below 1 nothing.
+up fn StringBuilder.write_repeat(sb: *StringBuilder, ch: u8, count: i64) {
     if count <= 0 { return }
     // Room for all of them first: a count no memory holds is told at once.
     sb.buf.reserve(count)
     let to = ^sb.buf.ptr[sb.buf.len]
     loop i in 0..count { to[i] = ch }
     sb.buf.len += count
-}
-
-/// Push `n` left-padded with `pad` (e.g. `'0'` or `' '`) to at least `width` characters.
-up fn StringBuilder.push_i64_padded(sb: *StringBuilder, n: i64, width: i64, pad: u8) {
-    var tmp = StringBuilder.new(&mem.heap)
-    defer tmp.free()
-    let neg = n < 0
-    var mag: u64 = n as u64
-    if neg {
-        mag = 0 -% mag
-    }
-    push_magnitude(&tmp, mag)
-    let num_len = tmp.len()
-    let total = num_len + (if neg { 1 } else { 0 })
-    let pad_n = if width > total { width - total } else { 0 }
-
-    if neg && pad == '0' {
-        sb.push_byte('-')
-        sb.push_repeat('0', pad_n)
-        sb.push_str(tmp.as_str())
-    } else {
-        sb.push_repeat(pad, pad_n)
-        if neg {
-            sb.push_byte('-')
-        }
-        sb.push_str(tmp.as_str())
-    }
-}
-
-/// Push `s` right-padded with `pad` to at least `width` characters (great for aligned tables).
-up fn StringBuilder.push_str_padded(sb: *StringBuilder, s: str, width: i64, pad: u8) {
-    sb.push_str(s)
-    if width > s.len {
-        sb.push_repeat(pad, width - s.len)
-    }
-}
-
-/// Structural `Writer` interface method: append `s` and return bytes written.
-up fn StringBuilder.write_some(sb: *StringBuilder, b: []u8) -> i64 {
-    sb.push_str(b as str)
-    return b.len
-}
-
-up fn StringBuilder.write_str(sb: *StringBuilder, s: str) -> i64 {
-    return sb.write_some(^s[..])
-}
-
-/// Push `x` with `decimals` digits after the point, the last rounded to the nearest, as
-/// `{:.N}` and `io.write_f64` write it: one way of writing a float to a number of decimals.
-/// NaN is written as `nan` and the infinities as `inf` and `-inf`, without decimals.
-up fn StringBuilder.push_f64(sb: *StringBuilder, x: f64, decimals: i64) {
-    io.write_f64(sb, x, decimals)
 }
 
 // ---------------------------------------------------------------------------
@@ -194,24 +100,19 @@ up fn any[T](p: *T) -> reflect.Any {
     return reflect.of(p)
 }
 
-/// The values of a format call with none.
-up fn no_args() -> []reflect.Any {
-    return mem.view[reflect.Any](null, 0)
-}
-
 // =================================================================================
 // Values written through their descriptions (from `std.reflect`)
 // =================================================================================
 
 // A float as the shortest text that reads back as it, by its own width: an `f32` as one.
 fn write_shortest(w: io.Writer, a: reflect.Any) {
-    var buf: [330]u8 = [0; 330]
+    var buf = mem.unfilled[[330]u8]()
     let _ = w.write_str(if a.info.size == 4 { num.format_f32((a.ptr as *f32).*, buf[..]) } else { num.format_f64((a.ptr as *f64).*, buf[..]) })
 }
 
 // A float as Strata writes one: a whole one keeps its `.0`, so it does not read as an integer.
 fn write_float_literal(w: io.Writer, a: reflect.Any) {
-    var buf: [330]u8 = [0; 330]
+    var buf = mem.unfilled[[330]u8]()
     let text = if a.info.size == 4 { num.format_f32((a.ptr as *f32).*, buf[..]) } else { num.format_f64((a.ptr as *f64).*, buf[..]) }
     let _ = w.write_str(text)
     loop i in 0..text.len {
@@ -387,60 +288,13 @@ up fn write_flat(w: io.Writer, a: reflect.Any) {
     write_at(w, a, 0)
 }
 
-/// Write a single reflected struct field descriptor line into any `io.Writer`.
-up fn write_field_line(w: io.Writer, name: str, offset: i64, size: i64) {
-    let _ = w.write_str("  ")
-    let _ = w.write_str(name)
-    let _ = w.write_str(": @")
-    io.write_i64(w, offset)
-    let _ = w.write_str(" (")
-    io.write_i64(w, size)
-    let _ = w.write_str("B)\n")
-}
-
-/// Write a compile-time struct layout summary (`sizeof`, `alignof`, `field_count`) into any `io.Writer`.
-up fn write_type_summary[T](w: io.Writer, type_name: str) {
-    let _ = w.write_str("type ")
-    let _ = w.write_str(type_name)
-    let _ = w.write_str(" { size=")
-    io.write_i64(w, sizeof(T))
-    let _ = w.write_str("B, align=")
-    io.write_i64(w, alignof(T))
-    let _ = w.write_str("B, fields=")
-    io.write_i64(w, type_info(T).fields.len)
-    let _ = w.write_str(" }\n")
-}
-
-/// Zero-overhead monomorphized write helper constrained by the `Writer` interface bound.
-up fn write_bounded[W: io.Writer](dst: *W, msg: str) -> i64 {
-    return dst.write_str(msg)
-}
-
-/// Write a struct layout summary under the type's own name, from its description.
-up fn write_struct_info[T](w: io.Writer) {
-    write_type_summary[T](w, type_info(T).name)
-}
-
-/// Write size and alignment info for any type (primitive, pointer, slice, struct, union, interface).
-up fn write_type_info[T](w: io.Writer) {
-    let _ = w.write_str(type_info(T).name)
-    let _ = w.write_str(" (size=")
-    io.write_i64(w, sizeof(T))
-    let _ = w.write_str("B, align=")
-    io.write_i64(w, alignof(T))
-    let _ = w.write_str("B)\n")
-}
-
-/// `write_struct_info` into a `Writer` known when compiling (`[W: io.Writer]`).
-up fn write_struct_info_bounded[T, W: io.Writer](dst: *W) {
-    write_struct_info[T](dst)
-}
-
-// What follows `:` in a place for a value: `{:[[fill]align][0][width][.precision][type]}`.
-// The compiler has checked it against the value; `kind` is 0 for none, or `x`, `X`, `b`, `o`.
-type Spec = {
+// What follows `:` in a place for a value: `{:[[fill]align][+][0][width][.precision][type]}`.
+// The compiler has checked it against the value; `kind` is 0 for none, or `x`, `X`, `b`, `o`, `e`.
+/// What follows `:` in a place for a value, checked against the value by the compiler.
+up type Spec = {
     fill: str,
     align: u8,
+    plus: bool = false,
     zero: bool,
     width: i64,
     precision: i64,
@@ -479,6 +333,10 @@ fn parse_spec(f: str) -> Spec {
         s.align = f[0]
         i = 1
     }
+    if i < f.len && f[i] == '+' {
+        s.plus = true
+        i += 1
+    }
     if i < f.len && f[i] == '0' {
         s.zero = true
         i += 1
@@ -515,6 +373,113 @@ fn write_radix(w: io.Writer, v: i64, kind: u8, unsigned: bool) {
     let _ = w.write_str(buf[pos..64] as str)
 }
 
+// Digits and a power of ten: `d.ddde3`.
+fn put_power(w: io.Writer, negative: bool, digits: []u8, power: i64) {
+    if negative { let _ = w.write_str("-") }
+    let _ = w.write_str(digits[..1] as str)
+    if digits.len > 1 {
+        let _ = w.write_str(".")
+        let _ = w.write_str(digits[1..] as str)
+    }
+    let _ = w.write_str("e")
+    io.write_i64(w, power)
+}
+
+// `x`, whose shortest text is `short`, as a digit before the point and a power of ten, with `decimals` after it, or
+// below 0 as few as read back as `x`. Rounded from the whole of what `x` is, a tie to the even digit.
+fn write_power(w: io.Writer, x: f64, short: str, decimals: i64) {
+    let negative = short[0] == '-'
+    let size = if negative { short[1..] } else { short }
+    if size[0] == 'n' || size[0] == 'i' {
+        let _ = w.write_str(short)
+        return
+    }
+    // The digits of the short text with no zeros at either end, and the power of the first.
+    var digits = mem.unfilled[[330]u8]()
+    var (n, power, point, i) = (0, 0, -1, 0)
+    loop i < size.len && size[i] != 'e' {
+        if size[i] == '.' {
+            point = i
+        } else if n > 0 || size[i] != '0' {
+            if n == 0 { power = -i }
+            digits[n] = size[i]
+            n += 1
+        }
+        i += 1
+    }
+    if n == 0 {
+        digits[0] = '0'
+        n = 1
+    } else if point < 0 {
+        power += i - 1
+    } else {
+        // Counted from the point: before it one digit less, after it the point itself lies between.
+        power += if -power < point { point - 1 } else { point }
+    }
+    if i < size.len {
+        var e: i64 = 0
+        loop k in i + 2..size.len { e = e * 10 + (size[k] - '0') as i64 }
+        power -= e
+    }
+    if decimals < 0 {
+        loop n > 1 && digits[n - 1] == '0' { n -= 1 }
+        put_power(w, negative, digits[..n], power)
+        return
+    }
+    let whole = if negative { -x } else { x }
+    var sb = StringBuilder.new(&mem.heap)
+    defer sb.free()
+    if x == 0.0 {
+        sb.write_repeat('0', decimals + 1)
+        put_power(w, negative, ^sb.as_str()[..], 0)
+        return
+    }
+    let want = decimals + 1
+    loop {
+        sb.clear()
+        // Below 2^63 a float may have a part after the point, which only says here whether there is more.
+        let cut = if whole < 9.0e18 { (whole as i64) as f64 } else { whole }
+        if power <= decimals { io.write_f64(&sb, whole, decimals - power) } else { io.write_f64(&sb, cut, 0) }
+        let text = sb.buf.slice()
+        var len: i64 = 0
+        loop c in text { if c != '.' && (len > 0 || c != '0') {
+            text[len] = c
+            len += 1
+        } }
+        if power <= decimals {
+            if len < want {
+                // The short text is a power of ten that `x` is just below.
+                power -= 1
+                continue
+            }
+            // One more where rounding made it a power of ten.
+            put_power(w, negative, text[..want], power + len - want)
+            return
+        }
+        if len != power + 1 {
+            power = len - 1
+            continue
+        }
+        var more = whole != cut
+        loop c in text[want + 1..len] { more = more || c != '0' }
+        if text[want] > '5' || text[want] == '5' && (more || (text[want - 1] & 1) == 1) {
+            var k = want - 1
+            loop k >= 0 && text[k] == '9' {
+                text[k] = '0'
+                k -= 1
+            }
+            if k >= 0 {
+                text[k] += 1
+            } else {
+                text[0] = '1'
+                power += 1
+            }
+        }
+        put_power(w, negative, text[..want], power)
+        return
+    }
+}
+
 // One value as `{}` shows it at the top of a format: text as it is, numbers as the place says,
 // and anything else as `write_any` writes it (its text quoted).
 fn write_value(w: io.Writer, a: reflect.Any, s: Spec) {
@@ -532,7 +497,11 @@ fn write_value(w: io.Writer, a: reflect.Any, s: Spec) {
     if k == reflect.Kind.Float {
         let v = a.float()
         if v != null {
-            if s.precision >= 0 { io.write_f64(w, v, s.precision) } else { write_shortest(w, a) }
+            if s.kind == 'e' {
+                var buf: [330]u8 = mem.unfilled()
+                let short = if a.info.size == 4 { num.format_f32((a.ptr as *f32).*, buf[..]) } else { num.format_f64(v, buf[..]) }
+                write_power(w, v, short, s.precision)
+            } else if s.precision >= 0 { io.write_f64(w, v, s.precision) } else { write_shortest(w, a) }
         }
         return
     }
@@ -571,19 +540,17 @@ fn Held.write_some(self: *Held, b: []u8) -> i64 {
     return b.len
 }
 
-fn write_padded(w: io.Writer, a: reflect.Any, s: Spec, text: str) {
+fn pad_text(w: io.Writer, number: bool, s: Spec, text: str) {
     let pad = s.width - code_points(text)
     if pad <= 0 {
         let _ = w.write_str(text)
         return
     }
-    let k = a.info.kind
-    let number = k == reflect.Kind.Int || k == reflect.Kind.Uint || k == reflect.Kind.Float
     if s.zero && number {
         // Zeros go after the sign: -0042. They fill the room, and leave nothing to place.
         var rest = text
-        if rest.len > 0 && rest[0] == '-' {
-            let _ = w.write_str("-")
+        if rest.len > 0 && (rest[0] == '-' || rest[0] == '+') {
+            let _ = w.write_str(rest[..1])
             rest = rest[1..rest.len]
         }
         write_fill(w, "0", pad)
@@ -596,64 +563,6 @@ fn write_padded(w: io.Writer, a: reflect.Any, s: Spec, text: str) {
     write_fill(w, s.fill, before)
     let _ = w.write_str(text)
     write_fill(w, s.fill, pad - before)
-}
-
-fn write_one(w: io.Writer, a: reflect.Any, s: Spec) {
-    if s.width == 0 {
-        write_value(w, a, s)
-        return
-    }
-    var held = Held { bytes: [0; 256], len: 0, over: false }
-    write_value(&held, a, s)
-    if held.over {
-        var sb = StringBuilder.new(&mem.heap)
-        defer sb.free()
-        write_value(&sb, a, s)
-        write_padded(w, a, s, sb.as_str())
-        return
-    }
-    write_padded(w, a, s, held.bytes[0..held.len] as str)
-}
-
-/// Write `f` to `w`, each place for a value (`{}`, or `{:...}` with a format for it) replaced
-/// by the next of `args`, and `{{` and `}}` by `{` and `}`. The compiler checks `f` against the
-/// values when a format call is written; this does the writing. Given a format the compiler
-/// would have refused, a `{` that is never closed or a place with no value left for it, it
-/// stops the program: that is a bug in the caller, and text that is not a format is written
-/// with `io.print` or `w.write_str`.
-up fn write_args(w: io.Writer, f: str, args: []reflect.Any) {
-    var i: i64 = 0
-    var lit: i64 = 0
-    var next: i64 = 0
-    loop i < f.len {
-        let c = f[i]
-        if (c == '{' || c == '}') && i + 1 < f.len && f[i + 1] == c {
-            let _ = w.write_str(f[lit..(i + 1)])
-            i += 2
-            lit = i
-            continue
-        }
-        if c != '{' {
-            i += 1
-            continue
-        }
-        let _ = w.write_str(f[lit..i])
-        var close = i + 1
-        loop close < f.len && f[close] != '}' { close += 1 }
-        if close >= f.len {
-            panic("fmt: a `{` in the format is never closed")
-        }
-        let inner = f[(i + 1)..close]
-        let spec = if inner.len > 0 && inner[0] == ':' { parse_spec(inner[1..inner.len]) } else { parse_spec("") }
-        if next >= args.len {
-            panic("fmt: the format has a place with no value left for it")
-        }
-        write_one(w, args[next], spec)
-        next += 1
-        i = close + 1
-        lit = i
-    }
-    let _ = w.write_str(f[lit..f.len])
 }
 
 // Standard output, written a buffer at a time.
@@ -683,56 +592,198 @@ fn Stdout.write_some(self: *Stdout, b: []u8) -> i64 {
     return b.len
 }
 
-/// `fmt.print` with its values gathered: what the compiler makes a call of it.
-up fn print_args(f: str, args: []reflect.Any) {
-    var out = Stdout { buf: [0; 512], len: 0 }
-    write_args(&out, f, args)
+/// A value of a format call with the function that writes it, which the compiler names by the
+/// value's type and its place, so that a program has the writers it uses and no others.
+up type Arg = {
+    p: *u8,
+    info: ?*reflect.TypeInfo = null,
+    number: bool = false,
+    write: fn(io.Writer, *Arg, *Spec),
+    // How it goes in a place that says more than `{}`.
+    place: ?fn(io.Writer, *Arg, str) = null,
+}
+
+let PLAIN: Spec = Spec { fill: " ", align: 0, zero: false, width: 0, precision: -1, kind: 0 }
+
+// One that says how, but not how wide.
+fn told(w: io.Writer, a: *Arg, said: str) {
+    var s = parse_spec(said[1..said.len])
+    (a.write)(w, a, &s)
+}
+
+// `text` with a `+` before it, which goes where the number has a sign of its own or is none.
+fn signed(text: str, plus: bool) -> str {
+    return if plus && (text[1] == '-' || text[1] == 'n') { text[1..] } else { text }
+}
+
+// One with a width or a `+`.
+fn placed(w: io.Writer, a: *Arg, said: str) {
+    var s = parse_spec(said[1..said.len])
+    var held = Held { bytes: mem.unfilled(), len: 0, over: false }
+    if s.plus { let _ = held.write_some("+") }
+    (a.write)(&held, a, &s)
+    if held.over {
+        var sb = StringBuilder.new(&mem.heap)
+        defer sb.free()
+        if s.plus { sb.write_byte('+') }
+        (a.write)(&sb, a, &s)
+        pad_text(w, a.number, s, signed(sb.as_str(), s.plus))
+        return
+    }
+    pad_text(w, a.number, s, signed(held.bytes[0..held.len] as str, s.plus))
+}
+
+fn put_int(w: io.Writer, a: *Arg, s: *Spec) { io.write_i64(w, (a.p as *i64).*) }
+fn put_uint(w: io.Writer, a: *Arg, s: *Spec) { io.write_u64(w, (a.p as *u64).*) }
+fn put_int_in(w: io.Writer, a: *Arg, s: *Spec) { write_radix(w, (a.p as *i64).*, s.kind, false) }
+fn put_uint_in(w: io.Writer, a: *Arg, s: *Spec) { write_radix(w, (a.p as *i64).*, s.kind, true) }
+fn put_fixed(w: io.Writer, a: *Arg, s: *Spec) { io.write_f64(w, (a.p as *f64).*, s.precision) }
+fn put_f64(w: io.Writer, a: *Arg, s: *Spec) {
+    var buf = mem.unfilled[[330]u8]()
+    let _ = w.write_str(num.format_f64((a.p as *f64).*, buf[..]))
+}
+fn put_f32(w: io.Writer, a: *Arg, s: *Spec) {
+    var buf = mem.unfilled[[330]u8]()
+    let _ = w.write_str(num.format_f32((a.p as *f32).*, buf[..]))
+}
+fn put_power_f64(w: io.Writer, a: *Arg, s: *Spec) {
+    var buf = mem.unfilled[[330]u8]()
+    let x = (a.p as *f64).*
+    write_power(w, x, num.format_f64(x, buf[..]), s.precision)
+}
+fn put_power_f32(w: io.Writer, a: *Arg, s: *Spec) {
+    var buf = mem.unfilled[[330]u8]()
+    let x = (a.p as *f32).*
+    write_power(w, x as f64, num.format_f32(x, buf[..]), s.precision)
+}
+fn put_bool(w: io.Writer, a: *Arg, s: *Spec) { let _ = w.write_str(if (a.p as *bool).* { "true" } else { "false" }) }
+fn put_text(w: io.Writer, a: *Arg, s: *Spec) { let _ = w.write_str((a.p as *str).*) }
+fn put_any(w: io.Writer, a: *Arg, s: *Spec) {
+    let info = a.info
+    if info != null { write_value(w, reflect.Any { ptr: a.p, info: info }, s.*) }
+}
+
+/// The value at `p` for a format call, by the type the compiler saw.
+up fn of_int(p: *i64) -> Arg { return Arg { p: p as *u8, number: true, write: put_int } }
+/// What the compiler makes of a value in a format call; so all the `of_` functions below, each for one kind.
+up fn of_uint(p: *u64) -> Arg { return Arg { p: p as *u8, number: true, write: put_uint } }
+/// A whole number in a place that says how it is written.
+up fn of_int_in(p: *i64) -> Arg { return Arg { p: p as *u8, number: true, write: put_int_in } }
+/// One without a sign in such a place.
+up fn of_uint_in(p: *u64) -> Arg { return Arg { p: p as *u8, number: true, write: put_uint_in } }
+/// A float in a place with a number of decimals.
+up fn of_fixed(p: *f64) -> Arg { return Arg { p: p as *u8, number: true, write: put_fixed } }
+/// A float in the fewest digits that read back as the same one.
+up fn of_f64(p: *f64) -> Arg { return Arg { p: p as *u8, number: true, write: put_f64 } }
+/// As `of_f64`, of an `f32`.
+up fn of_f32(p: *f32) -> Arg { return Arg { p: p as *u8, number: true, write: put_f32 } }
+/// A float with a power of ten, `{:e}`.
+up fn of_power(p: *f64) -> Arg { return Arg { p: p as *u8, number: true, write: put_power_f64 } }
+/// As `of_power`, of an `f32`.
+up fn of_power_f32(p: *f32) -> Arg { return Arg { p: p as *u8, number: true, write: put_power_f32 } }
+/// `true` or `false`.
+up fn of_bool(p: *bool) -> Arg { return Arg { p: p as *u8, write: put_bool } }
+/// A text as it is.
+up fn of_text(p: *str) -> Arg { return Arg { p: p as *u8, write: put_text } }
+/// Any other value, by its description.
+up fn of_any[T](p: *T) -> Arg {
+    let a = any(p)
+    let k = a.info.kind
+    return Arg { p: a.ptr, info: a.info, number: k == reflect.Kind.Int || k == reflect.Kind.Uint || k == reflect.Kind.Float, write: put_any }
+}
+/// A value whose description came with it.
+up fn of_held(p: *reflect.Any) -> Arg { return Arg { p: p.ptr, info: p.info, write: put_any } }
+/// `a` in a place that says how it is written.
+up fn in_told(a: Arg) -> Arg { var b = a  b.place = told  return b }
+/// `a` in a place with a width.
+up fn in_wide(a: Arg) -> Arg { var b = a  b.place = placed  return b }
+/// No values, for a text without places.
+up fn nothing() -> []Arg {
+    return mem.view(null, 0)
+}
+
+// Write `f` to `w` with `args` in its places.
+fn write_each(w: io.Writer, f: str, args: []Arg) {
+    var i: i64 = 0
+    var lit: i64 = 0
+    var next: i64 = 0
+    // One for all of them: what writes a value reads it and no more.
+    var plain = PLAIN
+    loop i < f.len {
+        let c = f[i]
+        if c != '{' && c != '}' {
+            i += 1
+            continue
+        }
+        if i + 1 < f.len && f[i + 1] == c {
+            let _ = w.write_str(f[lit..(i + 1)])
+            i += 2
+            lit = i
+            continue
+        }
+        if i > lit { let _ = w.write_str(f[lit..i]) }
+        i += 1
+        let from = i
+        loop i < f.len && f[i] != '}' { i += 1 }
+        if i == f.len { panic("fmt: a `{` in the format is never closed") }
+        if next >= args.len { panic("fmt: the format has a place with no value left for it") }
+        let a = &args[next]
+        let place = a.place
+        if place != null {
+            place(w, a, f[from..i])
+        } else {
+            (a.write)(w, a, &plain)
+        }
+        next += 1
+        i += 1
+        lit = i
+    }
+    if lit < f.len { let _ = w.write_str(f[lit..f.len]) }
+}
+
+/// Write to standard output: `fmt.print("n = {}, hex {:x}", n, n)`. Each place for a value,
+/// `{}` or `{:...}`, takes the next value:
+///
+/// - `{:x}`, `{:X}`, `{:b}` and `{:o}` write an integer in base 16, 2 or 8;
+/// - `{:.2}` a float with 2 decimals, `{:e}` as `1.5e3`, and `{:.2e}` as that with 2 decimals;
+/// - `{:8}` pads to a width, with `<`, `>` or `^` before it to place the value and a fill character before
+///   that, and `{:08}` with zeros after a sign, which fill the width whatever is to be placed;
+/// - `{:+}` writes the sign of a number that is not below zero too; it goes before the `0` and the width.
+///
+/// `{{` and `}}` are `{` and `}`. Text is written as it is; inside a record or array, as `write_any` writes it.
+///
+/// Any function whose last two parameters are `f: str, args: []fmt.Arg` is called this way, a method too. The
+/// compiler checks the format, which must be written in the call, against the values, and gathers them; the
+/// function hands both on: `fmt.write(w, f, args)`. What it is handed so is not checked again: a place with no
+/// value left for it stops the program.
+up fn print(f: str, args: []Arg) {
+    var out = Stdout { buf: mem.unfilled(), len: 0 }
+    write_each(&out, f, args)
     out.flush()
 }
 
-/// `fmt.println` with its values gathered.
-up fn println_args(f: str, args: []reflect.Any) {
-    var out = Stdout { buf: [0; 512], len: 0 }
-    write_args(&out, f, args)
+/// `fmt.print` and a line end.
+up fn println(f: str, args: []Arg) {
+    var out = Stdout { buf: mem.unfilled(), len: 0 }
+    write_each(&out, f, args)
     let _ = out.write_some("\n")
     out.flush()
 }
 
-/// `fmt.format` with its values gathered.
-up fn format_args(alloc: mem.Allocator, f: str, args: []reflect.Any) -> str {
+/// Write into any `io.Writer`: `fmt.write(&sb, "{} items", n)`.
+up fn write(w: io.Writer, f: str, args: []Arg) {
+    write_each(w, f, args)
+}
+
+/// A new string in memory from `alloc`: `fmt.format(&arena, "{}x{}", w, h)`.
+up fn format(alloc: mem.Allocator, f: str, args: []Arg) -> str {
     var sb = StringBuilder.new(&mem.heap)
     defer sb.free()
-    write_args(&sb, f, args)
+    write_each(&sb, f, args)
     let text = sb.as_str()
     let out = mem.alloc_bytes(alloc, text.len)
     mem.copy_bytes(out, text.ptr, text.len)
     return out[0..text.len] as str
-}
-
-/// Write to standard output: `fmt.print("n = {}, hex {:x}", n, n)`. Each place for a value,
-/// `{}` or `{:...}`, takes the next value: `{:x}`, `{:X}`, `{:b}` and `{:o}` write an integer
-/// in base 16, 2 or 8, `{:.2}` a float with 2 decimals, and a width pads to it (`{:8}`, with
-/// `<`, `>` or `^` before it to place the value, a fill character before that, and `0` for
-/// zeros after a sign, which fill the width whatever is to be placed). `{{` and `}}` are `{` and `}`. Text is written as it is; inside a
-/// record or array, as `write_any` writes it. The compiler provides this call: it checks
-/// the format, which must be written in the call, against the values.
-up fn print(f: str) {
-    print_args(f, no_args())
-}
-
-/// `fmt.print` and a line end.
-up fn println(f: str) {
-    println_args(f, no_args())
-}
-
-/// Write into any `io.Writer`: `fmt.write(&sb, "{} items", n)`.
-up fn write(w: io.Writer, f: str) {
-    write_args(w, f, no_args())
-}
-
-/// A new string in memory from `alloc`: `fmt.format(&arena, "{}x{}", w, h)`.
-up fn format(alloc: mem.Allocator, f: str) -> str {
-    return format_args(alloc, f, no_args())
 }
 
 // =================================================================================
@@ -780,7 +831,7 @@ test var inputs: [9]f64 = [
 
 test fn show(x: f64, decimals: i64) {
     var sb = fmt.StringBuilder.new(&testing.alloc)
-    sb.push_f64(x, decimals)
+    io.write_f64(&sb, x, decimals)
     testing.outln(sb.as_str())
     sb.free()
 }
@@ -813,11 +864,11 @@ test "bug71 fmt f64 huge infinite and nan" {
 test "bug102 a string builder appends itself" {
     var sb = fmt.StringBuilder.new(&testing.alloc)
     defer sb.free()
-    sb.push_str("0123456789abcde")          // 15 bytes, capacity 16
+    sb.write_str("0123456789abcde")          // 15 bytes, capacity 16
     var other = fmt.StringBuilder.new(&testing.alloc)                // a neighbour, so the block must move
     defer other.free()
-    other.push_str("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
-    sb.push_str(sb.as_str())
+    other.write_str("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+    sb.write_str(sb.as_str())
     testing.out("got      ")
     testing.outln(sb.as_str())
     testing.outln("expected 0123456789abcde0123456789abcde")
@@ -829,74 +880,28 @@ test "fmt string builder" {
     var sb = fmt.StringBuilder.new(&testing.alloc)
     defer sb.free()
 
-    sb.push_str("n=")
-    sb.push_i64(-42)
-    sb.push_str(" hex=")
-    sb.push_hex(0xCAFE)
-    sb.push_str(" pi=")
-    sb.push_f64(3.14159, 4)
-    sb.push_str(" ok=")
-    sb.push_bool(true)
+    sb.write_str("n=")
+    write(&sb, "{}", -42)
+    sb.write_str(" hex=")
+    write(&sb, "0x{:X}", 0xCAFE)
+    sb.write_str(" pi=")
+    write(&sb, "{:.4}", 3.14159)
+    sb.write_str(" ok=")
+    write(&sb, "{}", true)
 
     testing.outln(sb.as_str())
     assert(testing.printed() == "n=-42 hex=0xCAFE pi=3.1416 ok=true\n")
 }
 
-test "str parse and fmt padded" {
-    // 1. str_parse_i64 & str_parse_hex
-    let a = try str.parse_literal_i64("42")
-    let b = try str.parse_literal_i64("-1_024")
-    let c = try str.parse_literal_i64("+99")
-    assert(a == 42 && b == -1024 && c == 99)
-
-    let h1 = try str.parse_hex("0xdead_BEEF")
-    let h2 = try str.parse_hex("5a4d")
-    assert(h1 == 0xdeadbeef && h2 == 0x5a4d)
-
-    var errs: i64 = 0
-    let _ = str.parse_literal_i64("") catch |e| {
-        match e {
-            str.StrErr.Empty => { errs += 1 }
-            str.StrErr.InvalidDigit(_) => {}
-        }
-        0
-    }
-    let _ = str.parse_literal_i64("12x4") catch |e| {
-        match e {
-            str.StrErr.InvalidDigit(ch) => { if ch == 'x' { errs += 1 } }
-            str.StrErr.Empty => {}
-        }
-        0
-    }
-    let _ = str.parse_hex("0x") catch |e| {
-        match e {
-            str.StrErr.Empty => { errs += 1 }
-            str.StrErr.InvalidDigit(_) => {}
-        }
-        0
-    }
-    assert(errs == 3)
-
-    // 2. Padded StringBuilder helpers
+test "text and numbers to a width" {
     var sb = fmt.StringBuilder.new(&testing.alloc)
     defer sb.free()
-
-    sb.push_str_padded("item", 7, ' ')
-    sb.push_i64_padded(42, 5, '0')
-    sb.push_byte('|')
-    sb.push_i64_padded(-7, 4, '0')
-    sb.push_byte('|')
-    sb.push_i64_padded(9, 3, ' ')
-    assert(sb.as_str() == "item   00042|-007|  9")
-    assert(sb.len() == 21)
-
+    write(&sb, "{:<7}{:05}|{:04}|{:3}", "item", 42, -7, 9)
+    assert(sb.as_str() == "item   00042|-007|  9" && sb.len() == 21)
     sb.clear()
     assert(sb.len() == 0)
-    sb.push_repeat('*', 4)
+    sb.write_repeat('*', 4)
     assert(sb.as_str() == "****")
-
-    testing.outln("str_fmt_ok")
-    assert(testing.printed() == "str_fmt_ok\n")
 }
 
 test type Packet = {
@@ -909,25 +914,14 @@ test "reflect and writer interface" {
     // 1. Both StringBuilder and ByteBuf satisfy io.Writer with zero glue!
     var sb = fmt.StringBuilder.new(&testing.alloc)
     defer sb.free()
-    var bb = buf.ByteBuf.new(&testing.alloc, 128)
+    var bb = buf.ByteBuf.with_capacity(&testing.alloc, 128)
     defer bb.free()
 
-    write_type_summary[Packet](&sb, "Packet")
-    let info = type_info(Packet)
-    write_field_line(&sb, info.fields[0].name, info.fields[0].offset, info.fields[0].info.size)
-    write_field_line(&sb, info.fields[1].name, info.fields[1].offset, info.fields[1].info.size)
-    write_field_line(&sb, info.fields[2].name, info.fields[2].offset, info.fields[2].info.size)
-
-    let expected = "type Packet { size=24B, align=8B, fields=3 }\n  kind: @0 (1B)\n  seq: @8 (8B)\n  crc: @16 (4B)\n"
-    assert(sb.as_str() == expected)
-
-    // 2. Same generic reflection function writing into a ByteBuf via fat-pointer Writer!
-    write_type_summary[Packet](&bb, "Packet")
-    assert(bb.peek_str() == "type Packet { size=24B, align=8B, fields=3 }\n")
-
-    // 3. Monomorphized bounded generic [W: Writer] on both concrete types
-    assert(write_bounded(&sb, "!") == 1)
-    assert(write_bounded(&bb, "ok") == 2)
+    let p = Packet { kind: 1, seq: -2, crc: 3 }
+    write(&sb, "{}", p)
+    write(&bb, "{}", p)
+    assert(sb.as_str() == bb.as_str() && str.starts_with(sb.as_str(), "Packet {"))
+    assert(sb.write_str("!") == 1 && bb.write_str("ok") == 2)
 
     testing.outln("reflect_iface_ok")
     assert(testing.printed() == "reflect_iface_ok\n")
@@ -947,7 +941,7 @@ test "bug105 reflection reads the smallest i64" {
 }
 
 test "bug271 text inside a value is written with its control bytes and invalid UTF-8 escaped" {
-    var sb = StringBuilder.new(&testing.alloc)
+    var sb = StringBuilder.with_capacity(&testing.alloc, 3)
     defer sb.free()
     var bytes: [4]u8 = [1, 65, 0, 200]
     let t = (bytes[0..4] as str, 7)
@@ -1000,24 +994,27 @@ test "bug298 a format ending in an unclosed brace stops the program" expects pan
     // It once made a piece of text of length -1 and handed it to the writer. The compiler
     // refuses such a format where it checks one; reaching here with one is the caller's bug.
     var sb = StringBuilder.new(&mem.heap)
-    let seven: i64 = 7
-    let args: [1]reflect.Any = [reflect.of(&seven)]
-    write_args(&sb, "a {} b {", args[0..1])
+    var seven: i64 = 7
+    var args = [of_int(&seven)]
+    let f = "a {} b {"
+    write(&sb, f, args[..])
 }
 
 test "bug298 a place with no value left for it stops the program" expects panic("a place with no value left for it") {
     var sb = StringBuilder.new(&mem.heap)
-    let seven: i64 = 7
-    let args: [1]reflect.Any = [reflect.of(&seven)]
-    write_args(&sb, "{} and {}", args[0..1])
+    var seven: i64 = 7
+    var args = [of_int(&seven)]
+    let f = "{} and {}"
+    write(&sb, f, args[..])
 }
 
 test "bug298 a sound format is written, with its doubled braces" {
     var sb = StringBuilder.new(&testing.alloc)
     defer sb.free()
-    let seven: i64 = 7
-    let args: [1]reflect.Any = [reflect.of(&seven)]
-    write_args(&sb, "a {} b {{}}", args[0..1])
+    var seven: i64 = 7
+    var args = [of_int(&seven)]
+    let f = "a {} b {{}}"
+    write(&sb, f, args[..])
     assert(sb.as_str() == "a 7 b {}")
 }
 
@@ -1031,10 +1028,55 @@ test "bug643 zeros asked for beside a place are written" {
 test "bug695 a byte is repeated after what is there, or not at all" {
     var sb = StringBuilder.new(&mem.heap)
     defer sb.free()
-    sb.push_str("a")
-    sb.push_repeat('-', 0)
-    sb.push_repeat('-', -5)
-    sb.push_repeat('-', 3)
-    sb.push_str_padded("b", 40, '.')
+    sb.write_str("a")
+    sb.write_repeat('-', 0)
+    sb.write_repeat('-', -5)
+    sb.write_repeat('-', 3)
+    write(&sb, "{:.<40}", "b")
     assert(sb.len() == 44 && sb.as_str()[0..6] as str == "a---b." && sb.as_str()[43] == '.')
+}
+
+test type Told = { text: StringBuilder, said: i64 = 0 }
+
+test fn Told.say(t: *Told, who: str, f: str, args: []Arg) -> i64 {
+    t.said += 1
+    let _ = t.text.write_str(who)
+    write(&t.text, f, args)
+    return t.said
+}
+
+test "a function of one's own takes a format and its values" {
+    var t = Told { text: StringBuilder.new(&testing.alloc) }
+    defer t.text.free()
+    let n = t.say("a: ", "{} and {:.1}; ", 3, 2.25)
+    assert(n == 1 && t.say("b: ", "{{}} ") == 2 && Told.say(&t, "c: ", "{}", "text") == 3)
+    let p = &t
+    assert(p.say("", " {}", p.say("(", "{:x})", 255)) == 5)
+    assert(t.text.as_str() == "a: 3 and 2.2; b: {} c: text(ff) 4")
+}
+
+test "a value seen through its description is written as what it is" {
+    var a = mem.Arena.new(&testing.alloc)
+    defer a.destroy()
+    let (n, s, x) = (7, "text", 2.0)
+    let all = [reflect.of(&n), reflect.of(&s), reflect.of(&x)]
+    assert(format(&a, "{} {:6}| {}", all[0], all[1], all[2]) == "7 text  | 2")
+}
+
+test "a number with its sign and with a power of ten" {
+    var a = mem.Arena.new(&testing.alloc)
+    defer a.destroy()
+    let (n, u, x) = (42, 7 as u64, 1.5)
+    assert(format(&a, "{:+} {:+} {:+05} {:+5}| {:<+5}| {:+x}", n, -n, n, n, n, 255) == "+42 -42 +0042   +42| +42  | +ff")
+    assert(format(&a, "{:+} {:+.2} {:+} {:+.1} {:+08.2}", u, x, 0.0, -x, x) == "+7 +1.50 +0 -1.5 +0001.50")
+    assert(format(&a, "{:+} {:+} {:+}", 1.0 / 0.0, -1.0 / 0.0, 0.0 / 0.0) == "+inf -inf nan")
+    assert(format(&a, "{:e} {:e} {:e} {:e} {:e} {:e}", 1500.0, 0.00015, 1.0, -123.456, 1e300, 5e-324) == "1.5e3 1.5e-4 1e0 -1.23456e2 1e300 5e-324")
+    assert(format(&a, "{:e} {:.3e} {:+.1e} {:12.2e}|", 0.0, 0.0, 9.96, 1234.5) == "0e0 0.000e0 +1.0e1       1.23e3|")
+    assert(format(&a, "{:.0e} {:.0e} {:.0e} {:.2e} {:.2e}", 2.5, 3.5, 9.5, 1e23, 99950.0) == "2e0 4e0 1e1 1.00e23 1.00e5")
+    // Just below a power of ten; more digits than the short text has; a tie by what is past the point.
+    assert(format(&a, "{:.22e} {:.3e}", 1e23, 1e23) == "9.9999999999999991611392e22 1.000e23")
+    assert(format(&a, "{:.20e} {:.20e}", 0.1, 123456789.0) == "1.00000000000000005551e-1 1.23456789000000000000e8")
+    assert(format(&a, "{:.1e} {:.1e} {:.1e}", 1250.0, 1250.5, 1350.0) == "1.2e3 1.3e3 1.4e3")
+    let f: f32 = 0.1
+    assert(format(&a, "{:e} {:.9e}", f, f) == "1e-1 1.000000015e-1")
 }

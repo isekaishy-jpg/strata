@@ -72,8 +72,20 @@ up fn parse_int_prefix[T](s: str) -> (T, i64) ! NumErr {
     let top: u64 = if bits == 64 { 0xFFFF_FFFF_FFFF_FFFF } else { ((1 as u64) << bits) - 1 }
     let most: u64 = if !signed { top } else if negative { (top >> 1) + 1 } else { top >> 1 }
     var mag: u64 = 0
-    var digits: i64 = 0
-    var over = false
+    let from = i
+    if base == 10 {
+        // Nineteen digits fit in 64 bits whatever they are: whether `T` holds them is asked once.
+        let safe = if s.len < i + 19 { s.len } else { i + 19 }
+        loop i < safe {
+            let d = s[i] -% '0'
+            if d > 9 { break }
+            mag = mag * 10 + d as u64
+            i += 1
+        }
+    }
+    var digits = i - from
+    var over = mag > most
+    // More of them, one after a `_`, or another base.
     loop i < s.len {
         var c = s[i]
         // `_` only between two digits.
@@ -85,7 +97,7 @@ up fn parse_int_prefix[T](s: str) -> (T, i64) ! NumErr {
         if d == 255 {
             break
         }
-        if mag > (most - d) / base {
+        if over || mag > (most - d) / base {
             over = true
         } else {
             mag = mag * base + d
@@ -103,9 +115,97 @@ up fn parse_int_prefix[T](s: str) -> (T, i64) ! NumErr {
     return ok((v, i))
 }
 
-/// All of `s` as an integer of type `T`; see `parse_int_prefix`. `Invalid` when anything follows
-/// the number.
+// All of `s` from `at` on as a number, where it is nothing but up to eighteen digits: else -1.
+fn plain_int(s: str, at: i64) -> i64 {
+    if s.len <= at || s.len - at > 18 { return -1 }
+    var n: i64 = 0
+    loop i in at..s.len {
+        let d = s[i] -% '0'
+        if d > 9 { return -1 }
+        n = n * 10 + d as i64
+    }
+    return n
+}
+
+// How many digits of each base fit in 64 bits whatever they are.
+fn digits_that_fit() -> [37]u8 {
+    var out: [37]u8 = [0; 37]
+    loop b in 2..37 {
+        // The largest number of so many digits.
+        let digit = b as u64 - 1
+        var largest: u64 = 0
+        loop largest <= (0xFFFF_FFFF_FFFF_FFFF - digit) / b as u64 {
+            largest = largest * b as u64 + digit
+            out[b] += 1
+        }
+    }
+    return out
+}
+
+let FIT: [37]u8 = digits_that_fit()
+
+// The value of `c` as a digit, `a` to `z` in either case being 10 to 35, or 255: with no jump, which among the digits of a
+// hexadecimal number nothing could foretell.
+fn digit_up_to_z(c: u8) -> u64 {
+    let digit = c as u64 -% '0' as u64
+    let letter = (c | 32) as u64 -% 'a' as u64
+    let high = if letter < 26 { letter + 10 } else { 255 }
+    return if digit < 10 { digit } else { high }
+}
+
+/// All of `s` as an integer of type `T` in `base`, 2 to 36: a sign if it has one, and digits, `a` to `z` in either case
+/// for those from ten on. Nothing else: no `0x` before them and no `_` between, which `parse_int` takes. This is the one
+/// for a format of its own, `parse_int` for what a person writes. Another base stops the program.
+up fn parse_int_base[T](s: str, base: i64) -> T ! NumErr {
+    if base < 2 || base > 36 { panic("num.parse_int_base takes a base from 2 to 36") }
+    let t = type_info(T)
+    let signed = t.kind == reflect.Kind.Int
+    if !signed && t.kind != reflect.Kind.Uint { return err(NumErr.Invalid) }
+    if s.len == 0 { return err(NumErr.Empty) }
+    let negative = s[0] == '-'
+    let from = (negative || s[0] == '+') as i64
+    if s.len == from || (negative && !signed) { return err(NumErr.Invalid) }
+    if base == 10 {
+        let n = plain_int(s, negative as i64)
+        if n >= 0 {
+            let v = if negative { -n } else { n }
+            return if (v as T) as i64 == v { ok(v as T) } else { err(NumErr.OutOfRange) }
+        }
+    }
+    let top: u64 = 0xFFFF_FFFF_FFFF_FFFF >> (64 - t.size * 8) as u64
+    let most: u64 = if !signed { top } else { (top >> 1) + negative as u64 }
+    let b = base as u64
+    var mag: u64 = 0
+    var i = from
+    // No more digits than fit whatever they are: nothing to ask of each but that it is one.
+    let safe = if s.len < from + FIT[base] as i64 { s.len } else { from + FIT[base] as i64 }
+    loop i < safe {
+        let d = digit_up_to_z(s[i])
+        if d >= b { return err(NumErr.Invalid) }
+        mag = mag * b + d
+        i += 1
+    }
+    var over = false
+    loop i < s.len {
+        let d = digit_up_to_z(s[i])
+        if d >= b { return err(NumErr.Invalid) }
+        if mag > (0xFFFF_FFFF_FFFF_FFFF - d) / b { over = true }
+        mag = mag *% b +% d
+        i += 1
+    }
+    if over || mag > most { return err(NumErr.OutOfRange) }
+    return ok(if negative { (0 -% mag) as T } else { mag as T })
+}
+
+/// All of `s` as an integer of type `T`; see `parse_int_prefix`. `Invalid` when anything follows the number. 7 ns
+/// for one up to 9,999, 18 for any `i64`.
 up fn parse_int[T](s: str) -> T ! NumErr {
+    let negative = type_info(T).kind == reflect.Kind.Int && s.len > 0 && s[0] == '-'
+    let n = plain_int(s, negative as i64)
+    if n >= 0 {
+        let v = if negative { -n } else { n }
+        return if (v as T) as i64 == v { ok(v as T) } else { err(NumErr.OutOfRange) }
+    }
     let (v, n) = try parse_int_prefix[T](s)
     if n != s.len {
         return err(NumErr.Invalid)
@@ -197,7 +297,7 @@ fn big_ones(b: *Big, from: i64, to: i64) -> bool {
     return true
 }
 
-// The number of bits of 5^e, for e < 3529 (Ryu's `pow5bits`).
+// The number of bits of 5^e, for e < 3529.
 fn pow5bits(e: i64) -> i64 {
     return ((e * 1217359) >> 19) + 1
 }
@@ -206,7 +306,7 @@ fn pow5bits(e: i64) -> i64 {
 // has 795 bits.
 let BIG_SHIFT: i64 = 1718
 
-// The one table: for q from -342 to 325 (Ryu writes with up to 5^325, Eisel-Lemire reads with up to 5^308), at (q + 342) * 2, 5^q to 128 bits as (high, low) words,
+// The one table: for q from -342 to 325 (a float is written with up to 5^323, Eisel-Lemire reads with up to 5^308), at (q + 342) * 2, 5^q to 128 bits as (high, low) words,
 // as Eisel and Lemire's method reads floats with it (and fast_float makes it): 5^q truncated for
 // q >= 0; for q < 0, 2^b / 5^-q plus one, truncated, b being the bits of 5^-q plus 127 for
 // q >= -27 and twice them plus 128 below.
@@ -256,218 +356,111 @@ fn el_table() -> [1336]u64 {
         t[(342 - n) * 2] = hi
         t[(342 - n) * 2 + 1] = lo
     }
-    // Ryu's entries are this table's, shifted, which is so only while no `+ 1` carried into the
-    // 128 bits kept.
+    // Writing needs 5^q rounded down, which is an entry, less one for q from -27 to -1, only while no `+ 1` carried into
+    // the 128 bits kept.
     assert(!carried)
     return t
 }
 
 let EL_POW5: [1336]u64 = el_table()
 
-// Ryu's 5^i to 125 bits (i < 326): the table's 5^i, 128 bits, shifted right by 3.
-fn ryu_pow5(i: i64) -> (u64, u64) {
-    let hi = EL_POW5[(i + 342) * 2]
-    let lo = EL_POW5[(i + 342) * 2 + 1]
-    return (hi >> 3, (lo >> 3) | (hi << 61))
-}
-
-// Ryu's 2^(pow5bits(i) - 1 + 125) / 5^i plus one (i < 342), from the table's 5^-i: less the one
-// it added where b was the bits plus 127, shifted right by 3, plus one.
-fn ryu_inv5(i: i64) -> (u64, u64) {
-    if i == 0 {
-        // 2^(pow5bits(0) - 1 + 125) + 1 = 2^125 + 1.
-        return ((1 as u64) << 61, 1)
-    }
-    var hi = EL_POW5[(342 - i) * 2]
-    var lo = EL_POW5[(342 - i) * 2 + 1]
-    if i <= 27 {
-        if lo == 0 {
-            hi -= 1
-        }
-        lo = lo -% 1
-    }
-    var rlo = (lo >> 3) | (hi << 61)
-    var rhi = hi >> 3
-    rlo = rlo +% 1
-    if rlo == 0 {
-        rhi += 1
-    }
-    return (rhi, rlo)
-}
-
 // ---------------------------------------------------------------------------------
-// Writing a float: the shortest digits that read back as it (Ryu, Ulf Adams 2018), for f64 and
-// f32 alike, with the table above.
+// Writing a float: the shortest digits that read back as it, for f64 and f32 alike, with the table above.
 // ---------------------------------------------------------------------------------
 
-// The low 64 bits of (hi, lo) shifted right by `s`, 0 to 127.
-fn shr_128(hi: u64, lo: u64, s: i64) -> u64 {
-    if s == 0 {
-        return lo
+// The shortest decimal of the float `m * 2^e`, `(sig * 10 + last) * 10^exp`, as `(sig, last, exp)`; of two as short the
+// nearest, and of two as near the even one. `even_steps` says the floats on both sides are as far away, which they are not
+// where `m` is a power of two. `sig` has 16 digits at most, and may end in zeros.
+//
+// Raffaele Giulietti's Schubfach (2020) as Victor Zverovich's Zmij (2025) does it, with one product: scaled by the power of
+// ten that leaves one digit too few before the point, `m` is a whole number and a fraction of 64 bits. Half the way to the
+// next float is `half` in that fraction. Where the whole number above or below is nearer than that, it is the shortest;
+// otherwise the fraction's first digit, rounded, comes after it.
+fn shortest(m: u64, e: i64, even_steps: bool) -> (u64, u64, i64) {
+    // floor(log10(2^e)), or of 3/4 of it.
+    let exp = (e * 315653 - (if even_steps { 0 } else { 131072 })) >> 20
+    let q = -exp - 1
+    // 10^q is (hi, lo) * 2^(floor(log2(10^q)) - 127); this much more leaves six bits below the point in the high word.
+    let shift = e + ((q * 217707) >> 16) + 7
+    let hi = EL_POW5[(q + 342) * 2]
+    let lo = EL_POW5[(q + 342) * 2 + 1] -% (q >= -27 && q < 0) as u64
+    let x = m << (shift as u64)
+    let low = hi *% x +% bits.mul_high(lo, x)
+    let high = bits.mul_high(hi, x) + (low < hi *% x) as u64
+    let sig = high >> 6
+    let part = (high << 58) | (low >> 6)
+    if even_steps {
+        // A decimal halfway to the next float is read back as whichever of the two is even.
+        let half = (hi >> ((7 - shift) as u64)) + (1 - (m & 1))
+        // 0.25 is 2, the even one.
+        if part == (1 as u64) << 62 { return (sig, if half > part { 0 } else { 2 }, exp) }
+        // Its first digit, rounded; the 6 is for what the product leaves out.
+        let tenths = part *% 10
+        let digit = bits.mul_high(part, 10) + (tenths +% (((1 as u64) << 63) + 6) < tenths) as u64
+        // Which of the three it is, no processor can guess, so nothing here is a jump.
+        let above = (part +% half < part) as u64
+        return (sig + above, digit * ((above | (half > part) as u64) ^ 1), exp)
     }
-    if s >= 64 {
-        return hi >> ((s - 64) as u64)
-    }
-    return (lo >> (s as u64)) | (hi << ((64 - s) as u64))
+    // Half as far below as above.
+    let half = hi >> ((7 - shift) as u64)
+    if part +% half < part { return (sig + 1, 0, exp) }
+    if half >> 1 > part { return (sig, 0, exp) }
+    let tenths = part *% 10
+    let near = bits.mul_high(part, 10) + (tenths +% (((1 as u64) << 63) - 1) < tenths) as u64
+    // Rounded down it may be too far below.
+    let from = part - (half >> 1)
+    let least = bits.mul_high(from, 10) + (from *% 10 != 0) as u64
+    return (sig, if near < least { least } else { near }, exp)
 }
 
-// (m * mul) >> j, mul a 125-bit entry as (high, low); j is at least 64.
-fn mul_shift(m: u64, mul: (u64, u64), j: i64) -> u64 {
-    let b0_hi = bits.mul_high(m, mul.1)
-    let (b2_hi, b2_lo) = (bits.mul_high(m, mul.0), m *% mul.0)
-    let lo = b2_lo +% b0_hi
-    let hi = if lo < b2_lo { b2_hi + 1 } else { b2_hi }
-    return shr_128(hi, lo, j - 64)
+// The eight digits of `n`, which is below 100,000,000, the first in the lowest byte: split in halves, the halves
+// in quarters and those in digits, all of a size at once. Of each, `x` is the part above in its place and the rest above it:
+// `part + ((x - part * 100) << 16)`, in one multiplication.
+fn eight_digits(n: u64) -> u64 {
+    var x = n
+    let half = (x * 109951163) >> 40
+    x = (x << 32) -% half * ((10000 << 32) - 1)
+    let quarters = ((x * 10486) >> 20) & 0x7f0000007f
+    x = (x << 16) -% quarters * ((100 << 16) - 1)
+    let tens = ((x * 103) >> 10) & 0x000f000f000f000f
+    return (x << 8) -% tens * ((10 << 8) - 1)
 }
 
-fn log10_pow2(e: i64) -> i64 {
-    return (e * 78913) >> 18
+// The digits of `n`, the last of them just before `end`: where the first is. Up to 24 bytes before `end` are
+// written over, eight at a time, so that whoever reads them back does not wait for single bytes.
+fn put_digits(end: ^u8, n: u64) -> ^u8 {
+    var p = ^end[-8]
+    var v = n
+    var d: u64 = 0
+    loop {
+        // Most numbers have no more, and are not divided to find that out.
+        let above: u64 = if v < 100000000 { 0 } else { v / 100000000 }
+        d = eight_digits(v - above * 100000000)
+        (p as *u64).* = d | 0x3030303030303030
+        if above == 0 { break }
+        p = ^p[-8]
+        v = above
+    }
+    // Without the zeros in front, but for the last digit.
+    return ^p[bits.ctz(d | 1 << 56) >> 3]
 }
 
-fn log10_pow5(e: i64) -> i64 {
-    return (e * 732923) >> 20
-}
+/// The least room `format_int` asks for.
+up let INT_MAX_TEXT: i64 = 24
 
-fn multiple_of_pow5(v: u64, p: i64) -> bool {
-    var x = v
-    var n: i64 = 0
-    loop x != 0 && x % 5 == 0 {
-        x = x / 5
-        n += 1
+/// `n`, of any whole-number type, in decimal: written at the end of `out` (at least `INT_MAX_TEXT` bytes, all of
+/// which it may write over), giving the text. `fmt` is for a number among other text; this is for one that goes
+/// somewhere without a `Writer`. 8 ns for an `i64`.
+up fn format_int[T](n: T, out: []u8) -> str {
+    if out.len < INT_MAX_TEXT { panic("num.format_int: less room than INT_MAX_TEXT") }
+    let end = ^out.ptr[out.len]
+    // Wrapping: the lowest i64 has no positive counterpart, but its bits as a u64 are its magnitude.
+    var p = put_digits(end, if n < 0 { (0 -% (n as i64)) as u64 } else { n as u64 })
+    if n < 0 {
+        p = ^p[-1]
+        p[0] = '-'
     }
-    return n >= p
-}
-
-// The shortest decimal (digits, exponent: digits * 10^exponent) of the finite, nonzero float
-// whose mantissa field is `ieee_m` and exponent field `ieee_e`, `mbits` bits of mantissa and
-// `bias` the exponent's bias. Ryu's `d2d`, with the counts of its proof.
-fn shortest(ieee_m: u64, ieee_e: i64, mbits: i64, bias: i64) -> (u64, i64) {
-    var e2: i64 = 0
-    var m2: u64 = 0
-    if ieee_e == 0 {
-        e2 = 1 - bias - mbits - 2
-        m2 = ieee_m
-    } else {
-        e2 = ieee_e - bias - mbits - 2
-        m2 = ((1 as u64) << (mbits as u64)) | ieee_m
-    }
-    let accept = (m2 & 1) == 0
-    let mv = 4 * m2
-    let mm_shift: u64 = if ieee_m != 0 || ieee_e <= 1 { 1 } else { 0 }
-    var vr: u64 = 0
-    var vp: u64 = 0
-    var vm: u64 = 0
-    var e10: i64 = 0
-    var vm_tz = false
-    var vr_tz = false
-    if e2 >= 0 {
-        let q = log10_pow2(e2) - (if e2 > 3 { 1 } else { 0 })
-        e10 = q
-        let k = 125 + pow5bits(q) - 1
-        let i = -e2 + q + k
-        let mul = ryu_inv5(q)
-        vr = mul_shift(mv, mul, i)
-        vp = mul_shift(mv + 2, mul, i)
-        vm = mul_shift(mv - 1 - mm_shift, mul, i)
-        if q <= 21 {
-            if mv % 5 == 0 {
-                vr_tz = multiple_of_pow5(mv, q)
-            } else if accept {
-                vm_tz = multiple_of_pow5(mv - 1 - mm_shift, q)
-            } else if multiple_of_pow5(mv + 2, q) {
-                vp -= 1
-            }
-        }
-    } else {
-        let q = log10_pow5(-e2) - (if -e2 > 1 { 1 } else { 0 })
-        e10 = q + e2
-        let i = -e2 - q
-        let k = pow5bits(i) - 125
-        let j = q - k
-        let mul = ryu_pow5(i)
-        vr = mul_shift(mv, mul, j)
-        vp = mul_shift(mv + 2, mul, j)
-        vm = mul_shift(mv - 1 - mm_shift, mul, j)
-        if q <= 1 {
-            vr_tz = true
-            if accept {
-                vm_tz = mm_shift == 1
-            } else {
-                vp -= 1
-            }
-        } else if q < 63 {
-            vr_tz = (mv & (((1 as u64) << (q as u64)) - 1)) == 0
-        }
-    }
-    var removed: i64 = 0
-    var last: u64 = 0
-    var output: u64 = 0
-    if vm_tz || vr_tz {
-        loop {
-            let vp10 = vp / 10
-            let vm10 = vm / 10
-            if vp10 <= vm10 {
-                break
-            }
-            let vm_mod = vm - 10 * vm10
-            let vr10 = vr / 10
-            vm_tz = vm_tz && vm_mod == 0
-            vr_tz = vr_tz && last == 0
-            last = vr - 10 * vr10
-            vr = vr10
-            vp = vp10
-            vm = vm10
-            removed += 1
-        }
-        if vm_tz {
-            loop {
-                let vm10 = vm / 10
-                if vm - 10 * vm10 != 0 {
-                    break
-                }
-                let vr10 = vr / 10
-                vr_tz = vr_tz && last == 0
-                last = vr - 10 * vr10
-                vr = vr10
-                vp = vp / 10
-                vm = vm10
-                removed += 1
-            }
-        }
-        // Round half to even when the exact value ends in 5 and nothing more.
-        if vr_tz && last == 5 && vr % 2 == 0 {
-            last = 4
-        }
-        let rounds_up = (vr == vm && (!accept || !vm_tz)) || last >= 5
-        output = vr + (if rounds_up { 1 } else { 0 })
-    } else {
-        var round_up = false
-        let vp100 = vp / 100
-        let vm100 = vm / 100
-        if vp100 > vm100 {
-            let vr100 = vr / 100
-            round_up = vr - 100 * vr100 >= 50
-            vr = vr100
-            vp = vp100
-            vm = vm100
-            removed += 2
-        }
-        loop {
-            let vp10 = vp / 10
-            let vm10 = vm / 10
-            if vp10 <= vm10 {
-                break
-            }
-            let vr10 = vr / 10
-            round_up = vr - 10 * vr10 >= 5
-            vr = vr10
-            vp = vp10
-            vm = vm10
-            removed += 1
-        }
-        output = vr + (if vr == vm || round_up { 1 } else { 0 })
-    }
-    return (output, e10 + removed)
+    return p[0..end as i64 - p as i64] as str
 }
 
 /// The most bytes `format_f64` and `format_f32` write: a minus, 17 digits and the zeros of the
@@ -484,85 +477,89 @@ type F32Bits = union {
     word: u32,
 }
 
-// Into `out` from `at`: the text of `n` zeros.
-fn put_zeros(out: []u8, at: i64, n: i64) -> i64 {
-    loop k in 0..n {
-        out[at + k] = '0'
+// `(sig * 10 + last) * 10^exp` written into `out`, its sign already there up to `at0`: as decimals from
+// 10^-5 up to 10^16, whole above, `d.ddde-x` below. `sig` has at most 16 digits. Bytes past the end are written too, up to 24.
+fn put_decimal(out: []u8, at0: i64, sig: u64, last: u64, exp: i64) -> i64 {
+    let zeros: u64 = 0x3030303030303030
+    let p = ^out.ptr[at0]
+    // Its 17 digits: eight in each of two words, the first in the lowest byte, and `last`.
+    let above = sig / 100000000
+    var a = eight_digits(above)
+    var b = eight_digits(sig - above * 100000000)
+    var c = last
+    // The digits before the point.
+    var pos = 17 + exp
+    // Without the zeros in front: one at most, but for the smallest floats. Shifted in two steps, as 64 at once is no shift.
+    loop a == 0 {
+        a = b
+        b = c
+        c = 0
+        pos -= 8
     }
-    return at + n
-}
-
-// `digits * 10^exp` written into `out`, its sign already there up to `at`: as decimals from
-// 10^-5 up to 10^16, whole above, `d.ddde-x` below.
-fn put_decimal(out: []u8, at0: i64, digits: u64, exp: i64) -> i64 {
-    var text: [20]u8 = [0; 20]
-    var n: i64 = 0
-    var d = digits
-    loop {
-        text[19 - n] = ('0' as u64 + d % 10) as u8
-        d = d / 10
-        n += 1
-        if d == 0 {
-            break
+    let zero = (bits.ctz(a) & 56) as u64
+    a = (a >> zero) | (b << 1 << (63 - zero))
+    b = (b >> zero) | (c << 1 << (63 - zero))
+    c = c >> zero
+    pos -= (zero >> 3) as i64
+    // And how many there are without those at the end.
+    var n = if b != 0 { 16 - (bits.clz(b) >> 3) } else { 8 - (bits.clz(a) >> 3) }
+    n = if c != 0 { 17 } else { n }
+    a |= zeros
+    b |= zeros
+    let end = c as u8 + '0'
+    if pos > 0 {
+        // All of them; what comes after the point is then written again a byte further.
+        (p as ^u64)[0] = a
+        (^p[8] as ^u64)[0] = b
+        (^p[16] as ^u64)[0] = zeros
+        p[16] = end
+        if pos >= n {
+            loop k in 3..(pos + 7) >> 3 { (^p[k * 8] as ^u64)[0] = zeros }
+            return at0 + pos
         }
+        let s = ((pos & 7) << 3) as u64
+        if pos >= 8 {
+            a = b
+            b = zeros
+        }
+        a = (a >> s) | (b << 1 << (63 - s))
+        b = b >> s
+        if pos == 16 { a = zeros }
+        p[pos] = '.'
+        (^p[pos + 1] as ^u64)[0] = a
+        if pos < 8 { (^p[pos + 9] as ^u64)[0] = b }
+        p[17] = end
+        return at0 + n + 1
     }
-    let first = 20 - n
-    // The number of digits before the point.
-    let pos = n + exp
-    var at = at0
-    if pos <= -5 {
-        out[at] = text[first]
+    if pos > -5 {
+        // `0.` and up to four zeros.
+        (p as ^u64)[0] = 0x3030303030302E30
+        let to = ^p[2 - pos]
+        (to as ^u64)[0] = a
+        (^to[8] as ^u64)[0] = b
+        to[16] = end
+        return at0 + 2 - pos + n
+    }
+    (^p[1] as ^u64)[0] = a
+    (^p[9] as ^u64)[0] = b
+    p[17] = end
+    p[0] = p[1]
+    p[1] = '.'
+    var at = if n > 1 { n + 1 } else { 1 }
+    p[at] = 'e'
+    p[at + 1] = '-'
+    at += 2
+    let x = 1 - pos
+    if x >= 100 {
+        p[at] = '0' + (x / 100) as u8
         at += 1
-        if n > 1 {
-            out[at] = '.'
-            at += 1
-            loop k in 1..n {
-                out[at + k - 1] = text[first + k]
-            }
-            at += n - 1
-        }
-        out[at] = 'e'
-        out[at + 1] = '-'
-        at += 2
-        var e = 1 - pos
-        var et: [4]u8 = [0; 4]
-        var en: i64 = 0
-        loop {
-            et[3 - en] = ('0' as i64 + e % 10) as u8
-            e = e / 10
-            en += 1
-            if e == 0 {
-                break
-            }
-        }
-        loop k in 0..en {
-            out[at + k] = et[4 - en + k]
-        }
-        return at + en
     }
-    if pos <= 0 {
-        out[at] = '0'
-        out[at + 1] = '.'
-        at = put_zeros(out, at + 2, -pos)
-        loop k in 0..n {
-            out[at + k] = text[first + k]
-        }
-        return at + n
+    if x >= 10 {
+        p[at] = '0' + (x / 10 % 10) as u8
+        at += 1
     }
-    if pos >= n {
-        loop k in 0..n {
-            out[at + k] = text[first + k]
-        }
-        return put_zeros(out, at + n, pos - n)
-    }
-    loop k in 0..pos {
-        out[at + k] = text[first + k]
-    }
-    out[at + pos] = '.'
-    loop k in pos..n {
-        out[at + k + 1] = text[first + k]
-    }
-    return at + n + 1
+    p[at] = '0' + (x % 10) as u8
+    return at0 + at + 1
 }
 
 // What a float's text starts with, into `out`, given its sign and its fields: how many bytes, and
@@ -600,17 +597,26 @@ fn put_start(out: []u8, negative: bool, ieee_m: u64, ieee_e: i64, top: i64) -> (
 
 // The text of a float given its sign, its fields and its format, into `out`.
 fn put_float(out: []u8, negative: bool, ieee_m: u64, ieee_e: i64, mbits: i64, bias: i64, top: i64) -> i64 {
-    let (at, all) = put_start(out, negative, ieee_m, ieee_e, top)
-    if all {
-        return at
+    var at: i64 = 0
+    if ieee_e == top || (ieee_e == 0 && ieee_m == 0) {
+        return put_start(out, negative, ieee_m, ieee_e, top).0
     }
-    let (digits, exp) = shortest(ieee_m, ieee_e, mbits, bias)
-    return put_decimal(out, at, digits, exp)
+    assert(out.len >= FORMAT_MAX)
+    if negative {
+        out[0] = '-'
+        at = 1
+    }
+    let (sig, last, exp) = shortest(
+        if ieee_e == 0 { ieee_m } else { ieee_m | ((1 as u64) << (mbits as u64)) },
+        (if ieee_e == 0 { 1 } else { ieee_e }) - bias - mbits,
+        ieee_m != 0 || ieee_e <= 1,
+    )
+    return put_decimal(out, at, sig, last, exp)
 }
 
-/// `x` as the shortest text that reads back as it, into `out` (at least `FORMAT_MAX` bytes),
-/// giving the text written: `0.1`, `0.30000000000000004`, `-2`, `1.5e-7`, whole numbers of
-/// 10^16 and more in full; `nan`, `inf`, `-inf`; `-0` for negative zero.
+/// `x` as the shortest text that reads back as it, into `out` (at least `FORMAT_MAX` bytes), giving the text
+/// written: `0.1`, `0.30000000000000004`, `-2`, `1.5e-7`, whole numbers of 10^16 and more in full; `nan`, `inf`,
+/// `-inf`; `-0` for negative zero. 27 ns for a number of 15 to 17 digits.
 up fn format_f64(x: f64, out: []u8) -> str {
     let w = F64Bits { value: x }.word
     let n = put_float(
@@ -727,7 +733,7 @@ up fn format_f64_small(x: f64, out: []u8) -> str {
     var (n, all) = put_start(out, (w >> 63) != 0, m, e, 0x7FF)
     if !all {
         let (digits, exp) = shortest_small(m, e)
-        n = put_decimal(out, n, digits, exp)
+        n = put_decimal(out, n, digits / 10, digits % 10, exp)
     }
     return out[0..n] as str
 }
@@ -754,38 +760,6 @@ let F64: Format = Format { mbits: 52, bias: 1023, top: 0x7FF, fast: 22, even_lo:
 
 let F32: Format = Format { mbits: 23, bias: 127, top: 0xFF, fast: 10, even_lo: -17, even_hi: 10 }
 
-fn leading_zeros(x: u64) -> i64 {
-    if x == 0 {
-        return 64
-    }
-    var n: i64 = 0
-    var v = x
-    if v >> 32 == 0 {
-        n += 32
-        v = v << 32
-    }
-    if v >> 48 == 0 {
-        n += 16
-        v = v << 16
-    }
-    if v >> 56 == 0 {
-        n += 8
-        v = v << 8
-    }
-    if v >> 60 == 0 {
-        n += 4
-        v = v << 4
-    }
-    if v >> 62 == 0 {
-        n += 2
-        v = v << 2
-    }
-    if v >> 63 == 0 {
-        n += 1
-    }
-    return n
-}
-
 // The float nearest w * 10^q (w nonzero) as its fields (mantissa without the hidden bit,
 // exponent), by Eisel and Lemire's method as fast_float writes it.
 fn eisel_lemire(w0: u64, q: i64, f: Format) -> (u64, i64) {
@@ -795,7 +769,7 @@ fn eisel_lemire(w0: u64, q: i64, f: Format) -> (u64, i64) {
     if q > 308 {
         return (0, f.top)
     }
-    let lz = leading_zeros(w0)
+    let lz = bits.clz(w0)
     let w = w0 << (lz as u64)
     let at = (q + 342) * 2
     var (hi, lo) = (bits.mul_high(w, EL_POW5[at]), w *% EL_POW5[at])
@@ -1004,6 +978,54 @@ type Scanned = {
     digits_e: i64,
 }
 
+// The number the eight digits `w` write, the first in the lowest byte: put together in pairs, fours and all.
+fn eight_read(w: u64) -> u64 {
+    let pairs = ((w & 0x0F0F0F0F0F0F0F0F) *% 2561) >> 8
+    let fours = ((pairs & 0x00FF00FF00FF00FF) *% 6553601) >> 16
+    return ((fours & 0x0000FFFF0000FFFF) *% 42949672960001) >> 32
+}
+
+let TENS: [9]u64 = [1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000]
+
+/// The digits `s` starts with, put after those of `before` as one whole number, and how many there are: with `float_of`,
+/// what a reader of a format of its own needs. With more than 19 in all the number has wrapped, and is none.
+up fn digits_prefix(s: str, before: u64) -> (u64, i64) {
+    let (p, n) = (s.ptr, s.len)
+    var x = before
+    var i: i64 = 0
+    loop i < n && n >= 8 {
+        // The next eight bytes, or what is left of them, with zeros above, which are no digits.
+        let past = if i + 8 > n { i + 8 - n } else { 0 }
+        let w = (^p[i - past] as *u64).* >> ((past << 3) as u64)
+        // Not 0 in the lowest byte that is no digit, nor below it.
+        let other = ((w & 0xF0F0F0F0F0F0F0F0) | (((w +% 0x0606060606060606) & 0xF0F0F0F0F0F0F0F0) >> 4)) ^ 0x3333333333333333
+        let k = bits.ctz(other) >> 3
+        if k == 0 { return (x, i) }
+        // The digits moved to the top, as if zeros stood before them.
+        x = x *% TENS[k] +% eight_read(w << ((8 - k) << 3) as u64)
+        i += k
+        if k < 8 { return (x, i) }
+    }
+    loop i < n {
+        let d = p[i] -% '0'
+        if d > 9 { break }
+        x = x *% 10 +% d as u64
+        i += 1
+    }
+    return (x, i)
+}
+
+// The usual number, all of `s` from `at` on: up to nineteen digits, a point among them or not. Its digits
+// as one integer, and how many of them stand after the point: -1 where it is anything else.
+fn plain(s: str, at: i64) -> (u64, i64) {
+    let (w, n) = digits_prefix(s[at..], 0)
+    // No digit at all, or none after the point, is for the whole rule to say.
+    if at + n == s.len { return (w, if n == 0 || n > 19 { -1 } else { 0 }) }
+    if s[at + n] != '.' { return (0, -1) }
+    let (all, after) = digits_prefix(s[at + n + 1..], w)
+    return (all, if after == 0 || n + after > 19 || at + n + 1 + after != s.len { -1 } else { after })
+}
+
 // A decimal at the start of `s`: sign, digits with `_` between two of them, `.` and digits, `e`
 // or `E` with a sign and digits, `_` between two of them too. Null when it does not start with one.
 fn scan_float(s: str) -> ?Scanned {
@@ -1130,13 +1152,11 @@ fn nearest(s: str, sc: *Scanned, f: Format) -> (u64, i64) {
     return (m, p2)
 }
 
+let EXACT: [23]f64 = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22]
+
 // 10^k as an f64, for k in 0..=22: each exact.
 fn exact_pow10(k: i64) -> f64 {
-    var v = 1.0
-    loop i in 0..k {
-        v *= 10.0
-    }
-    return v
+    return EXACT[k]
 }
 
 // `nan`, `inf`, `-inf`, `+inf` at the start of `s`, or (0.0, 0) for none.
@@ -1157,6 +1177,21 @@ fn special_float(s: str) -> (f64, i64) {
     return (0.0, 0)
 }
 
+/// `digits * 10^exp` as the nearest float of type `T`, `f64` or `f32`, ties to even; infinity past the largest.
+up fn float_of[T](digits: u64, exp: i64) -> T {
+    if digits == 0 { return 0.0 as T }
+    if sizeof(T) == 4 {
+        let (m, p2) = eisel_lemire(digits, exp, F32)
+        return F32Bits { word: (((p2 as u64) << 23) | m) as u32 }.value as T
+    }
+    if digits <= (1 as u64) << 53 && exp >= -22 && exp <= 22 {
+        // Clinger: both exact, one rounding.
+        return if exp < 0 { digits as f64 / EXACT[-exp] } else { digits as f64 * EXACT[exp] } as T
+    }
+    let (m, p2) = eisel_lemire(digits, exp, F64)
+    return F64Bits { word: ((p2 as u64) << 52) | m }.value as T
+}
+
 /// The float written at the start of `s`, exactly (the nearest `f64`, ties to even), and how many
 /// bytes it took: a sign, digits with `_` between two of them, a `.` and digits, an exponent
 /// (`e-7`), the digits before the `.` or after it left out or not; or `nan`, `inf`, `-inf`, as `format_f64` writes them. `Empty`, `Invalid`.
@@ -1164,13 +1199,16 @@ up fn parse_f64_prefix(s: str) -> (f64, i64) ! NumErr {
     if s.len == 0 {
         return err(NumErr.Empty)
     }
-    let special = special_float(s)
-    if special.1 > 0 {
-        return ok(special)
+    let negative = s[0] == '-'
+    let (w, after) = plain(s, (negative || s[0] == '+') as i64)
+    if after >= 0 {
+        let x = float_of[f64](w, -after)
+        return ok((if negative { -x } else { x }, s.len))
     }
     let found = scan_float(s)
     if found == null {
-        return err(NumErr.Invalid)
+        let special = special_float(s)
+        return if special.1 > 0 { ok(special) } else { err(NumErr.Invalid) }
     }
     var sc = found
     var x: f64 = 0.0
@@ -1184,7 +1222,8 @@ up fn parse_f64_prefix(s: str) -> (f64, i64) ! NumErr {
     return ok((if sc.negative { -x } else { x }, sc.read))
 }
 
-/// All of `s` as an `f64`; see `parse_f64_prefix`. `Invalid` when anything follows the number.
+/// All of `s` as an `f64`; see `parse_f64_prefix`. `Invalid` when anything follows the number. 28 ns for one
+/// written shortest, 14 for one with three decimals.
 up fn parse_f64(s: str) -> f64 ! NumErr {
     let (x, n) = try parse_f64_prefix(s)
     if n != s.len {
@@ -1199,13 +1238,10 @@ up fn parse_f32_prefix(s: str) -> (f32, i64) ! NumErr {
     if s.len == 0 {
         return err(NumErr.Empty)
     }
-    let special = special_float(s)
-    if special.1 > 0 {
-        return ok((special.0 as f32, special.1))
-    }
     let found = scan_float(s)
     if found == null {
-        return err(NumErr.Invalid)
+        let special = special_float(s)
+        return if special.1 > 0 { ok((special.0 as f32, special.1)) } else { err(NumErr.Invalid) }
     }
     var sc = found
     let (m, p2) = nearest(s, &sc, F32)
@@ -1349,7 +1385,7 @@ test "a float's digits found without the table are the same" {
 test fn long_number(whole: str, zeros: i64, last: str) -> f64 {
     let alloc = &testing.alloc
     let text = mem.alloc_array[u8](alloc, whole.len + zeros + last.len)
-    defer mem.free_array[u8](alloc, text, whole.len + zeros + last.len)
+    defer mem.free_array(alloc, text, whole.len + zeros + last.len)
     loop i in 0..whole.len { text[i] = whole[i] }
     loop i in 0..zeros { text[whole.len + i] = '0' }
     loop i in 0..last.len { text[whole.len + zeros + i] = last[i] }
@@ -1385,4 +1421,72 @@ test "bug297 a zero before a letter that could begin a base is a number" {
     assert(whole == -1)
     let zero = parse_int[u8]("0") catch 9
     assert(zero == 0)
+}
+
+test "format_int writes every whole-number type, at each length and at both ends" {
+    var buf: [40]u8 = [0; 40]
+    assert(format_int(0, buf[..]) == "0" && format_int(-1, buf[..]) == "-1")
+    assert(format_int(-9223372036854775807 - 1, buf[..]) == "-9223372036854775808")
+    assert(format_int((0 as u64) -% 1, buf[..INT_MAX_TEXT]) == "18446744073709551615")
+    assert(format_int(-128 as i8, buf[..]) == "-128" && format_int(255 as u8, buf[..]) == "255")
+    assert(format_int(-2147483648 as i32, buf[..]) == "-2147483648" && format_int(4294967295 as u32, buf[..]) == "4294967295")
+    // Each power of ten and its neighbours, against digits taken one at a time.
+    var ten: u64 = 1
+    loop k in 0..20 {
+        loop near in 0..3 {
+            let v = ten +% near as u64 -% 1
+            var slow: [20]u8 = [0; 20]
+            var at = 20
+            var left = v
+            loop {
+                at -= 1
+                slow[at] = '0' + (left % 10) as u8
+                left /= 10
+                if left == 0 { break }
+            }
+            assert(format_int(v, buf[..]) == slow[at..] as str)
+        }
+        ten = ten *% 10
+    }
+    // Every number of up to five digits, and as the upper and lower part of a longer one.
+    loop v in 0..100000 {
+        let a = format_int(v, buf[..])
+        var back = 0
+        loop c in a { back = back * 10 + (c - '0') as i64 }
+        assert(back == v && (a[0] != '0' || a.len == 1))
+        let b = format_int(v * 100000 + 99999 - v, buf[..])
+        back = 0
+        loop c in b { back = back * 10 + (c - '0') as i64 }
+        assert(back == v * 100000 + 99999 - v)
+    }
+}
+
+// Why `s` is no number of `base`.
+test fn refused[T](s: str, base: i64) -> NumErr {
+    let _ = parse_int_base[T](s, base) catch |e| { return e }
+    panic("it was read as a number")
+}
+
+test "a number in a base of its own takes digits and nothing else" {
+    assert(FIT[2] == 64 && FIT[3] == 40 && FIT[8] == 21 && FIT[10] == 19 && FIT[16] == 16 && FIT[36] == 12)
+    assert((try parse_int_base[i64]("-9223372036854775808", 10)) == -9223372036854775808)
+    assert((try parse_int_base[u64]("ffffFFFFffffFFFF", 16)) == 0xFFFF_FFFF_FFFF_FFFF)
+    assert((try parse_int_base[i64]("zz", 36)) == 35 * 36 + 35 && (try parse_int_base[u8]("11111111", 2)) == 255)
+    assert((try parse_int_base[i64]("+7", 10)) == 7 && (try parse_int_base[i8]("-128", 10)) == -128)
+    loop bad in ["0x1F", "1_000", " 1", "1 ", "-", "+", "12a"][..] {
+        assert(refused[i64](bad, 10) == NumErr.Invalid)
+    }
+    assert(refused[i64]("", 10) == NumErr.Empty && refused[u64]("-1", 10) == NumErr.Invalid)
+    assert(refused[i64]("9223372036854775808", 10) == NumErr.OutOfRange)
+    assert(refused[u64]("18446744073709551616", 10) == NumErr.OutOfRange)
+    assert(refused[u64]("10000000000000000000000000", 16) == NumErr.OutOfRange)
+    assert(refused[u8]("256", 10) == NumErr.OutOfRange && refused[i8]("128", 10) == NumErr.OutOfRange)
+}
+
+test "a number put together from its digits is the one its text gives" {
+    assert(digits_prefix("12345678901234567x", 0) == (12345678901234567, 17) && digits_prefix("12345678", 9) == (912345678, 8))
+    assert(digits_prefix("1234567/", 0) == (1234567, 7) && digits_prefix("1234567:", 0) == (1234567, 7) && digits_prefix("", 5) == (5, 0))
+    assert(float_of[f64](1, -1) == 0.1 && float_of[f64](17976931348623157, 292) == 1.7976931348623157e308 && float_of[f64](5, -324) == 5e-324)
+    assert(float_of[f64](1, 400) == 1.0 / 0.0 && float_of[f64](1, -400) == 0.0 && float_of[f64](0, 400) == 0.0)
+    assert(float_of[f32](1, -1) == 0.1 as f32 && float_of[f32](16777217, 0) == 16777216.0 && float_of[f32](1, 39) == (1.0 / 0.0) as f32)
 }

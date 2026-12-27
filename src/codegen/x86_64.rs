@@ -1467,11 +1467,13 @@ impl Asm {
         self.rcx_mem_op(true, bytes, &[0x0F, 0xB0], &[0x0F, 0xB1], reg);
     }
 
-    /// `mfence`: every earlier load and store is done before any later one.
-    pub fn mfence(&mut self) {
-        self.emit(0x0F);
-        self.emit(0xAE);
-        self.emit(0xF0);
+    /// `lock or dword ptr [rsp], 0`: every earlier load and store is done before any later one, as after
+    /// any locked instruction, and it changes nothing. Cheaper than `mfence`, which also orders what goes
+    /// round the caches; no store here does. It writes the flags.
+    pub fn fence(&mut self) {
+        for b in [0xF0, 0x83, 0x0C, 0x24, 0x00] {
+            self.emit(b);
+        }
     }
 
     /// `pause`: a hint that this is a spin-wait loop.
@@ -1580,7 +1582,7 @@ mod atomic_encoding_tests {
         // lock cmpxchg [rcx], dx / rdx
         assert_eq!(bytes(|a| a.lock_cmpxchg_rcx(2, Reg::Rdx)), [0xF0, 0x66, 0x0F, 0xB1, 0x11]);
         assert_eq!(bytes(|a| a.lock_cmpxchg_rcx(8, Reg::Rdx)), [0xF0, 0x48, 0x0F, 0xB1, 0x11]);
-        assert_eq!(bytes(|a| a.mfence()), [0x0F, 0xAE, 0xF0]);
+        assert_eq!(bytes(|a| a.fence()), [0xF0, 0x83, 0x0C, 0x24, 0x00]);
         assert_eq!(bytes(|a| a.pause()), [0xF3, 0x90]);
     }
 }

@@ -55,24 +55,32 @@ up fn Deque.clear[T](d: *Deque[T]) {
     if debug_build() { changed[T](d) }
 }
 
+/// How many items there are.
 up fn Deque.len[T](d: *Deque[T]) -> i64 {
     return d.len
 }
 
+/// Whether there are none.
 up fn Deque.is_empty[T](d: *Deque[T]) -> bool {
     return d.len == 0
 }
 
-fn deque_grow[T](d: *Deque[T]) {
-    let new_cap = if d.cap == 0 { 8 } else { d.cap * 2 }
+// The two parts the items lie in, the front one first: the second begins where the room does.
+fn parts[T](d: *Deque[T]) -> ([]T, []T) {
+    let first = if d.len < d.cap - d.head { d.len } else { d.cap - d.head }
+    return ((^d.ptr[d.head])[..first], d.ptr[..d.len - first])
+}
+
+fn put_block[T](to: ^T, from: []T) {
+    if from.len > 0 { mem.copy_bytes(to as ^u8, from.ptr as ^u8, from.len * sizeof(T)) }
+}
+
+fn deque_grow[T](d: *Deque[T], new_cap: i64) {
     let new_ptr = mem.alloc_array[T](d.alloc, new_cap)
     if d.cap > 0 {
-        let mask = d.cap - 1
-        var i: i64 = 0
-        loop i < d.len {
-            new_ptr[i] = d.ptr[(d.head + i) & mask]
-            i += 1
-        }
+        let (front, back) = parts(d)
+        put_block(new_ptr, front)
+        put_block(^new_ptr[front.len], back)
         mem.free_array[T](d.alloc, d.ptr, d.cap)
     }
     d.ptr = new_ptr
@@ -80,11 +88,14 @@ fn deque_grow[T](d: *Deque[T]) {
     d.cap = new_cap
 }
 
+// Twice the room, or the first of it: kept apart, so that a push is a test and a store.
+fn deque_more[T](d: *Deque[T]) {
+    deque_grow[T](d, mem.room_pow2(d.cap + 1, 8))
+}
+
 /// Push `val` onto the back of `d` (amortized O(1)).
 up fn Deque.push_back[T](d: *Deque[T], val: T) {
-    if d.len == d.cap {
-        deque_grow[T](d)
-    }
+    if d.len == d.cap { deque_more[T](d) }
     let idx = (d.head + d.len) & (d.cap - 1)
     d.ptr[idx] = val
     d.len += 1
@@ -93,9 +104,7 @@ up fn Deque.push_back[T](d: *Deque[T], val: T) {
 
 /// Push `val` onto the front of `d` (amortized O(1)).
 up fn Deque.push_front[T](d: *Deque[T], val: T) {
-    if d.len == d.cap {
-        deque_grow[T](d)
-    }
+    if d.len == d.cap { deque_more[T](d) }
     d.head = (d.head - 1) & (d.cap - 1)
     d.ptr[d.head] = val
     d.len += 1
@@ -143,6 +152,37 @@ up fn Deque.back[T](d: *Deque[T]) -> ?T {
     return d.ptr[idx]
 }
 
+/// The element at `idx`, to change in place, or null as `get`. The pointer ends when the deque changes.
+up fn Deque.get_ptr[T](d: *Deque[T], idx: i64) -> ?*T {
+    if idx < 0 || idx >= d.len { return null }
+    return &d.ptr[(d.head + idx) & (d.cap - 1)]
+}
+
+/// How many elements it has room for before it takes more memory.
+up fn Deque.capacity[T](d: *Deque[T]) -> i64 {
+    return d.cap
+}
+
+/// Make room for `more` elements beyond those there.
+up fn Deque.reserve[T](d: *Deque[T], more: i64) {
+    if more <= d.cap - d.len { return }
+    if d.len > 0x7FFF_FFFF_FFFF_FFFF - more { panic("out of memory: a Deque could not grow") }
+    deque_grow[T](d, mem.room_pow2(d.len + more, 8))
+    if debug_build() { changed[T](d) }
+}
+
+/// Push each of `items` onto the back, in their order. They must not be the deque's own.
+up fn Deque.extend[T](d: *Deque[T], items: []T) {
+    if items.len == 0 { return }
+    d.reserve(items.len)
+    let at = (d.head + d.len) & (d.cap - 1)
+    let first = if items.len < d.cap - at { items.len } else { d.cap - at }
+    put_block(^d.ptr[at], items[..first])
+    put_block(d.ptr, items[first..])
+    d.len += items.len
+    if debug_build() { changed[T](d) }
+}
+
 /// The element at logical index `idx` (0 is the front), or null when `idx` is outside `0..len`.
 up fn Deque.get[T](d: *Deque[T], idx: i64) -> ?T {
     if idx < 0 || idx >= d.len {
@@ -161,6 +201,8 @@ up type DequeIter[T] = {
     changes: u32,
 }
 
+/// The next item, or null past the last. In a `--debug` build it stops the program if the deque was changed since
+/// the walk began.
 up fn DequeIter.next[T](self: *DequeIter[T]) -> ?T {
     if debug_build() && (self.changes != self.deque.changes || self.len != self.deque.len) {
         panic("a Deque changed while it was being walked")
@@ -173,7 +215,8 @@ up fn DequeIter.next[T](self: *DequeIter[T]) -> ?T {
     return self.deque.ptr[slot]
 }
 
-up fn Deque.iter[T](d: *Deque[T]) -> DequeIter[T] {
+/// The items from front to back: `loop x in d.items() { ... }`.
+up fn Deque.items[T](d: *Deque[T]) -> DequeIter[T] {
     return DequeIter[T] { deque: d, at: 0, len: d.len, changes: d.changes }
 }
 
@@ -210,7 +253,7 @@ test "deque" {
         assert(g != null && g == idx)
     }
     var walked: i64 = 0
-    loop x in d.iter() { walked += x }
+    loop x in d.items() { walked += x }
     assert(walked == 435)
 
     // Pop 5 from front (0..4) and 5 from back (29..25)
@@ -251,7 +294,7 @@ test "bug287 a deque changed while it is walked stops a --debug build, its lengt
     var d = Deque.new[i64](&testing.alloc)
     defer d.free()
     loop i in 0..6 { d.push_back(i) }
-    var it = d.iter()
+    var it = d.items()
     let first = it.next()
     let second = it.next()
     assert(first != null && first == 0 && second != null && second == 1)
@@ -274,4 +317,34 @@ test "bug287 a deque changed while it is walked stops a --debug build, its lengt
 test "bug294 a deque asked for room past any doubling is refused" expects panic("a collection was asked for room for more than 2^62 items") {
     var d = Deque.with_capacity[i64](&testing.alloc, 0x7000_0000_0000_0000)
     d.free()
+}
+
+test fn is(x: ?i64, y: i64) -> bool {
+    return x != null && x == y
+}
+
+test "extend, reserve and get_ptr, wherever the front is" {
+    loop start in 0..20 {
+        loop n in 0..40 {
+            var d = Deque.new[i64](&testing.alloc)
+            defer d.free()
+            loop i in 0..start {
+                d.push_back(-1)
+                assert(is(d.pop_front(), -1))
+            }
+            var a = [0; 40]
+            loop i in 0..n { a[i] = i }
+            d.push_back(100)
+            d.extend(a[..n])
+            d.extend(a[..n])
+            assert(d.len() == 1 + 2 * n && d.capacity() >= d.len())
+            loop i in 0..n { assert(is(d.get(1 + i), i) && is(d.get(1 + n + i), i)) }
+            d.reserve(100)
+            assert(d.capacity() - d.len() >= 100 && is(d.get(0), 100) && d.get_ptr(1 + 2 * n) == null)
+            let p = d.get_ptr(0)
+            assert(p != null)
+            p.* = 7
+            assert(is(d.pop_front(), 7))
+        }
+    }
 }

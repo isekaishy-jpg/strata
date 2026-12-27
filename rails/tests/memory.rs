@@ -173,7 +173,7 @@ fn a_block_not_freed_is_a_leak_at_exit() {
 #[test]
 fn what_std_testing_makes_for_a_test_is_no_leak_of_the_test() {
     // BUG 396: the folder's name, the settings read and a fixture's contents were never given back.
-    let source = "test use std.testing\ntest use std.mem\n\ntest \"folder\" {\n    assert(testing.temp_dir().len > 0)\n}\n\ntest \"fixture\" {\n    assert(testing.fixture(\"p.str\").len > 0)\n}\n\ntest \"its own\" {\n    let _ = mem.heap_alloc(77)\n    assert(testing.temp_dir().len > 0)\n}\n";
+    let source = "test use std.testing\ntest use std.mem\n\ntest \"folder\" {\n    assert(testing.temp_dir().len > 0)\n}\n\ntest \"fixture\" {\n    assert(testing.fixture(\"p.str\").len > 0)\n}\n\ntest \"its own\" {\n    let _ = mem.alloc_bytes(&mem.heap, 77)\n    assert(testing.temp_dir().len > 0)\n}\n";
     let (code, _, err) = rails("testing", source, &["--test"]);
     assert_eq!(code, 0, "{err}");
     assert!(err.contains("test \"folder\" ... ok") && err.contains("test \"fixture\" ... ok"), "{err}");
@@ -243,7 +243,7 @@ fn the_programs_own_stops_and_foreign_calls_end_the_run_by_name() {
 #[test]
 fn a_run_that_would_take_more_memory_than_rails_may_ends_not_checked() {
     // 64 MB blocks kept for ever: past `--max-memory 1` the run ends, said why, and rails ran.
-    let src = "use std.mem\n\nup fn main() -> i64 {\n    var total: i64 = 0\n    loop i in 0..200 {\n        let p = mem.heap_alloc(64 << 20)\n\
+    let src = "use std.mem\n\nup fn main() -> i64 {\n    var total: i64 = 0\n    loop i in 0..200 {\n        let p = mem.alloc_bytes(&mem.heap, 64 << 20)\n\
                \x20       p[0] = 1\n        total += p[0] as i64\n    }\n    return total\n}\n";
     let (code, _, err) = rails("limit", src, &["--max-memory", "1"]);
     assert_eq!(code, 0, "{err}");
@@ -332,4 +332,21 @@ fn a_value_never_written_is_told_from_where_it_was_read() {
         assert_eq!(code, 0, "{err}");
         assert!(err.contains(&format!("uses a value read from memory that was never written: {of}")), "{body}: {err}");
     }
+}
+
+/// A check leaves out the tables of `std`, and the exact engine, which runs what was checked, had
+/// zeros for them: a float was never done being written.
+#[test]
+fn the_tables_of_std_are_there_when_a_checked_program_runs() {
+    let src = "use std.fmt\nuse std.num\n\nup fn main() -> i64 {\n    let x = num.parse_f64(\"2.5e30\") catch 0.0\n    fmt.println(\"{} {}\", x, 0.1 + 0.2)\n    return 0\n}\n";
+    let (code, out, err) = rails("tables", src, &[]);
+    assert_eq!((code, out.trim_end()), (0, "2500000000000000000000000000000 0.30000000000000004"), "{err}");
+}
+
+/// `mem.unfilled` leaves the memory unwritten here, where a `--debug` build fills it with a pattern.
+#[test]
+fn what_was_never_put_in_unfilled_room_is_not_read() {
+    let src = "use std.mem\n\nup fn main() -> i64 {\n    var a = mem.unfilled[[16]i64]()\n    loop i in 0..5 { a[i] = i }\n    var s: i64 = 0\n    loop i in 0..5 { s += a[i] }\n    if s != 10 { return 1 }\n    if a[5] == 3 { return 2 }\n    return 0\n}\n";
+    let (_, _, err) = rails("unfilled", src, &[]);
+    assert!(err.contains("finding: the program uses a value read from memory that was never written") && err.contains("in main (p.str:9)") && err.matches("finding").count() == 1, "{err}");
 }

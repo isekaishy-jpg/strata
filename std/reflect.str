@@ -73,6 +73,9 @@ up type TypeInfo = {
     // Whether the tag is read as a signed number (a choice with negative values).
     tag_signed: bool,
     flag_at: i64,
+    // A record's bytes as they are when no field is given, then a byte for each field, 1 where it has a default; null where
+    // none has. The compiler writes it only in a program that can come to what reads it.
+    start: ?^u8,
 }
 
 /// A value of any type, seen through its description: `reflect.of(&x)`.
@@ -255,4 +258,220 @@ fn same_bytes(a: *u8, b: *u8, n: i64) -> bool {
 /// Whether `a` and `b` have the same length and the same bytes: what `==` on two texts calls.
 up fn same_text(a: str, b: str) -> bool {
     return a.len == b.len && same_bytes(a.ptr as *u8, b.ptr as *u8, a.len)
+}
+
+// ---------------------------------------------------------------------------
+// Writing
+
+/// Whether `a` is a record whose field number `i` has a default, as `start` puts there. One whose default takes running a
+/// function has none here.
+up fn Any.has_default(a: Any, i: i64) -> bool {
+    let from = a.info.start
+    return from != null && from[a.info.size + i] != 0
+}
+
+fn copy_all(to: *u8, from: *u8, n: i64) {
+    var i: i64 = 0
+    loop i + 8 <= n {
+        (at(to, i) as *u64).* = (at(from, i) as *u64).*
+        i += 8
+    }
+    loop i < n {
+        at(to, i).* = at(from, i).*
+        i += 1
+    }
+}
+
+fn zero_all(to: *u8, n: i64) {
+    var i: i64 = 0
+    loop i + 8 <= n {
+        (at(to, i) as *u64).* = 0
+        i += 8
+    }
+    loop i < n {
+        at(to, i).* = 0
+        i += 1
+    }
+}
+
+/// Make `a` what its type is before anything is said: a record with every default in its place, and zeros for all else.
+/// Whatever `a` held is written over.
+up fn Any.start(a: Any) {
+    let from = a.info.start
+    if from != null { copy_all(a.ptr, from as *u8, a.info.size) } else { zero_all(a.ptr, a.info.size) }
+}
+
+// The low `n` bytes of `x`, 1, 2, 4 or 8, at `p`.
+fn put_low(p: *u8, n: i64, x: u64) {
+    if n == 8 { (p as *u64).* = x }
+    if n == 4 { (p as *u32).* = (x & 0xFFFFFFFF) as u32 }
+    if n == 2 { (p as *u16).* = (x & 0xFFFF) as u16 }
+    if n == 1 { p.* = (x & 0xFF) as u8 }
+}
+
+/// Make the whole number `a` hold `x`. False, and nothing done, when `a` is no whole number or `x` does not fit it.
+up fn Any.set_int(a: Any, x: i64) -> bool {
+    let bits = a.info.size * 8
+    if a.info.kind == Kind.Int {
+        if bits < 64 && (x >= 1 << (bits - 1) || x < -(1 << (bits - 1))) { return false }
+    } else if a.info.kind != Kind.Uint || x < 0 || bits < 64 && (x >> bits) != 0 {
+        return false
+    }
+    put_low(a.ptr, a.info.size, x as u64)
+    return true
+}
+
+/// `set_int` for a number that may be past the largest `i64`.
+up fn Any.set_uint(a: Any, x: u64) -> bool {
+    if (x >> 63) == 0 { return a.set_int(x as i64) }
+    if a.info.kind != Kind.Uint || a.info.size != 8 { return false }
+    put_low(a.ptr, a.info.size, x)
+    return true
+}
+
+/// Make the float `a` hold `x`, rounded to an `f32` where it is one. False, and nothing done, when `a` is no float.
+up fn Any.set_float(a: Any, x: f64) -> bool {
+    if a.info.kind != Kind.Float { return false }
+    if a.info.size == 4 { (a.ptr as *f32).* = x as f32 } else { (a.ptr as *f64).* = x }
+    return true
+}
+
+/// Make the `bool` `a` hold `x`. False, and nothing done, when `a` is none.
+up fn Any.set_bool(a: Any, x: bool) -> bool {
+    if a.info.kind != Kind.Bool { return false }
+    a.ptr.* = if x { 1 } else { 0 }
+    return true
+}
+
+/// Whether `a` is text: a `str`, or a type made from it.
+up fn Any.is_text(a: Any) -> bool {
+    var info: ?*TypeInfo = a.info
+    if a.info.kind != Kind.Slice { return false }
+    loop info != null {
+        if info == type_info(str) { return true }
+        info = info.base
+    }
+    return false
+}
+
+/// Make the text `a` be `x`, whose bytes must stay as long as `a` is used. False, and nothing done, when `a` is no text.
+up fn Any.set_text(a: Any, x: str) -> bool {
+    if !a.is_text() { return false }
+    (a.ptr as *str).* = x
+    return true
+}
+
+/// Make the slice `a` be the `n` items at `items`, which must be of its elements' type and stay as long as `a` is used.
+/// False, and nothing done, when `a` is no slice.
+up fn Any.set_slice(a: Any, items: *u8, n: i64) -> bool {
+    if a.info.kind != Kind.Slice { return false }
+    (a.ptr as *i64).* = items as i64
+    (at(a.ptr, 8) as *i64).* = n
+    return true
+}
+
+/// Make the optional `a` hold a value, and give what is there to be written: it is not a value until it is. A `?*T` or a
+/// `?fn` is the pointer itself, given as a `*T`. Null when `a` is no optional.
+up fn Any.fill(a: Any) -> ?Any {
+    let elem = a.info.elem
+    if a.info.kind != Kind.Optional || elem == null { return null }
+    if a.info.flag_at >= 0 { at(a.ptr, a.info.flag_at).* = 1 }
+    return Any { ptr: a.ptr, info: elem }
+}
+
+/// Make the optional `a` null. False, and nothing done, when it is none.
+up fn Any.set_null(a: Any) -> bool {
+    if a.info.kind != Kind.Optional { return false }
+    if a.info.flag_at >= 0 { at(a.ptr, a.info.flag_at).* = 0 } else { (a.ptr as *i64).* = 0 }
+    return true
+}
+
+/// Make the choice `a` the variant `v`, one of its own. What `v` holds is to be written next, each of `v.fields` by
+/// `a.field(f)`: it is not a value until it is. False, and nothing done, when `a` is no choice.
+up fn Any.set_variant(a: Any, v: *Variant) -> bool {
+    if a.info.kind != Kind.Choice { return false }
+    put_low(a.ptr, a.info.tag_size, v.tag as u64)
+    return true
+}
+
+/// Make the bit field `f` of the record `a` hold `x`. False, and nothing done, when `x` does not fit it.
+up fn set_bit_field(a: Any, f: *Field, x: i64) -> bool {
+    let w = f.bit_width
+    if f.info.kind == Kind.Int && w < 64 && (x >= 1 << (w - 1) || x < -(1 << (w - 1))) { return false }
+    if f.info.kind != Kind.Int && w < 64 && (x < 0 || (x >> w) != 0) { return false }
+    let of = a.field(f)
+    let was = of.int()
+    if was == null { return false }
+    let mask = if w >= 64 { ~(0 as u64) } else { (((1 as u64) << w as u64) -% 1) << f.bit_offset as u64 }
+    put_low(of.ptr, of.info.size, (was as u64 & ~mask) | ((x as u64) << f.bit_offset as u64) & mask)
+    return true
+}
+
+/// The place of the field named `name` among `fields`, or null.
+up fn field_named(fields: []Field, name: str) -> ?i64 {
+    loop i in 0..fields.len { if same_text(fields[i].name, name) { return i } }
+    return null
+}
+
+/// The variant of a choice named `name`, or null.
+up fn TypeInfo.variant_named(t: *TypeInfo, name: str) -> ?*Variant {
+    loop i in 0..t.variants.len { if same_text(t.variants[i].name, name) { return &t.variants[i] } }
+    return null
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+test type Shape = | Dot | Round(f64) | Box(i32, i32)
+test let LOUD: f32 = 0.5
+test type Inner = { far: f32 = LOUD * 2.0, name: str = "none", kind: Shape = Shape.Box(3, 4) }
+test fn twice(x: i64) -> i64 { return x * 2 }
+test type Outer = { id: u16, on: bool = true, inner: Inner = Inner { far: 7.0 }, maybe: ?i64 = 9, none: ?i64 = null, low: u32:3 = 5, high: i32:5 = -2, all: [2]i64 = [1, 2], act: fn(i64) -> i64 = twice }
+
+test "a record starts as its defaults say" {
+    var o: Outer = Outer { id: 1, on: false, maybe: null }
+    let a = of(&o)
+    a.start()
+    assert(o.id == 0 && o.on && o.inner.far == 7.0 && o.inner.name == "none" && o.none == null && o.low == 5 && o.high == -2)
+    let m = o.maybe
+    assert(m != null && m == 9 && o.all[1] == 2 && o.act(4) == 8)
+    match o.inner.kind {
+        Box(w, h) => assert(w == 3 && h == 4)
+        _ => assert(false)
+    }
+    assert(!a.has_default(0) && a.has_default(1) && a.has_default(4))
+    var i = Inner { far: 0.0 }
+    of(&i).start()
+    assert(i.far == 1.0)
+}
+
+test "what is set is what is read, and what does not fit is refused" {
+    var o: Outer = Outer { id: 1 }
+    let a = of(&o)
+    let f = a.info.fields
+    assert(a.field(&f[0]).set_int(65535) && o.id == 65535 && !a.field(&f[0]).set_int(65536) && !a.field(&f[0]).set_int(-1) && o.id == 65535)
+    assert(a.field(&f[1]).set_bool(false) && !o.on && !a.field(&f[1]).set_int(1) && !a.field(&f[0]).set_float(1.0))
+    let i = a.field(&f[2])
+    assert(i.field(&i.info.fields[0]).set_float(2.5) && o.inner.far == 2.5)
+    assert(i.field(&i.info.fields[1]).set_text("new") && o.inner.name == "new")
+    let k = i.field(&i.info.fields[2])
+    let v = k.info.variant_named("Round")
+    assert(v != null && k.info.variant_named("Square") == null)
+    assert(k.set_variant(v) && k.field(&v.fields[0]).set_float(1.5))
+    match o.inner.kind {
+        Round(r) => assert(r == 1.5)
+        _ => assert(false)
+    }
+    let into = a.field(&f[4]).fill()
+    assert(into != null && into.set_int(-5))
+    let n = o.none
+    assert(n != null && n == -5)
+    assert(a.field(&f[3]).set_null() && o.maybe == null && !a.set_null())
+    assert(set_bit_field(a, &f[5], 7) && !set_bit_field(a, &f[5], 8) && o.low == 7 && o.high == -2)
+    assert(set_bit_field(a, &f[6], -16) && !set_bit_field(a, &f[6], -17) && !set_bit_field(a, &f[6], 16) && o.high == -16 && o.low == 7)
+    let place = field_named(f, "all")
+    assert(place != null && place == 7 && field_named(f, "nothing") == null)
+    var big: u64 = 0
+    assert(of(&big).set_uint(0xFFFFFFFFFFFFFFFF) && big == 0xFFFFFFFFFFFFFFFF)
 }

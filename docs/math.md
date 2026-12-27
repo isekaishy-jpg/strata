@@ -51,7 +51,7 @@ up fn main() -> i64 {
 A NaN is one value. It equals nothing, itself included, also inside a record or an array.
 
 - `min`, `max` and `clamp` let a NaN through, whichever argument it is, and take `-0.0` as below `0.0`. `min_num` and `max_num` pass over a NaN and give the other argument.
-- `math.compare` orders every float: `-0.0` before `0.0`, and a NaN after everything. So `sort.quicksort(xs, math.compare)` sorts floats that hold NaNs.
+- `cmp.compare` orders every float: `-0.0` before `0.0`, and a NaN after everything. So `sort.sort(xs, cmp.compare)` sorts floats that hold NaNs.
 - Where a float's bits become data (`f64_to_bits`, `std.bin`, a hash), every NaN is the one NaN, `0x7FF8000000000000`, or `0x7FC00000` for an `f32`. Only copying a float's bytes keeps its own.
 
 ## Functions of numbers
@@ -99,6 +99,7 @@ A `fast_` function gives up accuracy for time. It is just as deterministic, and 
 A vector is a fixed array of numbers. `[3]f32` is a place, `[4]u8` a colour; there is no other type for one.
 
 ~~~strata
+use std.cmp
 use std.fmt
 use std.math
 
@@ -109,7 +110,7 @@ up fn main() -> i64 {
     fmt.println("{} {}", math.dot(a, b), math.cross(a, b))
     fmt.println("{} {}", a.zyx, a.xy)
     fmt.println("{}", math.max(a, 2.5))
-    fmt.println("{}", math.select(math.lt(a, 2.5), a, 0.0))
+    fmt.println("{}", math.select(cmp.lt(a, 2.5), a, 0.0))
     return 0
 }
 ~~~
@@ -118,7 +119,7 @@ up fn main() -> i64 {
 
 **Letters name elements** of an array of two to four: `x y z w`, or `r g b a` for a colour. `v.x` is one element, `v.zyx` a new array, and `v.xy = [1.0, 2.0]` sets two.
 
-**A function of `std.math` takes an array as it takes a number**, an element at a time, when all its arguments are of one number type: `math.sin(v)`, `math.clamp(v, 0.0, 1.0)`. One that gives two results or takes another type besides (`modf`, `ldexp`, `fast_powi`) does not. Neither does a function of your own, which a loop calls.
+**A function of `std.math` or `std.cmp` takes an array as it takes a number**, an element at a time, when all its arguments are of one number type: `math.sin(v)`, `math.clamp(v, 0.0, 1.0)`, `cmp.lt(a, b)`. One that gives two results or takes another type besides (`modf`, `ldexp`, `fast_powi`) does not. Neither does a function of your own, which a loop calls.
 
 **These combine a vector's elements:**
 

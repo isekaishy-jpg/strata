@@ -90,14 +90,19 @@ pub struct Thread {
     pub fls: Vec<(usize, u64)>,
     /// What it ended with, once its first function has returned.
     pub ended: Option<i64>,
+    /// What `SetThreadDescription` named it.
+    pub name: String,
 }
 
 impl Thread {
     pub fn new(index: usize, frames: Vec<super::machine::Frame>) -> Thread {
         // Windows numbers threads by fours; rails' start where a small program's would.
-        Thread { id: 4 + 4 * index as u32, frames, state: State::Running, last_error: 0, locals: HashMap::new(), fls: Vec::new(), ended: None }
+        Thread { id: 4 + 4 * index as u32, frames, state: State::Running, last_error: 0, locals: HashMap::new(), fls: Vec::new(), ended: None, name: String::new() }
     }
 }
+
+/// What `GetCurrentThread` gives.
+const THIS_THREAD: u64 = -2i64 as u64;
 
 /// An event made with `CreateEventW`.
 pub struct Event {
@@ -486,6 +491,24 @@ impl Machine<'_> {
                 let h = self.new_handle(super::shims::Handle::Thread(t));
                 self.choice_point();
                 Some(h)
+            }
+            // Not a handle but a number that stands for whichever thread uses it.
+            "GetCurrentThread" => Some(THIS_THREAD),
+            "SetThreadDescription" | "GetThreadDescription" => {
+                let t = match self.handles.get(&arg(0)) {
+                    Some(super::shims::Handle::Thread(t)) => *t,
+                    _ if arg(0) == THIS_THREAD => self.cur,
+                    // HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE)
+                    _ => return Ok(Some(Some(0x8007_0006))),
+                };
+                if name.starts_with('S') {
+                    self.threads[t].name = self.wide(arg(1))?;
+                } else {
+                    let named = self.threads[t].name.clone();
+                    let at = self.give_new(super::memory::Source::Local, &named)?;
+                    self.put_u64(arg(1), at)?;
+                }
+                Some(0)
             }
             "GetCurrentThreadId" => Some(self.threads[self.cur].id as u64),
             "GetExitCodeThread" => match self.handles.get(&arg(0)) {

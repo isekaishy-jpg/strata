@@ -18,6 +18,9 @@
 //! they are of, so what is stored in four bytes is worked in four (`Rows::whole`). A comparison and a shift
 //! down need the number itself, and are done in lanes that hold it: `Turn::range` says how large each
 //! may be.
+//!
+//! What goes up with the count, `i * 3 + b`, is a row too (`Going`): made once for the first turns, and moved
+//! on by what a row's worth of turns adds. Another that goes up by as much is that row and a number.
 
 use crate::ast::{BinaryOp, UnaryOp};
 use crate::codegen::emit::{for_each_term_use, for_each_use};
@@ -341,6 +344,8 @@ struct Turn {
     apart: Vec<(usize, usize)>,
     /// The least and the most a value from before the loop can be, where how it was made says so.
     limits: HashMap<VReg, (i128, i128)>,
+    /// The least and the most the count is in a turn.
+    counts: (i128, i128),
     /// What was cut before the loop, to what, and the value that is: the same cut again is that one.
     cuts: Vec<((VReg, MemSize, bool), VReg)>,
 }
@@ -762,7 +767,8 @@ impl Turn {
             for_each_term_use(&b.term, |u| *here.entry(u).or_default() += 1);
         }
         let after = |v: VReg| shape.uses[v] > here.get(&v).copied().unwrap_or(0);
-        let mut t = Turn { nodes: r.nodes, places: r.places, limits: r.limits, cuts: r.cuts, writes: ends.written.iter().map(|w| (w.0, w.1)).collect(), totals: Vec::new(), count_after: after(l.count), side_by_side: 0, apart: Vec::new() };
+        let counts = (l.start.unwrap_or(i64::MIN) as i128, l.end.unwrap_or(i64::MAX) as i128 - 1);
+        let mut t = Turn { counts, nodes: r.nodes, places: r.places, limits: r.limits, cuts: r.cuts, writes: ends.written.iter().map(|w| (w.0, w.1)).collect(), totals: Vec::new(), count_after: after(l.count), side_by_side: 0, apart: Vec::new() };
         // What a variable is left with: what it had and each turn's share, or nothing that is read.
         let mut left: Vec<(VReg, Id)> = ends.values.into_iter().filter(|v| v.0 != l.count).collect();
         left.sort_unstable();
@@ -920,11 +926,21 @@ impl Turn {
         const ALL: (i128, i128) = (i64::MIN as i128, i64::MAX as i128);
         let within = |r: (i128, i128)| if r.0 >= ALL.0 && r.1 <= ALL.1 { r } else { ALL };
         match self.nodes[n] {
-            Node::Sum(ref s) => match (s.constant(), &s.terms[..], s.turn) {
-                (Some(c), ..) => (c as i128, c as i128),
-                (None, &[(Base::Value(v), 1)], 0) => self.limits.get(&v).map_or(ALL, |&(a, b)| within((a + s.off as i128, b + s.off as i128))),
-                _ => ALL,
-            },
+            Node::Sum(ref s) => {
+                let mut r = (s.off as i128, s.off as i128);
+                let mut add = |(a, b): (i128, i128), by: i64| {
+                    let (a, b) = (a * by as i128, b * by as i128);
+                    r = (r.0.saturating_add(a.min(b)), r.1.saturating_add(a.max(b)));
+                };
+                for t in &s.terms {
+                    let Some(&limits) = (if let Base::Value(v) = t.0 { self.limits.get(&v) } else { None }) else { return ALL };
+                    add(limits, t.1);
+                }
+                if s.turn != 0 {
+                    add(self.counts, s.turn);
+                }
+                within(r)
+            }
             Node::Loaded { place, signed } => held(self.places[place].size, signed),
             Node::Cut { x, size, signed } => {
                 let (all, x) = (held(size, signed), self.range(x));
@@ -1025,7 +1041,7 @@ impl Turn {
     fn work(&self) -> usize {
         let mut roots: Vec<Id> = self.writes.iter().map(|w| w.1).collect();
         roots.extend(self.totals.iter().map(|t| t.share));
-        self.reached(&roots).iter().filter(|&&n| !matches!(self.nodes[n], Node::Sum(_) | Node::Real { .. } | Node::Held { .. })).count() + self.writes.len() + self.totals.len()
+        self.reached(&roots).iter().filter(|&&n| !matches!(self.nodes[n], Node::Sum(Sum { turn: 0, .. }) | Node::Real { .. } | Node::Held { .. })).count() + self.writes.len() + self.totals.len()
     }
 
     fn write_by(&mut self, f: &mut IrFn, l: &Loop, (start, turns): (i64, i64), n: usize) -> Option<()> {
@@ -1033,7 +1049,7 @@ impl Turn {
         let groups = turns / n as i64;
         let work = self.work();
 
-        let mut rows = Rows { turn: self, f, n, once: Vec::new(), now: Vec::new(), same: Vec::new(), held: Vec::new(), made: Vec::new(), placed: Vec::new(), at: At::Turn(start) };
+        let mut rows = Rows { turn: self, f, n, once: Vec::new(), now: Vec::new(), same: Vec::new(), held: Vec::new(), made: Vec::new(), placed: Vec::new(), going: Vec::new(), begun: Vec::new(), taken_in: 0, start: Some(start), at: At::Turn(start) };
         // One row's worth, to see that it can be done and what it comes to.
         rows.group(&each)?;
         let one = code_len(&rows.now);
@@ -1074,6 +1090,7 @@ impl Turn {
             now.push(Instr::Copy { dst: count, src: first });
             totals = rows.nothing_yet(&each, &mut now);
             turns_block = Some((rows.rows_turn(&each, &totals, count)?, count));
+            now.append(&mut rows.begun);
         }
         rows.put_to_totals(&each, &totals, Many::Known(turns), &mut ends);
         if rows.turn.count_after {
@@ -1124,12 +1141,12 @@ impl Turn {
     fn write_first_by(&mut self, f: &mut IrFn, l: &Loop, n: usize) -> Option<Vec<BasicBlock>> {
         let each: Vec<Share> = (0..self.totals.len()).map(|k| self.shared(k, l.turns, n)).collect();
         let work = self.work();
-        let mut rows = Rows { turn: self, f, n, once: Vec::new(), now: Vec::new(), same: Vec::new(), held: Vec::new(), made: Vec::new(), placed: Vec::new(), at: At::Count(l.count) };
+        let mut rows = Rows { turn: self, f, n, once: Vec::new(), now: Vec::new(), same: Vec::new(), held: Vec::new(), made: Vec::new(), placed: Vec::new(), going: Vec::new(), begun: Vec::new(), taken_in: 0, start: l.start, at: At::Count(l.count) };
         let mut nothing = Vec::new();
         let totals = rows.nothing_yet(&each, &mut nothing);
         let turn = rows.rows_turn(&each, &totals, l.count)?;
         // (Both step the count and ask about it.)
-        if code_len(&turn) * 3 > (work + 2) * n * 2 {
+        if (code_len(&turn) - rows.taken_in) * 3 > (work + 2) * n * 2 {
             return None;
         }
 
@@ -1185,6 +1202,7 @@ impl Turn {
             blocks.push(BasicBlock { id, instrs: std::mem::take(&mut before), term: Terminator::Branch { cond: apart, then_bb: id + 1, else_bb: header } });
         }
         before.append(&mut nothing);
+        before.append(&mut rows.begun);
         blocks.push(BasicBlock { id: id + 1, instrs: before, term: Terminator::Jump(id + 2) });
         let mut turn = turn;
         let more = below(rows.f, l.count, stop, &mut turn);
@@ -1335,7 +1353,25 @@ struct Rows<'t> {
     made: Vec<((Id, Kind), VReg)>,
     /// Where the rows of places are, for these turns.
     placed: Vec<(usize, VReg)>,
+    /// The rows that go up with the count, and what begins them, done where the count begins.
+    going: Vec<Going>,
+    begun: Vec<Instr>,
+    /// How many instructions only work out an address that a load or a store takes in.
+    taken_in: usize,
+    /// The first turn, where it is known.
+    start: Option<i64>,
     at: At,
+}
+
+/// A row of what `sum` comes to in the turns from the one that is done on; from turn `first` on where they are
+/// written one after another.
+struct Going {
+    sum: Sum,
+    kind: Kind,
+    first: i64,
+    row: VReg,
+    /// What is added to it where they are a loop.
+    step: Option<VReg>,
 }
 
 impl Rows<'_> {
@@ -1346,6 +1382,9 @@ impl Rows<'_> {
         self.held.clear();
         self.made.clear();
         self.placed.clear();
+        self.going.clear();
+        self.begun.clear();
+        self.taken_in = 0;
     }
 
     fn ty(&self, of: Kind) -> IrTy {
@@ -1421,7 +1460,9 @@ impl Rows<'_> {
 
     /// Where the row of place `p` is.
     fn address(&mut self, p: usize) -> VReg {
-        if let Some(had) = self.placed.iter().find(|x| x.0 == p) {
+        // (In a loop each load and store takes the working out in, or as many as should share it:
+        // `opt::share_addresses`.)
+        if let (Some(had), At::Turn(_)) = (self.placed.iter().find(|x| x.0 == p), self.at) {
             return had.1;
         }
         let at = self.turn.places[p].at.clone();
@@ -1436,6 +1477,9 @@ impl Rows<'_> {
                 if shift > 0 {
                     by = new_value(self.f, IrTy::I64);
                     self.now.push(Instr::ShlImm { dst: by, src: count, shift });
+                }
+                if shift <= 3 && at.turn > 0 {
+                    self.taken_in += 1 + (shift > 0) as usize + (off != 0) as usize;
                 }
                 (self.whole_number(if at.turn < 0 { BinaryOp::Sub } else { BinaryOp::Add }, base, by), off)
             }
@@ -1576,6 +1620,12 @@ impl Rows<'_> {
             turn.push(Instr::BinOp { dst, op, lhs: totals[k], rhs: share, ty, signed: true });
             turn.push(Instr::Copy { dst: totals[k], src: dst });
         }
+        for k in 0..self.going.len() {
+            let Going { kind, row, step, .. } = self.going[k];
+            let (ty, dst) = (self.ty(kind), new_value(self.f, self.ty(kind)));
+            turn.push(Instr::BinOp { dst, op: BinaryOp::Add, lhs: row, rhs: step?, ty, signed: true });
+            turn.push(Instr::Copy { dst: row, src: dst });
+        }
         let next = new_value(self.f, IrTy::I64);
         turn.push(Instr::AddImm { dst: next, src: count, imm: self.n as i64 });
         turn.push(Instr::Copy { dst: count, src: next });
@@ -1669,6 +1719,167 @@ impl Rows<'_> {
         self.math(MathOp::Extend, [v; 3], ty)
     }
 
+    /// The number that `s` is for every turn, in every lane.
+    fn same_in_all(&mut self, s: Sum, kind: Kind) -> VReg {
+        let one = self.sum(&s);
+        let x = add_node(&mut self.turn.nodes, Node::Sum(s));
+        self.had(x, kind).unwrap_or_else(|| self.everywhere(x, one, kind))
+    }
+
+    /// What `s`, which goes up with the count, comes to in each turn.
+    fn going(&mut self, s: &Sum, kind: Kind) -> VReg {
+        let ty = self.ty(kind);
+        if let Some(had) = self.going.iter().find(|g| g.kind == kind && g.sum.turn == s.turn) {
+            let (row, mut more) = (had.row, s.plus(&had.sum, -1));
+            if let At::Turn(k) = self.at {
+                more.off = more.off.wrapping_add(s.turn.wrapping_mul(k.wrapping_sub(had.first)));
+            }
+            if more.constant() == Some(0) {
+                return row;
+            }
+            let (more, dst) = (self.same_in_all(more, kind), new_value(self.f, ty));
+            self.now.push(Instr::BinOp { dst, op: BinaryOp::Add, lhs: row, rhs: more, ty, signed: true });
+            return dst;
+        }
+        let (start, count) = match self.at {
+            At::Turn(k) => (Some(k), None),
+            At::Count(count) => (self.start, Some(count)),
+        };
+        // What the first turn has, and what each has more: in the numbers themselves where all of it is known.
+        let mut first = Sum { turn: 0, ..s.clone() };
+        match (start, count) {
+            (Some(k), _) => first.off = first.off.wrapping_add(s.turn.wrapping_mul(k)),
+            (None, count) => first = first.plus(&Sum { terms: vec![(Base::Value(count.expect("it is one of the two")), 1)], ..Sum::default() }, s.turn),
+        }
+        let known = first.constant();
+        let mut words = vec![0u64; (kind.bytes() * self.n).div_ceil(8)];
+        for k in 0..self.n {
+            let (at, number) = (k * kind.bytes(), s.turn.wrapping_mul(k as i64).wrapping_add(known.unwrap_or(0)) as u64);
+            words[at / 8] |= (number & u64::MAX >> (64 - 8 * kind.bytes())) << (8 * (at % 8));
+        }
+        let mut parts: Vec<VReg> = words.iter().map(|&w| self.constant(w as i64)).collect();
+        let mut op = MathOp::Word;
+        while op == MathOp::Word || parts.len() > 1 {
+            let whole = parts.len() / 2;
+            if parts.len() > 1 {
+                op = MathOp::Join;
+            }
+            let ty = IrTy::Wide { of: kind, n: (self.n / whole.max(1)) as u8 };
+            parts = parts
+                .chunks(2)
+                .map(|two| {
+                    let dst = new_value(self.f, ty);
+                    self.once.push(Instr::Math { dst, op, args: [two[0], two[two.len() - 1], two[0]], ty });
+                    dst
+                })
+                .collect();
+            if op == MathOp::Word {
+                break;
+            }
+        }
+        let mut row = parts[0];
+        if known.is_none() {
+            let (all, dst) = (self.same_in_all(first, kind), new_value(self.f, ty));
+            self.once.push(Instr::BinOp { dst, op: BinaryOp::Add, lhs: row, rhs: all, ty, signed: true });
+            row = dst;
+        }
+        let mut step = None;
+        if count.is_some() {
+            let dst = new_value(self.f, ty);
+            self.begun.push(Instr::Copy { dst, src: row });
+            row = dst;
+            step = Some(self.same_in_all(Sum::number(s.turn.wrapping_mul(self.n as i64)), kind));
+        }
+        self.going.push(Going { sum: s.clone(), kind, first: start.unwrap_or(0), row, step });
+        row
+    }
+
+    /// The sum that `l op r` is, of which only the lowest `bytes` bytes are asked for.
+    fn a_sum(&mut self, op: BinaryOp, l: Id, r: Id, signed: bool, bytes: usize) -> Option<Id> {
+        let (a, b) = (self.turn.uncut(l, bytes), self.turn.uncut(r, bytes));
+        if (a, b) == (l, r) || [a, b].iter().any(|&x| !matches!(self.turn.nodes[x], Node::Sum(_))) {
+            return None;
+        }
+        let of = whole_op(&mut self.turn.nodes, op, a, b, signed);
+        matches!(self.turn.nodes[of], Node::Sum(_)).then_some(of)
+    }
+
+    /// The low eight bytes of each product of `l` and `r`: there is an instruction for the halves of them.
+    fn product(&mut self, l: Id, r: Id) -> Option<VReg> {
+        let ty = self.ty(Kind::I64);
+        let (a, b) = (self.whole(l, 8)?, self.whole(r, 8)?);
+        let (x, y) = (self.turn.range(l), self.turn.range(r));
+        for signed in [false, true] {
+            let half = if signed { Kind::I32 } else { Kind::U32 };
+            if holds(half, x) && holds(half, y) {
+                return Some(self.math(MathOp::LowHalves(signed), [a, b, a], ty));
+            }
+        }
+        // One that has a sign and 32 bits by one that is any number: the low half of that taken with a sign, and
+        // what is above it one more where the low half was taken as less than nothing.
+        for (one, any, x, y) in [(a, b, x, r), (b, a, y, l)] {
+            if !holds(Kind::I32, x) {
+                continue;
+            }
+            let round = 1i64 << 31;
+            let above = match self.turn.nodes[y].clone() {
+                Node::Sum(s) if s.turn == 0 => {
+                    let (from, shifted, dst) = (self.sum(&s.plus(&Sum::number(round), 1)), new_value(self.f, IrTy::I64), new_value(self.f, ty));
+                    self.once.push(Instr::ShrImm { dst: shifted, src: from, shift: 32, signed: false });
+                    self.once.push(Instr::Splat { dst, src: shifted, ty });
+                    dst
+                }
+                _ => {
+                    let round = self.same_in_all(Sum::number(round), Kind::I64);
+                    let up = self.row_of(BinaryOp::Add, any, round, ty);
+                    self.math(MathOp::DownBy(32), [up; 3], self.ty(Kind::U64))
+                }
+            };
+            let low = self.math(MathOp::LowHalves(true), [one, any, one], ty);
+            let above = self.math(MathOp::LowHalves(false), [one, above, one], ty);
+            let above = self.math(MathOp::UpBy(32), [above; 3], ty);
+            return Some(self.row_of(BinaryOp::Add, low, above, ty));
+        }
+        // The high half of each by the low half of the other lies in the product's high half; two high halves
+        // lie past it.
+        let mut above: Option<VReg> = None;
+        for (x, high, low) in [(l, a, b), (r, b, a)] {
+            if holds(Kind::U32, self.turn.range(x)) {
+                continue;
+            }
+            let high = match self.turn.nodes[x].clone() {
+                Node::Sum(s) if s.turn == 0 => {
+                    let (one, shifted) = (self.sum(&s), new_value(self.f, IrTy::I64));
+                    self.once.push(Instr::ShrImm { dst: shifted, src: one, shift: 32, signed: false });
+                    let dst = new_value(self.f, ty);
+                    self.once.push(Instr::Splat { dst, src: shifted, ty });
+                    dst
+                }
+                _ => self.math(MathOp::DownBy(32), [high; 3], self.ty(Kind::U64)),
+            };
+            let part = self.math(MathOp::LowHalves(false), [high, low, high], ty);
+            above = Some(match above {
+                None => part,
+                Some(other) => self.row_of(BinaryOp::Add, other, part, ty),
+            });
+            // A number by itself.
+            if l == r {
+                above = above.map(|v| self.math(MathOp::UpBy(1), [v; 3], ty));
+                break;
+            }
+        }
+        let low = self.math(MathOp::LowHalves(false), [a, b, a], ty);
+        let Some(above) = above else { return Some(low) };
+        let above = self.math(MathOp::UpBy(32), [above; 3], ty);
+        Some(self.row_of(BinaryOp::Add, low, above, ty))
+    }
+
+    fn row_of(&mut self, op: BinaryOp, lhs: VReg, rhs: VReg, ty: IrTy) -> VReg {
+        let dst = new_value(self.f, ty);
+        self.now.push(Instr::BinOp { dst, op, lhs, rhs, ty, signed: true });
+        dst
+    }
+
     /// The number `src`, worked out before, in every lane.
     fn everywhere(&mut self, x: Id, src: VReg, kind: Kind) -> VReg {
         let ty = self.ty(kind);
@@ -1719,6 +1930,7 @@ impl Rows<'_> {
                 let one = self.sum(&s);
                 return Some(self.everywhere(x, one, kind));
             }
+            Node::Sum(s) => self.going(&s, kind),
             Node::Loaded { place, signed } => {
                 let size = mem_size_bytes(self.turn.places[place].size) as usize;
                 if size > bytes {
@@ -1749,10 +1961,16 @@ impl Rows<'_> {
                     self.math(MathOp::Down, [v, amount, v], self.ty(kind))
                 }
             }
+            // Of sums cut to these lanes it is one too: `i as i32 * 3`.
+            Node::Bin { op: op @ (BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul), l, r, signed, .. } if self.a_sum(op, l, r, signed, bytes).is_some() => {
+                let sum = self.a_sum(op, l, r, signed, bytes)?;
+                return self.whole(sum, bytes);
+            }
+            Node::Bin { op: BinaryOp::Mul, l, r, .. } if bytes == 8 => self.product(l, r)?,
             Node::Bin { op, l, r, .. } => {
                 match op {
                     BinaryOp::Add | BinaryOp::Sub | BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor => {}
-                    BinaryOp::Mul if bytes < 8 => {}
+                    BinaryOp::Mul => {}
                     _ => return None,
                 }
                 let (lhs, rhs) = (self.whole(l, bytes)?, self.whole(r, bytes)?);

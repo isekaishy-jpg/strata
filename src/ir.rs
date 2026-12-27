@@ -478,6 +478,11 @@ pub enum MathOp {
     /// none; as many `bool`s in a general register are bytes with none. Where they are as wide, the
     /// same bits taken for another kind.
     Extend,
+    /// The whole numbers of a row, each cut to its low bits, as many as `ty`'s have.
+    Narrow,
+    /// Of the eight-byte numbers of two rows the low halves multiplied, taken with a sign or without: the whole
+    /// product, eight bytes again.
+    LowHalves(bool),
     /// The `f32`s of a row, each made an `i32` as `as` makes one: the nearest there is of one too large
     /// or too small, and 0 of a NaN.
     Whole,
@@ -499,7 +504,7 @@ impl MathOp {
     pub fn takes(self) -> usize {
         match self {
             MathOp::Fma | MathOp::DivWide | MathOp::Carry | MathOp::Borrow => 3,
-            MathOp::Pick(_) | MathOp::Sides(_) | MathOp::Holds(_) | MathOp::Up | MathOp::Down | MathOp::CopySign | MathOp::Join | MathOp::Put(_) | MathOp::Min | MathOp::Max | MathOp::MulHigh | MathOp::MulHighSigned | MathOp::Sum | MathOp::Low | MathOp::AndNot => 2,
+            MathOp::Pick(_) | MathOp::Sides(_) | MathOp::Holds(_) | MathOp::Up | MathOp::Down | MathOp::CopySign | MathOp::LowHalves(_) | MathOp::Join | MathOp::Put(_) | MathOp::Min | MathOp::Max | MathOp::MulHigh | MathOp::MulHighSigned | MathOp::Sum | MathOp::Low | MathOp::AndNot => 2,
             MathOp::AddOver | MathOp::SubOver | MathOp::MulOver | MathOp::MulOverUnsigned => 2,
             _ => 1,
         }
@@ -593,7 +598,7 @@ impl IrFn {
             types.len() - 1
         };
         let answer = match instead {
-            Instead::WrittenIn | Instead::WhenCompiling(_) | Instead::Small | Instead::InPlaceOfSmall | Instead::OnRows(_) | Instead::Turned => unreachable!("asked above"),
+            Instead::WrittenIn | Instead::WhenCompiling(_) | Instead::Small | Instead::InPlaceOfSmall | Instead::OnRows(_) | Instead::Turned | Instead::Joined | Instead::Unfilled => unreachable!("asked above"),
             Instead::DivWide => put(&|dst| Instr::Math { dst, op: MathOp::DivWide, args, ty: IrTy::I64 }, IrTy::I64),
             Instead::One(op, ty) => put(&|dst| Instr::Math { dst, op, args, ty }, op.gives(ty)),
             Instead::Round(ty) => {
@@ -666,7 +671,7 @@ impl IrGlobal {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct IrProgram {
     /// The globals whose first value is not worked out: none of them may be in a finished program
     /// (`crate::comptime::fixed::work_out`).
@@ -777,6 +782,8 @@ pub struct ProgramView<'a> {
     pub files: &'a [String],
     /// `std.reflect`'s types, when `type_info` is used.
     pub reflect: Option<crate::typed_ast::ReflectTypes>,
+    /// `TypedProgram::defaults`.
+    pub defaults: &'a HashMap<(crate::types::StructId, String), TypedExpr>,
     /// The value of `debug_build()`, in constants and when the program runs. Which checks are put
     /// in is lowering's own setting: a constant is worked out with every check, whatever the build.
     pub debug_build: bool,
@@ -791,6 +798,7 @@ impl TypedProgram {
             functions: &self.functions,
             files: &self.files,
             reflect: self.reflect,
+            defaults: &self.defaults,
             debug_build: self.debug_build,
         }
     }
@@ -836,6 +844,9 @@ pub fn data_of(types: &TypeTable, g: &TypedGlobal, init: &Init, intern: &mut dyn
 }
 
 pub struct IrLowerer<'a> {
+    /// The function values that can only be one function, and the function being lowered.
+    only: Option<crate::only::Only>,
+    here: FnId,
     prog: ProgramView<'a>,
     /// `std.trace`'s `stop` and its file, in a `--debug` program: its checks stop through it,
     /// except in that file, whose code ends the process itself.
@@ -871,6 +882,9 @@ pub struct IrLowerer<'a> {
     type_infos: Vec<Ty>,
     type_info_ids: HashMap<Ty, usize>,
     type_info_global: Option<GlobalId>,
+    /// The functions that read a description's `start`: where the program can come to one, the descriptions have theirs.
+    ask_starts: HashSet<FnId>,
+    starts: bool,
 }
 
 /// Where a call goes.
@@ -955,7 +969,11 @@ impl<'a> IrLowerer<'a> {
         }
         lowerer.reports = full.reports;
         let mut functions = Vec::new();
+        if !debug_checks {
+            lowerer.only = Some(crate::only::find(full));
+        }
         for f in prog.functions {
+            lowerer.here = f.id;
             let mut ir_fn = lowerer.lower_fn(f);
             ir_fn.outside = f.conv.is_foreign() || full.handed_out.contains(&f.id) || Some(f.id) == full.trace_stop_from;
             functions.push(ir_fn);
@@ -966,6 +984,7 @@ impl<'a> IrLowerer<'a> {
             assert_eq!(id, functions.len(), "a function's number is its place");
             functions.push(lowerer.stop_fn(id, with_message));
         }
+        lowerer.starts = lowerer.comes_to_starts(full, &functions);
         lowerer.finish_type_infos();
 
         IrProgram {
@@ -1008,6 +1027,8 @@ impl<'a> IrLowerer<'a> {
             .collect();
 
         let mut lowerer = Self {
+            only: None,
+            here: 0,
             prog,
             reports: None,
             strings: Vec::new(),
@@ -1025,6 +1046,8 @@ impl<'a> IrLowerer<'a> {
             type_infos: Vec::new(),
             type_info_ids: HashMap::default(),
             type_info_global: None,
+            ask_starts: HashSet::default(),
+            starts: false,
             trace_stop: None,
             stops: [None; 2],
         };
@@ -1332,11 +1355,165 @@ impl<'a> IrLowerer<'a> {
                 blob.slice(base + at(info, "places"), places_at, places.len());
             }
         }
+        // The value of each record as it is when nothing is said, then a byte for each field, 1 where it has a default.
+        let (mut strs, mut fns) = (Vec::new(), Vec::new());
+        if self.starts {
+            for index in 0..n {
+                let Ty::Struct(id) = self.type_infos[index].base() else { continue };
+                let s = &types.structs[*id];
+                let start = blob.reserve(s.size + s.fields.len());
+                let mut any = false;
+                for (k, f) in s.fields.iter().enumerate() {
+                    let Some(e) = self.prog.defaults.get(&(*id, f.name.clone())) else { continue };
+                    if let Some((off, w)) = f.bits {
+                        // Several lie in one word.
+                        let n = types.size_of(&f.ty);
+                        let mut own = vec![0u8; n];
+                        if self.start_into(e, &mut own, 0, &mut Vec::new(), &mut Vec::new()) {
+                            own.resize(8, 0);
+                            let v = u64::from_le_bytes(own.try_into().expect("8 bytes")) & (u64::MAX >> (64 - u32::from(w)));
+                            for (b, x) in (v << off).to_le_bytes().iter().take(n).enumerate() {
+                                blob.bytes[start + f.offset + b] |= x;
+                            }
+                            blob.bytes[start + s.size + k] = 1;
+                            any = true;
+                        }
+                        continue;
+                    }
+                    let (mut st, mut fu) = (Vec::new(), Vec::new());
+                    if self.start_into(e, &mut blob.bytes, start + f.offset, &mut st, &mut fu) {
+                        blob.bytes[start + s.size + k] = 1;
+                        any = true;
+                        strs.extend(st);
+                        fns.extend(fu);
+                    } else {
+                        blob.bytes[start + f.offset..start + f.offset + types.size_of(&f.ty)].fill(0);
+                    }
+                }
+                if any {
+                    blob.ptr(index * info.size + at(info, "start"), start);
+                } else {
+                    blob.bytes.truncate(start);
+                }
+            }
+        }
+        let strs = strs.into_iter().map(|(at, s): (usize, String)| (at, self.intern_string(&s))).collect();
         let g = &mut self.globals[global];
+        g.init_strs = strs;
+        g.init_fns = fns;
         g.size = blob.bytes.len().max(8);
         blob.bytes.resize(g.size, 0);
         g.init_bytes = blob.bytes;
         g.init_self = blob.ptrs;
+    }
+
+    /// Whether the program can come to a function that reads a description's `start`.
+    fn comes_to_starts(&self, full: &TypedProgram, functions: &[IrFn]) -> bool {
+        if self.ask_starts.is_empty() {
+            return false;
+        }
+        let mut seen: HashSet<FnId> = HashSet::default();
+        let mut work: Vec<FnId> = full.entry_fn.into_iter().chain(full.dll_exports.iter().map(|x| x.1)).collect();
+        while let Some(f) = work.pop() {
+            if f >= functions.len() || !seen.insert(f) {
+                continue;
+            }
+            if self.ask_starts.contains(&f) {
+                return true;
+            }
+            for ins in functions[f].blocks.iter().flat_map(|b| &b.instrs) {
+                match ins {
+                    Instr::Call { fn_id, .. } | Instr::FnAddr { fn_id, .. } => work.push(*fn_id),
+                    Instr::GlobalAddr { global_id, .. } => work.extend(self.globals[*global_id].init_fns.iter().map(|x| x.1)),
+                    _ => {}
+                }
+            }
+        }
+        false
+    }
+
+    /// The value of the module-level `let` `gid`, a number or bytes, if it is known without running anything.
+    fn known_let(&self, gid: GlobalId) -> Result<std::sync::Arc<crate::comptime::Value>, crate::comptime::EvalError> {
+        use crate::comptime::Value;
+        let g = &self.prog.globals[gid];
+        let v = match (&g.pending, g.init.int, g.init.float) {
+            _ if g.mutable => None,
+            (Some(p), ..) => {
+                let known = |gid: GlobalId| self.known_let(gid);
+                Some((crate::comptime::Evaluator { types: self.prog.types, fixed: &known, calls: None }).eval(&p.expr)?)
+            }
+            (None, Some(v), _) => Some(Value::Int(v)),
+            (None, _, Some(v)) => Some(Value::Float(v)),
+            _ => g.init.bytes.clone().map(Value::Bytes),
+        };
+        v.map(std::sync::Arc::new).ok_or(crate::comptime::EvalError::NotConstantGlobal(gid))
+    }
+
+    /// Write what `e` gives at `at`, if it is known without running anything; `false` otherwise.
+    fn start_into(&self, e: &TypedExpr, out: &mut [u8], at: usize, strs: &mut Vec<(usize, String)>, fns: &mut Vec<(usize, FnId)>) -> bool {
+        use TypedExprKind as K;
+        let types = self.prog.types;
+        match &e.kind {
+            K::Null => true,
+            K::OptWrap(inner) => {
+                if !e.ty.is_optional_pointer() {
+                    out[at + types.opt_flag_offset(&e.ty)] = 1;
+                }
+                self.start_into(inner, out, at, strs, fns)
+            }
+            K::Str(s) => {
+                strs.push((at, s.clone()));
+                out[at + 8..at + 16].copy_from_slice(&(s.chars().count() as i64).to_le_bytes());
+                true
+            }
+            // A slice of nothing: `[]`.
+            K::SliceExpr { end: Some(end), .. } if matches!(end.kind, K::Int(0)) => {
+                out[at..at + 8].copy_from_slice(&(match e.ty.base() { Ty::Slice(t) => types.align_of(t) as i64, _ => 8 }).to_le_bytes());
+                true
+            }
+            K::FnRef(f) => {
+                fns.push((at, *f));
+                true
+            }
+            K::StructLit { fields, .. } => fields.iter().all(|(o, v)| self.start_into(v, out, at + o, strs, fns)),
+            K::ArrayLit(items) => items.iter().enumerate().all(|(i, v)| self.start_into(v, out, at + i * types.size_of(&v.ty), strs, fns)),
+            K::ArrayRepeat { val, len } => {
+                is_zero_value(val) || (0..*len).all(|i| self.start_into(val, out, at + i * types.size_of(&val.ty), strs, fns))
+            }
+            K::UnionLit { tag, payloads, .. } => {
+                let n = types.tag_size(&e.ty);
+                out[at..at + n].copy_from_slice(&tag.to_le_bytes()[..n]);
+                payloads.iter().all(|(o, v)| self.start_into(v, out, at + o, strs, fns))
+            }
+            K::Global(gid) if !self.prog.globals[*gid].mutable => {
+                let g = &self.prog.globals[*gid];
+                if let Some(p) = &g.pending {
+                    return self.start_into(&p.expr, out, at, strs, fns);
+                }
+                let init = &g.init;
+                strs.extend(init.strs.iter().map(|(o, s)| (at + o, s.clone())));
+                fns.extend(init.fns.iter().map(|(o, f)| (at + o, *f)));
+                let n = types.size_of(&e.ty);
+                if let Some(b) = &init.bytes {
+                    out[at..at + n].copy_from_slice(&b[..n]);
+                } else if let Some(v) = init.int {
+                    out[at..at + n].copy_from_slice(&v.to_le_bytes()[..n]);
+                } else if let Some(v) = init.float {
+                    if n == 4 { out[at..at + 4].copy_from_slice(&(v as f32).to_le_bytes()) } else { out[at..at + 8].copy_from_slice(&v.to_le_bytes()) }
+                } else if let Some(s) = &init.text {
+                    strs.push((at, s.clone()));
+                    out[at + 8..at + 16].copy_from_slice(&(s.chars().count() as i64).to_le_bytes());
+                } else {
+                    return false;
+                }
+                true
+            }
+            _ => {
+                let known = |gid: GlobalId| self.known_let(gid);
+                let ev = crate::comptime::Evaluator { types, fixed: &known, calls: None };
+                ev.eval(e).is_ok_and(|v| v.write_to(&e.ty, types, &mut out[at..]))
+            }
+        }
     }
 
     fn intern_string(&mut self, s: &str) -> StringId {
@@ -1438,18 +1615,19 @@ impl<'a> IrLowerer<'a> {
                     b.hold(pname, pty, slot, Kept::Parameter);
                     continue;
                 }
-                let lo = b.new_vreg(IrTy::I64);
-                let hi = b.new_vreg(IrTy::I64);
-                b.ir_fn.params.push((lo, IrTy::I64));
-                b.ir_fn.params.push((hi, IrTy::I64));
+                let [(lo_ty, lo_size), (hi_ty, hi_size)] = crate::given::halves(b.lowerer.prog.types, pty);
+                let lo = b.new_vreg(lo_ty);
+                let hi = b.new_vreg(hi_ty);
+                b.ir_fn.params.push((lo, lo_ty));
+                b.ir_fn.params.push((hi, hi_ty));
                 let slot = b.new_slot(16, 8);
                 b.declare_local(slot, pname, pty);
                 let saddr = b.new_vreg(IrTy::I64);
                 b.emit(Instr::SlotAddr { dst: saddr, slot });
-                b.emit(Instr::Store { addr: saddr, val: lo, size: MemSize::B8 });
+                b.emit(Instr::Store { addr: saddr, val: lo, size: lo_size });
                 let haddr = b.new_vreg(IrTy::I64);
                 b.emit(Instr::AddImm { dst: haddr, src: saddr, imm: 8 });
-                b.emit(Instr::Store { addr: haddr, val: hi, size: MemSize::B8 });
+                b.emit(Instr::Store { addr: haddr, val: hi, size: hi_size });
                 b.var_scopes[0].insert(pname.clone(), (Home::Slot(slot), pty.clone()));
                 b.hold(pname, pty, slot, Kept::Parameter);
                 continue;
@@ -1847,17 +2025,17 @@ pub fn add_export_wrappers(ir: &mut IrProgram, prog: &TypedProgram) {
             } else if passed_in_two_registers(&prog.types, ty) {
                 // Arrives by address, as Windows passes 16 bytes; the function wants its
                 // two halves.
-                let (half, size) = halves_of_a_row(ty).map_or((IrTy::I64, MemSize::B8), |(_, half)| (half, half.row_size()));
+                let [(lo_ty, lo_size), (hi_ty, hi_size)] = halves_of_a_row(ty).map_or_else(|| crate::given::halves(&prog.types, ty), |(_, half)| [(half, half.row_size()); 2]);
                 let p = vreg(&mut w, IrTy::I64);
                 w.params.push((p, IrTy::I64));
-                let lo = vreg(&mut w, half);
-                instrs.push(Instr::Load { dst: lo, addr: p, size, signed: false });
+                let lo = vreg(&mut w, lo_ty);
+                instrs.push(Instr::Load { dst: lo, addr: p, size: lo_size, signed: false });
                 let ha = vreg(&mut w, IrTy::I64);
                 instrs.push(Instr::AddImm { dst: ha, src: p, imm: 8 });
-                let hi = vreg(&mut w, half);
-                instrs.push(Instr::Load { dst: hi, addr: ha, size, signed: false });
-                args.push((lo, half));
-                args.push((hi, half));
+                let hi = vreg(&mut w, hi_ty);
+                instrs.push(Instr::Load { dst: hi, addr: ha, size: hi_size, signed: false });
+                args.push((lo, lo_ty));
+                args.push((hi, hi_ty));
             } else {
                 let t = if ty.is_aggregate() { IrTy::I64 } else { IrLowerer::ir_ty_of(ty) };
                 let p = vreg(&mut w, t);
@@ -3944,6 +4122,18 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
                 offset,
                 is_ptr_auto_deref,
             } => {
+                if let Some(r) = self.lowerer.prog.reflect
+                    && let Some(id) = match base.ty.base() {
+                        Ty::Struct(id) => Some(*id),
+                        Ty::Ptr(t) => if let Ty::Struct(id) = **t { Some(id) } else { None },
+                        _ => None,
+                    }
+                    && id == r.type_info
+                    && self.lowerer.prog.types.structs[id].fields.iter().any(|f| f.name == "start" && f.offset == *offset)
+                {
+                    let here = self.lowerer.here;
+                    self.lowerer.ask_starts.insert(here);
+                }
                 let baddr = if *is_ptr_auto_deref {
                     let p = self.lower_scalar(base);
                     if self.lowerer.debug_checks {
@@ -4243,6 +4433,11 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
             size: MemSize::B8,
             signed: false,
         });
+        if let Some(fn_id) = self.lowerer.only.as_ref().and_then(|o| o.at(self.lowerer.here, receiver)).filter(|_| !is_ptr_recv).map(|w| w[method_idx]) {
+            let dst = self.new_vreg(IrTy::I64);
+            self.emit(Instr::FnAddr { dst, fn_id });
+            return (data_ptr, dst);
+        }
         let vt_field_addr = self.new_vreg(IrTy::I64);
         self.emit(Instr::AddImm {
             dst: vt_field_addr,
@@ -4300,14 +4495,15 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
                         }
                         continue;
                     }
-                    let lo = self.new_vreg(IrTy::I64);
-                    self.emit(Instr::Load { dst: lo, addr, size: MemSize::B8, signed: false });
+                    let [(lo_ty, lo_size), (hi_ty, hi_size)] = crate::given::halves(self.lowerer.prog.types, &a.ty);
+                    let lo = self.new_vreg(lo_ty);
+                    self.emit(Instr::Load { dst: lo, addr, size: lo_size, signed: false });
                     let haddr = self.new_vreg(IrTy::I64);
                     self.emit(Instr::AddImm { dst: haddr, src: addr, imm: 8 });
-                    let hi = self.new_vreg(IrTy::I64);
-                    self.emit(Instr::Load { dst: hi, addr: haddr, size: MemSize::B8, signed: false });
-                    out.push((lo, IrTy::I64));
-                    out.push((hi, IrTy::I64));
+                    let hi = self.new_vreg(hi_ty);
+                    self.emit(Instr::Load { dst: hi, addr: haddr, size: hi_size, signed: false });
+                    out.push((lo, lo_ty));
+                    out.push((hi, hi_ty));
                     continue;
                 }
                 out.push((addr, IrTy::I64));
@@ -4460,12 +4656,25 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
             | TypedExprKind::Deref(_) => {
                 let src = self.lower_lvalue(expr);
                 self.copy_value(dst_addr, src, &expr.ty);
+                // An interface value whose methods are known goes on with them known.
+                if let Ty::Interface(iface) = expr.ty
+                    && let Some(ways) = self.lowerer.only.as_ref().and_then(|o| o.at(self.lowerer.here, expr)).map(<[FnId]>::to_vec)
+                {
+                    let global_id = self.lowerer.intern_vtable(iface, &ways);
+                    let val = self.new_vreg(IrTy::I64);
+                    self.emit(Instr::GlobalAddr { dst: val, global_id });
+                    let addr = self.new_vreg(IrTy::I64);
+                    self.emit(Instr::AddImm { dst: addr, src: dst_addr, imm: 8 });
+                    self.emit(Instr::Store { addr, val, size: MemSize::B8 });
+                }
             }
             TypedExprKind::StructLit { fields, .. } => {
                 // Cleared first, unless every byte of it is written below.
                 let types = self.lowerer.prog.types;
+                // With room in it that is to stay as it is, each field for itself, zeros too.
+                let each = fields.iter().any(|(_, f)| self.unfilled(f));
                 let written: usize = fields.iter().filter(|(_, f)| !is_zero_value(f)).map(|(_, f)| types.size_of(&f.ty)).sum();
-                if written != sz || !types.is_filled(&expr.ty) {
+                if !each && (written != sz || !types.is_filled(&expr.ty)) {
                     self.emit(Instr::MemZero {
                         dst: dst_addr,
                         size: sz,
@@ -4474,7 +4683,7 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
                 for (off, fexpr) in fields {
                     // The block is zero already: a field whose value is a constant zero (a
                     // default `0`, `false`, `null`, or a record or array of them) needs no store.
-                    if is_zero_value(fexpr) {
+                    if !each && is_zero_value(fexpr) {
                         continue;
                     }
                     let faddr = if *off == 0 {
@@ -4728,6 +4937,7 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
                 self.lower_foreign_call(CallTarget::Direct(*fn_id), conv, args, &expr.ty, Some(dst_addr));
             }
             TypedExprKind::Call { fn_id, args } if self.turned(*fn_id, args, dst_addr) => {}
+            _ if self.unfilled(expr) => {}
             TypedExprKind::Call { fn_id, args } => {
                 let mut ir_args = vec![(dst_addr, IrTy::I64)];
                 ir_args.extend(self.lower_call_args(args));
@@ -4907,6 +5117,11 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
     }
 
     fn lower_scalar_here(&mut self, expr: &TypedExpr) -> VReg {
+        if let Some(fn_id) = self.lowerer.only.as_ref().and_then(|o| o.at(self.lowerer.here, expr)).filter(|_| matches!(expr.ty, Ty::Fn { .. })).map(|w| w[0]) {
+            let dst = self.new_vreg(IrTy::I64);
+            self.emit(Instr::FnAddr { dst, fn_id });
+            return dst;
+        }
         let ir_ty = IrLowerer::ir_ty_of(&expr.ty);
         match &expr.kind {
             TypedExprKind::TypeInfo(ty) => {
@@ -5137,6 +5352,9 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
             TypedExprKind::Call { fn_id, args } => {
                 if let Some(asked) = self.asked_of_rows(*fn_id, args) {
                     return asked;
+                }
+                if let Some(joined) = self.joined_rows(*fn_id, args) {
+                    return joined;
                 }
                 let ir_args = self.lower_call_args(args);
                 let d = self.new_vreg(ir_ty);
@@ -5759,7 +5977,7 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
             Operand::Cast { from, .. } => match Kind::of(from) {
                 Some(Kind::F32) => kind == Kind::I32,
                 Some(Kind::F64) | None => false,
-                Some(from) => from.bytes() <= kind.bytes(),
+                Some(_) => true,
             },
             Operand::Call { fn_id, .. } => match self.lowerer.prog.functions[*fn_id].instead {
                 Some(Instead::OnRows(OnRows::One(MathOp::Min | MathOp::Max) | OnRows::Clamp | OnRows::Select)) => true,
@@ -5814,6 +6032,9 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
                 if let (Operand::Array { at: base, .. }, true) = (&**x, of.bytes() == kind.bytes() && !of.is_float()) {
                     return self.row_at(*base, row, at);
                 }
+                if of.bytes() > kind.bytes() {
+                    return self.narrowed(x, of, row, at);
+                }
                 let v = self.one_row(x, IrTy::Wide { of, n }, at);
                 self.math_row(if of.is_float() { MathOp::Whole } else { MathOp::Extend }, &[v], row)
             }
@@ -5838,6 +6059,32 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
                 }
             }
         }
+    }
+
+    /// A row of the whole numbers `x` works out as wider ones of kind `of`, cut to the row's: made from as
+    /// many rows of those as it takes, and joined.
+    fn narrowed(&mut self, x: &Operand, of: Kind, row: IrTy, at: &At<'_, Self>) -> VReg {
+        let IrTy::Wide { of: kind, n } = row else { unreachable!("a row's type") };
+        let rows = (n as usize * of.bytes()).div_ceil(32) as u8;
+        let each = n / rows;
+        let mut now: Vec<VReg> = (0..rows)
+            .map(|k| {
+                let at = |b: &mut Self, base: VReg, size: usize| {
+                    let first = at(b, base, size);
+                    let dst = b.new_vreg(IrTy::I64);
+                    b.emit(Instr::AddImm { dst, src: first, imm: (k as usize * each as usize * size) as i64 });
+                    dst
+                };
+                let v = self.one_row(x, IrTy::Wide { of, n: each }, &at);
+                self.math_row(MathOp::Narrow, &[v], IrTy::Wide { of: kind, n: each })
+            })
+            .collect();
+        let mut n = each;
+        while now.len() > 1 {
+            n *= 2;
+            now = now.chunks(2).map(|two| self.math_row(MathOp::Join, two, IrTy::Wide { of: kind, n })).collect();
+        }
+        now[0]
     }
 
     /// The lesser of each two whole numbers, or the greater: where the processor has no instruction for
@@ -5961,6 +6208,13 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
         Some(dst)
     }
 
+    /// Whether `e` is `mem.unfilled`, for which nothing is done here. A `--debug` build fills it with a pattern; for
+    /// rails (`lower_by_elements`), which finds what is read before it is written, that would be writing it.
+    fn unfilled(&self, e: &TypedExpr) -> bool {
+        !(self.lowerer.comptime || self.lowerer.debug_checks && self.lowerer.rows)
+            && matches!(&e.kind, TypedExprKind::Call { fn_id, .. } if self.lowerer.prog.functions[*fn_id].instead == Some(Instead::Unfilled))
+    }
+
     /// `math.transpose` of floats into `dst`, where a side of the table fills a register or the table is of
     /// four `f32` by four. All of it is read before any is written. False of any other call, for which
     /// nothing is done.
@@ -5979,7 +6233,7 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
         let Some(kind) = Kind::of(elem).filter(|k| k.is_float()) else { return false };
         let half = 16 / kind.bytes();
         let full = 2 * half;
-        let sides = |n: usize| n == 3 || n == 4 || n == full;
+        let sides = |n: usize| n == 2 || n == 3 || n == 4 || n == full;
         if !(sides(columns) && sides(rows) && (columns == full || rows == full || columns == half && rows == half)) {
             return false;
         }
@@ -6004,6 +6258,13 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
                 [pick(a, b, 0, 0b1010), pick(a, c, 0, 0b0101), pick(b, c, 0, 0b1010)]
             };
             out.into_iter().enumerate().map(|(k, v)| (2 * k, v)).collect()
+        } else if columns == full && rows == 2 && full == 8 {
+            // Eight pairs, taken apart.
+            let [a, b] = [0, 1].map(|k| {
+                let (first, second) = (read(self, k, half), read(self, k + 2, half));
+                self.math_row(MathOp::Join, &[first, second], row(full))
+            });
+            vec![(0, self.math_row(MathOp::Pick(0x88), &[a, b], row(full))), (2, self.math_row(MathOp::Pick(0xDD), &[a, b], row(full)))]
         } else if columns == full {
             // As many rows at a time as half a register has numbers.
             let whole: Vec<VReg> = if rows == full { (0..columns).map(|c| read(self, 2 * c, full)).collect() } else { Vec::new() };
@@ -6032,6 +6293,14 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
                 } else {
                     vec![pick(x, y, 0b0000), pick(z, x, 0b1010), pick(y, z, 0b1111)]
                 }
+            } else if columns == 2 && full == 8 {
+                // Two of each side by side, and then one of each in turn.
+                [0x44, 0xEE]
+                    .map(|two| {
+                        let pairs = self.math_row(MathOp::Pick(two), &[lines[0], lines[1]], row(full));
+                        self.math_row(MathOp::Pick(0xD8), &[pairs, pairs], row(full))
+                    })
+                    .to_vec()
             } else {
                 self.quarter_turned(&lines, row(full))
             };
@@ -6049,6 +6318,64 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
             self.emit(Instr::Store { addr, val, size: row(n as usize).row_size() });
         }
         true
+    }
+
+    /// `math`'s sum of a few floats, or of the products of a few pairs, where they fill one register or, eight of
+    /// `f64`, two: each number added to its neighbour, then the pairs, then the halves, which is the order the body
+    /// has. Nothing for any other call, nor for four of `f32`: those are often in registers of their own (a turn's),
+    /// and to gather them takes longer than is saved.
+    fn joined_rows(&mut self, fn_id: FnId, args: &[TypedExpr]) -> Option<VReg> {
+        if !self.lowerer.rows || self.lowerer.prog.functions[fn_id].instead != Some(Instead::Joined) {
+            return None;
+        }
+        let Ty::Array { elem, len } = &args[0].ty else { return None };
+        let kind = Kind::of(elem).filter(|k| k.is_float())?;
+        let row = self.row_of(*len, elem).filter(|row| row.wide_bytes() == 32 && *len <= 8)?;
+        let IrTy::Wide { n, .. } = row else { return None };
+        let sides: Vec<Operand> = args.iter().map(|a| self.operands(a, false)).collect();
+        let mut rows = Vec::new();
+        for first in (0..*len).step_by(n as usize) {
+            let at = |b: &mut Self, base: VReg, size: usize| b.moved_on(base, first * size);
+            let of: Vec<VReg> = sides.iter().map(|x| self.one_row(x, row, &at)).collect();
+            rows.push(if let &[lhs, rhs] = of.as_slice() { self.added(BinaryOp::Mul, lhs, rhs, row) } else { of[0] });
+        }
+        let last = *rows.last().expect("a row at least");
+        // Neighbours: of two rows of doubles the pairs of both lie side by side afterwards.
+        let (even, odd) = match (kind.bytes(), rows.len()) {
+            (4, _) => (rows[0], self.math_row(MathOp::Pick(0b1111_0101), &[rows[0], last], row)),
+            (_, 1) => (rows[0], self.math_row(MathOp::Pick(0b1111), &[rows[0], last], row)),
+            _ => (self.math_row(MathOp::Pick(0b0000), &[rows[0], last], row), self.math_row(MathOp::Pick(0b1111), &[rows[0], last], row)),
+        };
+        let mut sum = self.added(BinaryOp::Add, even, odd, row);
+        if kind.bytes() == 4 {
+            let on = self.math_row(MathOp::Pick(0b1110_1110), &[sum, sum], row);
+            sum = self.added(BinaryOp::Add, sum, on, row);
+        }
+        let ty = IrTy::Wide { of: kind, n: n / 2 };
+        let [low, high] = [0, 1].map(|k| {
+            let dst = self.new_vreg(ty);
+            self.emit(Instr::Math { dst, op: MathOp::Half(k), args: [sum; 3], ty: row });
+            dst
+        });
+        sum = self.added(BinaryOp::Add, low, high, ty);
+        let number = if kind.bytes() == 4 { IrTy::F32 } else { IrTy::F64 };
+        let item = |b: &mut Self, k: u8| {
+            let dst = b.new_vreg(number);
+            b.emit(Instr::Math { dst, op: MathOp::Item(k), args: [sum; 3], ty });
+            dst
+        };
+        let first = item(self, 0);
+        if rows.len() == 1 {
+            return Some(first);
+        }
+        let second = item(self, 1);
+        Some(self.added(BinaryOp::Add, first, second, number))
+    }
+
+    fn added(&mut self, op: BinaryOp, lhs: VReg, rhs: VReg, ty: IrTy) -> VReg {
+        let dst = self.new_vreg(ty);
+        self.emit(Instr::BinOp { dst, op, lhs, rhs, ty, signed: true });
+        dst
     }
 
     /// Four rows of `f32`, or two of `f64`, each sixteen bytes of them turned about their diagonal.

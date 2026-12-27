@@ -7,8 +7,8 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::windows::fs::MetadataExt;
-use std::os::windows::io::FromRawHandle;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::rc::{Rc, Weak};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -34,7 +34,9 @@ pub mod err {
     pub const ALREADY_EXISTS: u32 = 183;
     pub const ENVVAR_NOT_FOUND: u32 = 203;
     pub const NOT_A_FOLDER: u32 = 267;
+    pub const PRIVILEGE_NOT_HELD: u32 = 1314;
     pub const TIMEOUT: u32 = 1460;
+    pub const NOT_A_REPARSE_POINT: u32 = 4390;
 }
 
 /// The real Windows, for what only it knows.
@@ -63,6 +65,10 @@ mod win {
         pub fn MoveFileExW(from: *const u16, to: *const u16, how: u32) -> i32;
         pub fn CopyFileW(from: *const u16, to: *const u16, only_new: i32) -> i32;
         pub fn GetLastError() -> u32;
+        pub fn CreateSymbolicLinkW(at: *const u16, to: *const u16, flags: u32) -> u8;
+        pub fn GetFileInformationByHandle(file: isize, about: *mut [u32; 13]) -> i32;
+        pub fn GetFileInformationByHandleEx(file: isize, class: i32, about: *mut u8, room: u32) -> i32;
+        pub fn DeviceIoControl(file: isize, code: u32, given: *const u8, n: u32, out: *mut u8, room: u32, got: *mut u32, later: *mut u8) -> i32;
         pub fn GetComputerNameW(name: *mut u16, room: *mut u32) -> i32;
     }
 }
@@ -155,7 +161,7 @@ pub enum OpenFile {
 
 pub struct Host {
     pub isolate: bool,
-    vars: Vec<(String, String)>,
+    pub vars: Vec<(String, String)>,
     pub cwd: String,
     pub command_line: String,
     pub exe_path: String,
@@ -203,6 +209,9 @@ const TAKING_AWAY: Opened = Opened { read: false, write: false, append: false, d
 /// Putting another file in its place: nothing may have it open.
 const REPLACING: Opened = Opened { share: 0, ..TAKING_AWAY };
 
+/// `FSCTL_GET_REPARSE_POINT`.
+pub const LEADS: u32 = 0x0009_00A8;
+
 /// `s` as Windows' `W` calls take it.
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -220,6 +229,8 @@ pub struct About {
     pub marks: u32,
     pub times: [u64; 3],
     pub size: u64,
+    /// Of one a listing found, what kind of link it is, 0 for none.
+    pub tag: u32,
 }
 
 impl About {
@@ -521,13 +532,13 @@ impl Host {
             let whole = self.resolve(path);
             self.nameable(path, false)?;
             let n = self.memory.get(&Self::key(&whole)).ok_or_else(|| self.missing(&whole))?;
-            return Ok(About { marks: marks_of(n.data.is_none()), times: [self.filetime(steps); 3], size: n.size() });
+            return Ok(About { marks: marks_of(n.data.is_none()), times: [self.filetime(steps); 3], size: n.size(), tag: 0 });
         }
         let mut a = [0u32; 9];
         // SAFETY: the path ends with a NUL, and `a` has the 36 bytes of a WIN32_FILE_ATTRIBUTE_DATA.
         did(unsafe { win::GetFileAttributesExW(self.real(path).as_ptr(), 0, &mut a) })?;
         let long = |high: usize, low: usize| (a[high] as u64) << 32 | a[low] as u64;
-        Ok(About { marks: a[0], times: [long(2, 1), long(4, 3), long(6, 5)], size: long(7, 8) })
+        Ok(About { marks: a[0], times: [long(2, 1), long(4, 3), long(6, 5)], size: long(7, 8), tag: 0 })
     }
 
     /// Give what is at `path` these attributes; `None` for those an isolated file does not keep.
@@ -718,6 +729,51 @@ impl Host {
         }
     }
 
+    /// What `GetFileInformationByHandle` tells of an open file. An isolated one is on disk 0, by one name.
+    pub fn info(&self, f: &OpenFile, steps: u64) -> Result<[u32; 13], u32> {
+        match f {
+            OpenFile::Real(file) => {
+                let mut all = [0; 13];
+                // SAFETY: the file is open, and `all` has the 52 bytes of a BY_HANDLE_FILE_INFORMATION.
+                did(unsafe { win::GetFileInformationByHandle(file.as_raw_handle() as isize, &mut all) }).map(|()| all)
+            }
+            OpenFile::Memory { file, .. } => {
+                let (now, size) = (self.filetime(steps), file.bytes.borrow().len() as u64);
+                let (low, high) = (now as u32, (now >> 32) as u32);
+                let which = Rc::as_ptr(file) as u64;
+                Ok([marks_of(false), low, high, low, high, low, high, 0, (size >> 32) as u32, size as u32, 1, (which >> 32) as u32, which as u32])
+            }
+        }
+    }
+
+    /// An open file's attributes and the tag that says what kind of link it is, 0 for none.
+    pub fn tag(&self, f: &OpenFile) -> Result<[u32; 2], u32> {
+        let OpenFile::Real(file) = f else { return Ok([marks_of(false), 0]) };
+        let mut both = [0u32; 2];
+        // SAFETY: the file is open, and `both` has the 8 bytes of a FILE_ATTRIBUTE_TAG_INFO.
+        did(unsafe { win::GetFileInformationByHandleEx(file.as_raw_handle() as isize, 9, both.as_mut_ptr().cast(), 8) }).map(|()| both)
+    }
+
+    /// Where an open link leads, as `FSCTL_GET_REPARSE_POINT` gives it in at most `room` bytes.
+    pub fn leads(&self, f: &OpenFile, room: usize) -> Result<Vec<u8>, u32> {
+        let OpenFile::Real(file) = f else { return Err(err::NOT_A_REPARSE_POINT) };
+        let (mut data, mut got) = (vec![0; room], 0);
+        // SAFETY: the file is open, and `data` has `room` bytes.
+        did(unsafe { win::DeviceIoControl(file.as_raw_handle() as isize, LEADS, std::ptr::null(), 0, data.as_mut_ptr(), room as u32, &mut got, std::ptr::null_mut()) })?;
+        data.truncate(got as usize);
+        Ok(data)
+    }
+
+    /// A link at `at` that leads to `to`. The isolated file system has none, and says what Windows does to
+    /// a user who may not make one.
+    pub fn link(&mut self, at: &str, to: &str, flags: u32) -> Result<(), u32> {
+        if self.isolate {
+            return Err(err::PRIVILEGE_NOT_HELD);
+        }
+        // SAFETY: both end with a NUL.
+        did(unsafe { win::CreateSymbolicLinkW(self.real(at).as_ptr(), wide(to).as_ptr(), flags) } as i32)
+    }
+
     pub fn delete(&mut self, name: &str) -> Result<(), u32> {
         let path = self.resolve(name);
         if self.isolate {
@@ -789,7 +845,7 @@ impl Host {
                 .memory
                 .iter()
                 .filter(|(k, _)| k.starts_with(&inside) && !k[inside.len()..].contains('\\'))
-                .map(|(_, n)| (n.name.clone(), About { marks: marks_of(n.data.is_none()), times: [self.filetime(steps); 3], size: n.size() }))
+                .map(|(_, n)| (n.name.clone(), About { marks: marks_of(n.data.is_none()), times: [self.filetime(steps); 3], size: n.size(), tag: 0 }))
                 .collect();
             out.sort_by(|a, b| a.0.cmp(&b.0));
             return Ok(out);
@@ -797,7 +853,10 @@ impl Host {
         let mut out = Vec::new();
         for e in std::fs::read_dir(&dir).map_err(|e| io_error(&e))?.flatten() {
             let Ok(m) = e.metadata() else { continue };
-            let about = About { marks: m.file_attributes(), times: [m.creation_time(), m.last_access_time(), m.last_write_time()], size: m.file_size() };
+            // The link itself, opened to be asked and no more.
+            let link = (m.file_attributes() & 0x400 != 0).then(|| std::fs::OpenOptions::new().access_mode(0).custom_flags(0x0220_0000).open(e.path()));
+            let tag = link.and_then(|f| self.tag(&OpenFile::Real(f.ok()?)).ok()).map_or(0, |both| both[1]);
+            let about = About { marks: m.file_attributes(), tag, times: [m.creation_time(), m.last_access_time(), m.last_write_time()], size: m.file_size() };
             out.push((e.file_name().to_string_lossy().into_owned(), about));
         }
         out.sort_by(|a, b| a.0.cmp(&b.0));

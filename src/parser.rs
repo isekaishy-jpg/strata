@@ -19,6 +19,64 @@ pub struct Parser {
     in_body: bool,
 }
 
+/// Leave out what is only for the tests of a file nobody tests here: tests, benches, and a `test fn` or `test use`. None
+/// of it is parsed, and nothing is loaded for its sake. What is not written as one of those is, or does not close, is
+/// left for the parser to tell of; any other `test` item is parsed, and goes after.
+pub fn leave_tests_out(tokens: &mut Vec<Token>) {
+    let end = |at: usize| -> Option<usize> {
+        let word = |w: &str| matches!(&tokens[at].kind, TokenKind::Ident(s) if s == w);
+        let next = &tokens.get(at + 1)?.kind;
+        let is_use = match next {
+            TokenKind::Str(_) if word("test") || word("bench") => false,
+            TokenKind::Fn if word("test") => false,
+            TokenKind::Use if word("test") => true,
+            _ => return None,
+        };
+        let mut depth = 0usize;
+        for (i, t) in tokens.iter().enumerate().skip(at) {
+            match t.kind {
+                TokenKind::LBrace | TokenKind::LParen | TokenKind::LBracket => depth += 1,
+                TokenKind::RParen | TokenKind::RBracket => depth = depth.checked_sub(1)?,
+                TokenKind::RBrace => {
+                    depth = depth.checked_sub(1)?;
+                    if depth == 0 {
+                        return (!is_use).then_some(i + 1);
+                    }
+                }
+                TokenKind::Newline if depth == 0 => return is_use.then_some(i),
+                TokenKind::Eof => return None,
+                _ => {}
+            }
+        }
+        None
+    };
+    let mut out = Vec::new();
+    let (mut at, mut depth, mut starts) = (0, 0usize, true);
+    while let Some(t) = tokens.get(at) {
+        if starts && let Some(end) = end(at) {
+            out.push(at..end);
+            at = end;
+            starts = false;
+            continue;
+        }
+        match t.kind {
+            TokenKind::LBrace | TokenKind::LParen | TokenKind::LBracket => depth += 1,
+            TokenKind::RBrace | TokenKind::RParen | TokenKind::RBracket => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        starts = depth == 0 && matches!(t.kind, TokenKind::Newline);
+        at += 1;
+    }
+    let mut out = out.into_iter().peekable();
+    let mut at = 0;
+    tokens.retain(|_| {
+        while out.next_if(|gone| gone.end <= at).is_some() {}
+        let gone = out.peek().is_some_and(|gone| gone.contains(&at));
+        at += 1;
+        !gone
+    });
+}
+
 impl Parser {
     pub fn new(tokens: Vec<Token>, file_name: impl Into<String>) -> Self {
         Self {

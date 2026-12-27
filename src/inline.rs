@@ -20,15 +20,22 @@
 //!
 //! The same walk works out which functions are pure (`is_pure`), which is kept in `IrFn::pure_fn`.
 
+use std::sync::{Mutex, OnceLock};
+
+use crate::few::Few;
 use crate::quick::HashMap;
 
 use crate::ast::BinaryOp;
 use crate::ir::{BasicBlock, BlockId, Instr, IrFn, IrGlobal, IrProgram, IrTy, PosAt, StackSlot, Terminator, VReg};
-use crate::opt::{Calls, code_len, fold_and_optimize, last_code, remap_def_and_slot, remap_uses, use_callers_copy};
+use crate::opt::{Calls, code_len, collect_used_vregs, fold_and_optimize, last_code, remap_def_and_slot, remap_uses, use_callers_copy};
 use crate::types::{ExternId, FnId, GlobalId};
 
 /// The most a function may cost and be written in at a call.
 const PER_CALL: usize = 24;
+/// The same in a loop, for one that calls elsewhere for a rare case: `Vec.push`, which grows seldom.
+const WITH_RARE: usize = 36;
+/// The same in a loop, for one that calls nothing: an iterator's `next` is the usual one.
+const CALLS_NOTHING: usize = 48;
 /// What a call costs inside a function that is written in. More than its few instructions: such a
 /// function is mostly the calls it makes, and gains nothing by making them from elsewhere. (Tried on
 /// ten programs: 3 made them 8% larger than 12, and no faster.)
@@ -54,12 +61,37 @@ fn most_growth(own: usize) -> usize {
     (own * 4).clamp(400, own + 4000)
 }
 
+/// What one function sees of the others: those it leads to are done, but for any that lead back to it. A ring of
+/// those is walked on one thread, and each sees the rest as they are then.
+#[derive(Clone, Copy)]
+pub(crate) struct Seen<'a> {
+    own: FnId,
+    done: &'a [OnceLock<Finished>],
+    /// Those of rings, as they were before.
+    rings: &'a [Option<IrFn>],
+}
+
+impl<'a> Seen<'a> {
+    pub(crate) fn function(self, id: FnId) -> Option<&'a IrFn> {
+        if id == self.own { None } else { self.finished(id).map(|d| &d.f).or(self.rings[id].as_ref()) }
+    }
+
+    fn finished(self, id: FnId) -> Option<&'a Finished> {
+        self.done[id].get()
+    }
+}
+
 /// What the walk knows of a function it has finished.
 struct Finished {
+    f: IrFn,
+    touched: Through,
     cost: Cost,
+    split: Option<usize>,
     head: Option<IrFn>,
     /// What is written in, where that is not the function as it stands.
     body: Option<IrFn>,
+    /// What it calls for a rare case, or what is written into it did: a call wherever it is written in.
+    rare: Vec<FnId>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -79,14 +111,21 @@ pub(crate) fn walk(prog: &mut IrProgram) {
     }
     let graph = Graph::of(prog);
     let read_only: HashMap<GlobalId, &IrGlobal> = prog.globals.iter().filter(|g| g.read_only).map(|g| (g.id, g)).collect();
-    let mut functions: Vec<Option<IrFn>> = std::mem::take(&mut prog.functions).into_iter().map(Some).collect();
-    let mut finished: Vec<Option<Finished>> = functions.iter().map(|_| None).collect();
-    let mut through: Vec<Through> = vec![None; functions.len()];
-    let one = |id: FnId, mut f: IrFn, functions: &[Option<IrFn>], finished: &[Option<Finished>], through: &[Through]| {
+    let (parts, needs) = crate::share::parts(&graph.part, graph.order.iter().copied(), &graph.leads_to);
+    let (mut alone, mut rings) = (Vec::new(), Vec::new());
+    for f in std::mem::take(&mut prog.functions) {
+        let is_alone = parts[graph.part[f.id]].len() == 1;
+        let (a, r) = if is_alone { (Some(f), None) } else { (None, Some(f)) };
+        alone.push(Mutex::new(a));
+        rings.push(r);
+    }
+    let done: Vec<OnceLock<Finished>> = alone.iter().map(|_| OnceLock::new()).collect();
+    let one = |id: FnId, mut f: IrFn| {
+        let seen = Seen { own: id, done: &done, rings: &rings };
         use_callers_copy(&mut f);
-        let calls = |id: FnId| functions[id].as_ref().map_or(Calls::Acts, Calls::of);
+        let calls = |id: FnId| seen.function(id).map_or(Calls::Acts, Calls::of);
         // Small calls first: a loop is worked in rows, or written out turn by turn, as it is with them in it.
-        let small_calls = |f: &IrFn| f.blocks.iter().flat_map(|b| &b.instrs).any(|i| matches!(i, Instr::Call { fn_id, .. } if finished[*fn_id].as_ref().is_some_and(|d| matches!(d.cost, Cost::At(_)))));
+        let small_calls = |f: &IrFn| f.blocks.iter().flat_map(|b| &b.instrs).any(|i| matches!(i, Instr::Call { fn_id, .. } if seen.finished(*fn_id).is_some_and(|d| matches!(d.cost, Cost::At(_)))));
         let whole_loops = !debug && small_calls(&f);
         fold_and_optimize(&mut f, &read_only, whole_loops, &calls);
         // Writing one function in can make another known: an interface's method, where the value was
@@ -100,9 +139,20 @@ pub(crate) fn walk(prog: &mut IrProgram) {
             compact(&mut body);
             body
         });
+        let mut split = false;
+        let mut rare: Vec<FnId> = Vec::new();
         for round in 0..if debug { 1 } else { 3 } {
-            let inside = Inside { functions, finished, graph: &graph, heads: round == 0 && !debug, own_head: own_head.take() };
-            let known = crate::known::work_out_calls(&mut f, functions, &read_only);
+            let stays_small = !debug && graph.calls[id] > 0 && matches!(cost(&f, &stops), Cost::At(c) if is_small_but_for_words(&f, c));
+            split |= stays_small;
+            for g in f.blocks.iter().flat_map(|b| &b.instrs).filter_map(|i| if let Instr::Call { fn_id, .. } = i { seen.finished(*fn_id) } else { None }) {
+                for r in &g.rare {
+                    if !rare.contains(r) && !graph.leads_to[id].contains(r) {
+                        rare.push(*r);
+                    }
+                }
+            }
+            let inside = Inside { stays_small, seen, rare: &rare, graph: &graph, heads: round == 0 && !debug, own_head: own_head.take() };
+            let known = crate::known::work_out_calls(&mut f, seen, &read_only);
             let written = write_in_calls(&mut f, &inside, most_growth(own));
             if !written && !known && (round > 0 || !whole_loops) {
                 break;
@@ -111,32 +161,27 @@ pub(crate) fn walk(prog: &mut IrProgram) {
         }
         // A pure call whose answer nothing reads does nothing, if it is sure to end.
         for b in &mut f.blocks {
-            b.instrs.retain(|i| !matches!(i, Instr::Call { dst: None, fn_id, .. } if functions[*fn_id].as_ref().is_some_and(|g| Calls::of(g) == Calls::AnswersSurely)));
+            b.instrs.retain(|i| !matches!(i, Instr::Call { dst: None, fn_id, .. } if seen.function(*fn_id).is_some_and(|g| Calls::of(g) == Calls::AnswersSurely)));
         }
         compact(&mut f);
-        let touched = touches(&f, through, &read_only);
+        let touched = touches(&f, seen, &read_only);
         f.pure_fn = is_pure(&f, &touched);
         f.ends = !goes_round(&f)
-            && f.blocks.iter().flat_map(|b| &b.instrs).all(|i| !matches!(i, Instr::Call { fn_id, .. } if !functions[*fn_id].as_ref().is_some_and(|g| g.ends)));
-        let done = Finished { cost: cost(body.as_ref().unwrap_or(&f), &stops), head: if debug { None } else { head(&f, &graph) }, body };
-        (id, f, touched, done)
+            && f.blocks.iter().flat_map(|b| &b.instrs).all(|i| !matches!(i, Instr::Call { fn_id, .. } if !seen.function(*fn_id).is_some_and(|g| g.ends)));
+        if split {
+            rare.extend(can_do_without(&f));
+        }
+        let finished = Finished { rare, split: split.then(|| words_given(&f)), cost: cost(body.as_ref().unwrap_or(&f), &stops), head: if debug { None } else { head(&f, &graph) }, body, touched, f };
+        assert!(done[id].set(finished).is_ok(), "each function is walked once");
     };
-    for level in graph.levels() {
-        // What one function sees of another does not depend on which thread is first: those of a level
-        // are all out of `functions` while they are worked on. A ring's look at each other as each is
-        // finished, so they go one after another.
-        let (alone, rings): (Vec<Vec<FnId>>, Vec<Vec<FnId>>) = level.into_iter().partition(|ring| ring.len() == 1);
-        let alone = alone.iter().map(|ring| (ring[0], functions[ring[0]].take().expect("each function is walked once"))).collect();
-        for (id, f, touched, done) in crate::share::each(alone, |(_, f)| weight(f), |(id, f)| one(id, f, &functions, &finished, &through)) {
-            (functions[id], through[id], finished[id]) = (Some(f), touched, Some(done));
+    let weights: Vec<usize> = parts.iter().map(|part| part.iter().map(|&id| rings[id].as_ref().map_or_else(|| alone[id].lock().expect("nobody else has it").as_ref().map_or(0, weight), weight)).sum()).collect();
+    crate::share::as_ready(&needs, &weights, |part| {
+        for &id in &parts[part] {
+            let f = alone[id].lock().expect("held only to take from").take().or_else(|| rings[id].clone());
+            one(id, f.expect("each function is walked once"));
         }
-        for id in rings.into_iter().flatten() {
-            let f = functions[id].take().expect("each function is walked once");
-            let (_, f, touched, done) = one(id, f, &functions, &finished, &through);
-            (functions[id], through[id], finished[id]) = (Some(f), touched, Some(done));
-        }
-    }
-    prog.functions = functions.into_iter().map(|f| f.expect("each function is put back")).collect();
+    });
+    prog.functions = done.into_iter().map(|d| d.into_inner().expect("each function is walked").f).collect();
 }
 
 /// How a program ends from inside a function.
@@ -172,6 +217,8 @@ struct Graph {
     /// The ring of calls each function is in: two functions that call each other, however far round,
     /// have one number.
     ring: Vec<usize>,
+    /// The same, with a function whose address is taken led to as well.
+    part: Vec<usize>,
     calls_itself: Vec<bool>,
     /// How many calls there are of each function, and whether it is reached in some other way (its
     /// address taken, exported, the program's entry).
@@ -180,29 +227,6 @@ struct Graph {
 }
 
 impl Graph {
-    /// The rings of functions that lead to each other (a function alone being one), in levels: each
-    /// ring leads only to those of the levels before its own, so that the rings of a level do not
-    /// depend on each other. In a ring they keep the walk's order.
-    fn levels(&self) -> Vec<Vec<Vec<FnId>>> {
-        let ring = rings(&self.leads_to);
-        let n = ring.iter().max().map_or(0, |m| m + 1);
-        let mut members = vec![Vec::new(); n];
-        for &id in &self.order {
-            members[ring[id]].push(id);
-        }
-        // Tarjan numbers a ring after all it leads to.
-        let mut level = vec![0usize; n];
-        let mut out: Vec<Vec<Vec<FnId>>> = Vec::new();
-        for r in 0..n {
-            level[r] = members[r].iter().flat_map(|&f| &self.leads_to[f]).filter(|&&g| ring[g] != r).map(|&g| level[ring[g]] + 1).max().unwrap_or(0);
-            if out.len() <= level[r] {
-                out.resize(level[r] + 1, Vec::new());
-            }
-            out[level[r]].push(members[r].clone());
-        }
-        out
-    }
-
     fn of(prog: &IrProgram) -> Graph {
         let n = prog.functions.len();
         let mut calls = vec![0; n];
@@ -261,8 +285,9 @@ impl Graph {
                 }
             }
         }
-        let leads_to = to.iter().map(|t| t.iter().map(|c| c.0).collect()).collect();
-        Graph { leads_to, order, ring, calls_itself, calls, reached_otherwise }
+        let leads_to: Vec<Vec<FnId>> = to.iter().map(|t| t.iter().map(|c| c.0).collect()).collect();
+        let part = rings(&leads_to);
+        Graph { leads_to, order, ring, part, calls_itself, calls, reached_otherwise }
     }
 }
 
@@ -324,9 +349,87 @@ fn instruction_cost(ins: &Instr) -> usize {
     }
 }
 
+/// The functions `f` may end without having called.
+fn can_do_without(f: &IrFn) -> Vec<FnId> {
+    let mut out = Vec::new();
+    for b in &f.blocks {
+        let mut called = b.instrs.iter().filter_map(|i| if let Instr::Call { fn_id, .. } = i { Some(*fn_id) } else { None }).peekable();
+        if called.peek().is_none() {
+            continue;
+        }
+        // Every way there is from the start, but for those through this block.
+        let mut seen = vec![false; f.blocks.len()];
+        seen[b.id] = true;
+        let mut left = if seen[f.blocks[0].id] { Vec::new() } else { vec![f.blocks[0].id] };
+        while let Some(at) = left.pop() {
+            if std::mem::replace(&mut seen[at], true) {
+                continue;
+            }
+            let term = &f.blocks[at].term;
+            if matches!(term, Terminator::Ret(_)) {
+                out.extend(called.by_ref());
+                break;
+            }
+            match *term {
+                Terminator::Jump(to) => left.push(to),
+                Terminator::Branch { then_bb, else_bb, .. } => left.extend([then_bb, else_bb]),
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
 /// A function's size, by the same measure.
 fn weight(f: &IrFn) -> usize {
     f.blocks.iter().flat_map(|b| &b.instrs).map(instruction_cost).sum()
+}
+
+/// Whether `f`, which costs `c`, may be written in in a loop, with what it does for a rare case left a call.
+fn is_small_but_for_words(f: &IrFn, c: usize) -> bool {
+    // No record is given in more than eight words, and few functions are given two.
+    c <= WITH_RARE || c <= WITH_RARE + 60 && c <= WITH_RARE + words_given(f)
+}
+
+/// What the words of the records `f` is given by address cost it that a call of it costs its caller too:
+/// each is written by the caller and read here, at an address
+/// of its own but for the first, and none of that is left where `f` is written in. Only of
+/// records it does nothing with but read, no larger than are taken apart.
+fn words_given(f: &IrFn) -> usize {
+    let mut words: HashMap<VReg, Vec<i64>> = f.params.iter().filter(|p| p.1 == IrTy::I64).map(|p| (p.0, Vec::new())).collect();
+    let mut inside: HashMap<VReg, (VReg, i64)> = words.keys().map(|&p| (p, (p, 0))).collect();
+    let mut used = Few::<4>::new();
+    for (b, ins) in f.blocks.iter().flat_map(|b| b.instrs.iter().filter(|i| !i.is_mark()).map(move |i| (b.id, i))) {
+        match *ins {
+            Instr::AddImm { dst, src, imm } if inside.contains_key(&src) => {
+                let (p, o) = inside[&src];
+                inside.insert(dst, (p, o + imm));
+                continue;
+            }
+            Instr::Load { addr, .. } if inside.contains_key(&addr) => {
+                let (p, o) = inside[&addr];
+                if let Some(w) = words.get_mut(&p).filter(|w| b == 0 && !w.contains(&o)) {
+                    w.push(o);
+                }
+                continue;
+            }
+            Instr::MemCopy { dst, src, size, .. } if inside.contains_key(&src) && !inside.contains_key(&dst) => {
+                if let Some(w) = words.get_mut(&inside[&src].0).filter(|_| b == 0) {
+                    w.extend((0..size as i64).step_by(8));
+                }
+                continue;
+            }
+            _ => {}
+        }
+        used.clear();
+        collect_used_vregs(ins, &mut used);
+        for u in &used {
+            if let Some((p, _)) = inside.get(u) {
+                words.remove(p);
+            }
+        }
+    }
+    words.values().map(Vec::len).filter(|w| (2..=8).contains(w)).map(|w| 4 * w - 2).sum()
 }
 
 /// What `f` costs written in at a call, or that it never is: one with a loop, which does its work
@@ -463,8 +566,12 @@ fn writes(f: &IrFn, v: VReg) -> bool {
 
 /// What there is to write in.
 struct Inside<'a> {
-    functions: &'a [Option<IrFn>],
-    finished: &'a [Option<Finished>],
+    /// Whether the function being walked is small enough to be written in at its own calls, of which
+    /// there are several: what it calls only for a rare case is then left out of it.
+    stays_small: bool,
+    seen: Seen<'a>,
+    /// What functions written into the one being walked call for a rare case.
+    rare: &'a [FnId],
     graph: &'a Graph,
     /// Whether a function's first test alone may be written in.
     heads: bool,
@@ -475,13 +582,22 @@ struct Inside<'a> {
 impl Inside<'_> {
     /// What to write in place of a call of `callee` from `caller`, with `constants` of its
     /// arguments known.
-    fn at_call(&self, caller: FnId, callee: FnId, constants: usize) -> Option<&IrFn> {
-        let g = self.finished[callee].as_ref();
+    fn at_call(&self, caller: FnId, callee: FnId, constants: usize, in_loop: impl FnOnce() -> bool) -> Option<&IrFn> {
+        let g = self.seen.finished(callee);
         let same_ring = self.graph.ring[caller] == self.graph.ring[callee];
-        if !same_ring && let Some(Finished { cost: Cost::At(cost), body, .. }) = g {
-            let only = self.graph.calls[callee] == 1 && !self.graph.reached_otherwise[callee];
-            if *cost <= if only { ONLY_CALL } else { PER_CALL + constants * CONSTANT_ARGUMENT } {
-                return body.as_ref().or(self.functions[callee].as_ref());
+        // What small functions leave out of themselves for a rare case stays out of whatever they are written into.
+        if self.rare.contains(&callee) {
+            return None;
+        }
+        if !same_ring && let Some(Finished { cost: Cost::At(cost), body, split, .. }) = g {
+            let only = !self.stays_small && self.graph.calls[callee] == 1 && !self.graph.reached_otherwise[callee];
+            if *cost <= if only { ONLY_CALL } else {
+                let leaf = || body.as_ref().or(self.seen.function(callee)).is_some_and(|b| b.blocks.iter().flat_map(|b| &b.instrs).all(|i| !matches!(i, Instr::Call { .. } | Instr::CallIndirect { .. } | Instr::CallExtern { .. })));
+                let small = split.map_or(PER_CALL, |words| WITH_RARE + words);
+                let most = if leaf() { small.max(CALLS_NOTHING) } else { small };
+                (if *cost > PER_CALL && *cost <= most + constants * CONSTANT_ARGUMENT && in_loop() { most } else { PER_CALL }) + constants * CONSTANT_ARGUMENT
+            } {
+                return body.as_ref().or(self.seen.function(callee));
             }
         }
         if !self.heads {
@@ -496,10 +612,14 @@ const OLD: usize = 1 << 40;
 
 /// Write in the calls of `f` that are worth it, until it has grown to `most`: whether any was.
 fn write_in_calls(f: &mut IrFn, inside: &Inside, most: usize) -> bool {
-    let worth = |ins: &Instr, constant: &[bool]| -> Option<FnId> {
+    let loops = std::cell::LazyCell::new({
+        let f = &*f;
+        move || crate::made_for::in_loops(f)
+    });
+    let worth = |at: BlockId, ins: &Instr, constant: &[bool]| -> Option<FnId> {
         let Instr::Call { fn_id, args, .. } = ins else { return None };
         let constants = args.iter().filter(|a| constant[a.0]).count();
-        let body = inside.at_call(f.id, *fn_id, constants)?;
+        let body = inside.at_call(f.id, *fn_id, constants, || loops[at])?;
         (args.len() == body.params.len()).then_some(*fn_id)
     };
     let mut constant = vec![false; f.vreg_types.len()];
@@ -508,9 +628,10 @@ fn write_in_calls(f: &mut IrFn, inside: &Inside, most: usize) -> bool {
             constant[*dst] = true;
         }
     }
-    if !f.blocks.iter().flat_map(|b| &b.instrs).any(|i| worth(i, &constant).is_some()) {
+    if !f.blocks.iter().any(|b| b.instrs.iter().any(|i| worth(b.id, i, &constant).is_some())) {
         return false;
     }
+    let loops = loops.to_vec();
     // The position of the caller's statement being read, for the code written into it. A block
     // starts in the statement its predecessor ended in, not the one the block before it in the list
     // did (BUG 355).
@@ -535,7 +656,7 @@ fn write_in_calls(f: &mut IrFn, inside: &Inside, most: usize) -> bool {
             let body = match &ins {
                 Instr::Call { fn_id, args, .. } => {
                     let constants = args.iter().filter(|a| constant.get(a.0).copied().unwrap_or(false)).count();
-                    inside.at_call(caller, *fn_id, constants).filter(|body| args.len() == body.params.len())
+                    inside.at_call(caller, *fn_id, constants, || loops[b.id]).filter(|body| args.len() == body.params.len())
                 }
                 _ => None,
             };
@@ -705,7 +826,7 @@ fn is_pure(f: &IrFn, through: &Through) -> bool {
     through.as_ref().is_some_and(|t| t.iter().enumerate().all(|(i, &t)| !t || (i == 0 && f.has_sret)))
 }
 
-fn touches(f: &IrFn, known: &[Through], read_only: &HashMap<GlobalId, &IrGlobal>) -> Through {
+fn touches(f: &IrFn, known: Seen, read_only: &HashMap<GlobalId, &IrGlobal>) -> Through {
     // What each value is an address in, if it is one.
     #[derive(Clone, Copy, PartialEq)]
     enum At {
@@ -771,8 +892,9 @@ fn touches(f: &IrFn, known: &[Through], read_only: &HashMap<GlobalId, &IrGlobal>
                 Instr::Store { addr, val, .. } => touched(*addr, true) && !own(*val),
                 Instr::MemCopy { dst, src, .. } => touched(*dst, true) && touched(*src, false),
                 Instr::MemZero { dst, .. } => touched(*dst, true),
-                Instr::Call { fn_id, args, .. } => known[*fn_id]
-                    .as_ref()
+                Instr::Call { fn_id, args, .. } => known
+                    .finished(*fn_id)
+                    .and_then(|g| g.touched.as_ref())
                     .is_some_and(|t| args.iter().zip(t).all(|(a, &through)| if through { touched(a.0, true) } else { !own(a.0) })),
                 Instr::CallExtern { .. } | Instr::CallIndirect { .. } | Instr::Intrinsic { .. } | Instr::ExternAddr { .. } => false,
                 // A division by 0 stops the program.

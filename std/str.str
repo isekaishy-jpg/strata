@@ -1,13 +1,9 @@
-//! String comparison, searching, trimming, splitting, case conversion, and parsing.
+//! String comparison, searching, trimming, splitting and case conversion. Numbers are read by `std.num`.
 
 use std.bytes
 use std.mem
-use std.vec
+test use std.vec
 test use std.testing
-
-up type StrErr =
-    | Empty
-    | InvalidDigit(u8)
 
 /// Whether `s` begins with `prefix`; everything begins with nothing.
 up fn starts_with(s: str, prefix: str) -> bool {
@@ -24,54 +20,6 @@ up fn contains(haystack: str, needle: str) -> bool {
     return bytes.contains(^haystack[..], ^needle[..])
 }
 
-// The largest magnitude a decimal i64 may have: one more for a negative number, because
-// the minimum i64 has no positive counterpart. The digits are gathered as an unsigned
-// magnitude for that reason, and the sign is applied at the end.
-fn i64_magnitude_limit(neg: bool) -> u64 {
-    return if neg { 9223372036854775808 } else { 9223372036854775807 }
-}
-
-// True when `acc * 10 + digit` stays within `limit`.
-fn decimal_digit_fits(acc: u64, digit: u64, limit: u64) -> bool {
-    return acc <= (limit - digit) / 10
-}
-
-fn signed_from_magnitude(mag: u64, neg: bool) -> i64 {
-    return if neg { (0 -% mag) as i64 } else { mag as i64 }
-}
-
-/// Parse a signed base-10 integer (optional leading `-`). A value outside the i64 range
-/// is refused with `StrErr.InvalidDigit` carrying the digit at which it stopped fitting.
-up fn parse_i64(s: str) -> i64 ! StrErr {
-    if s.len == 0 {
-        return err(StrErr.Empty)
-    }
-    var idx: i64 = 0
-    var neg = false
-    if s[0] == '-' {
-        neg = true
-        idx = 1
-        if s.len == 1 {
-            return err(StrErr.InvalidDigit('-'))
-        }
-    }
-    let limit = i64_magnitude_limit(neg)
-    var acc: u64 = 0
-    loop idx < s.len {
-        let c = s[idx]
-        if c < '0' || c > '9' {
-            return err(StrErr.InvalidDigit(c))
-        }
-        let d = (c - '0') as u64
-        if !decimal_digit_fits(acc, d, limit) {
-            return err(StrErr.InvalidDigit(c))
-        }
-        acc = acc * 10 + d
-        idx += 1
-    }
-    return ok(signed_from_magnitude(acc, neg))
-}
-
 /// Whether `s` ends with `suffix`; everything ends with nothing.
 up fn ends_with(s: str, suffix: str) -> bool {
     return bytes.ends_with(^s[..], ^suffix[..])
@@ -79,7 +27,8 @@ up fn ends_with(s: str, suffix: str) -> bool {
 
 /// A space, tab, line end, carriage return, vertical tab or form feed.
 up fn is_space(c: u8) -> bool {
-    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 11 || c == 12
+    // A bit for each: 9 to 13, and 32.
+    return c <= 32 && ((0x1_0000_3E00 as u64 >> c as u64) & 1) != 0
 }
 
 /// `s` without the spaces at its start, by `is_space`.
@@ -108,22 +57,6 @@ up fn trim(s: str) -> str {
 /// Where `needle` first starts in `haystack`, or null; an empty one is found at 0.
 up fn index_of(haystack: str, needle: str) -> ?i64 {
     return bytes.index_of(^haystack[..], ^needle[..])
-}
-
-/// The parts of `s` between each `delim`, as views of `s`, in a `Vec` allocating from `alloc`.
-up fn split_byte(s: str, delim: u8, alloc: mem.Allocator) -> vec.Vec[str] {
-    var out = vec.Vec.new[str](alloc)
-    var start: i64 = 0
-    var i: i64 = 0
-    loop i < s.len {
-        if s[i] == delim {
-            out.push(s[start..i])
-            start = i + 1
-        }
-        i += 1
-    }
-    out.push(s[start..s.len])
-    return out
 }
 
 /// The parts of a string between each separator, as views of it: `str.split(s, ",")`.
@@ -155,6 +88,86 @@ up fn split(s: str, delim: str) -> Split {
     return Split { rest: s, delim: delim, done: false }
 }
 
+/// What is before the first `sep` in `s` and what is after it, as views of `s`, or null where there is none:
+/// `split_once("key=a=b", "=")` gives `"key"` and `"a=b"`. 5 ns for a short text.
+up fn split_once(s: str, sep: str) -> ?(str, str) {
+    let at = index_of(s, sep)
+    if at == null { return null }
+    return (s[..at], s[at + sep.len..])
+}
+
+/// The parts of a string between bytes that are any of some, as views of it: `str.split_any(s, ",; ")`.
+up type SplitAny = {
+    rest: str,
+    // A bit for each byte that parts.
+    marks: [4]u64,
+    done: bool,
+}
+
+/// The next part, or `null` after the last. Two such bytes side by side have an empty part between them, as in
+/// `split`.
+up fn SplitAny.next(self: *SplitAny) -> ?str {
+    if self.done { return null }
+    let s = self.rest
+    var i: i64 = 0
+    loop i < s.len {
+        let c = s[i]
+        if ((self.marks[c >> 6] >> (c & 63) as u64) & 1) != 0 {
+            self.rest = s[i + 1..]
+            return s[..i]
+        }
+        i += 1
+    }
+    self.done = true
+    return s
+}
+
+/// Walk the parts of `s` between bytes that are any of those in `marks`, which are ASCII, allocating nothing.
+/// `words` parts at white space and gives no empty ones.
+up fn split_any(s: str, marks: str) -> SplitAny {
+    var bits: [4]u64 = [0; 4]
+    loop i in 0..marks.len {
+        let c = marks[i]
+        if c >= 128 { panic("str.split_any: the marks must be ASCII") }
+        bits[c >> 6] |= 1 as u64 << (c & 63) as u64
+    }
+    return SplitAny { rest: s, marks: bits, done: false }
+}
+
+/// The words of a string, as views of it: `str.words(s)`.
+up type Words = {
+    rest: str,
+}
+
+/// The next run of what is no white space, or `null` after the last.
+up fn Words.next(self: *Words) -> ?str {
+    let s = self.rest
+    var start: i64 = 0
+    loop i in 0..s.len {
+        if is_space(s[i]) {
+            if i > start {
+                self.rest = s[i + 1..]
+                return s[start..i]
+            }
+            start = i + 1
+        }
+    }
+    self.rest = s[s.len..]
+    return if start < s.len { s[start..] } else { null }
+}
+
+/// Walk the words of `s`, allocating nothing.
+up fn words(s: str) -> Words {
+    return Words { rest: s }
+}
+
+/// `s` in memory of its own from `alloc`: to keep a text whose buffer is used again.
+up fn copy(s: str, alloc: mem.Allocator) -> str {
+    let to = mem.alloc_bytes(alloc, s.len)
+    mem.copy_bytes(to, s.ptr, s.len)
+    return to[..s.len] as str
+}
+
 /// The lines of a string, as views of it: `str.lines(s)`.
 up type Lines = {
     rest: str,
@@ -182,6 +195,7 @@ up fn lines(s: str) -> Lines {
     return Lines { rest: s }
 }
 
+/// A copy from `arena` with `a` to `z` as capitals, and a NUL after its end. Every other letter stays as it is.
 up fn to_upper(s: str, arena: mem.Allocator) -> str {
     let buf = mem.alloc_bytes(arena, s.len + 1)
     var i: i64 = 0
@@ -197,6 +211,8 @@ up fn to_upper(s: str, arena: mem.Allocator) -> str {
     return buf[0..s.len] as str
 }
 
+/// A copy from `arena` with `A` to `Z` as small letters, and a NUL after its end. Every other letter stays as it
+/// is.
 up fn to_lower(s: str, arena: mem.Allocator) -> str {
     let buf = mem.alloc_bytes(arena, s.len + 1)
     var i: i64 = 0
@@ -212,6 +228,8 @@ up fn to_lower(s: str, arena: mem.Allocator) -> str {
     return buf[0..s.len] as str
 }
 
+/// A copy from `arena` with every `from` replaced by `to`, and a NUL after its end. Found from the left, none over
+/// another; an empty `from` is nowhere.
 up fn replace(s: str, from: str, to: str, arena: mem.Allocator) -> str {
     var matches: i64 = 0
     var at: i64 = 0
@@ -276,93 +294,6 @@ up fn repeat(s: str, n: i64, alloc: mem.Allocator) -> str {
     return buf[0..len] as str
 }
 
-/// Parse a signed base-10 integer (supports optional leading `+`/`-` and `_` separators).
-/// A value outside the i64 range is refused with `StrErr.InvalidDigit` carrying the digit
-/// at which it stopped fitting.
-up fn parse_literal_i64(s: str) -> i64 ! StrErr {
-    if s.len == 0 {
-        return err(StrErr.Empty)
-    }
-    var i: i64 = 0
-    var neg = false
-    if s[0] == '-' {
-        neg = true
-        i = 1
-    } else if s[0] == '+' {
-        i = 1
-    }
-    let limit = i64_magnitude_limit(neg)
-    var acc: u64 = 0
-    var digits: i64 = 0
-    loop i < s.len {
-        let c = s[i]
-        if c == '_' {
-            i += 1
-            continue
-        }
-        if c < '0' || c > '9' {
-            return err(StrErr.InvalidDigit(c))
-        }
-        let d = (c - '0') as u64
-        if !decimal_digit_fits(acc, d, limit) {
-            return err(StrErr.InvalidDigit(c))
-        }
-        acc = acc * 10 + d
-        digits += 1
-        i += 1
-    }
-    if digits == 0 {
-        return err(StrErr.Empty)
-    }
-    return ok(signed_from_magnitude(acc, neg))
-}
-
-/// Parse an unsigned hexadecimal integer (optional `0x`/`0X` prefix and `_` separators).
-/// A value of more than 64 bits is refused with `StrErr.InvalidDigit` carrying the digit
-/// at which it stopped fitting.
-up fn parse_hex(s: str) -> u64 ! StrErr {
-    if s.len == 0 {
-        return err(StrErr.Empty)
-    }
-    var i: i64 = 0
-    if s.len >= 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X') {
-        i = 2
-    }
-    var acc: u64 = 0
-    var digits: i64 = 0
-    loop i < s.len {
-        let c = s[i]
-        if c == '_' {
-            i += 1
-            continue
-        }
-        let d: i64 = match c {
-            '0'..='9' => (c - '0') as i64
-            'a'..='f' => (c - 'a') as i64 + 10
-            'A'..='F' => (c - 'A') as i64 + 10
-            _ => -1
-        }
-        if d < 0 {
-            return err(StrErr.InvalidDigit(c))
-        }
-        if (acc >> 60) != 0 {
-            return err(StrErr.InvalidDigit(c))
-        }
-        acc = (acc << 4) | (d as u64)
-        digits += 1
-        i += 1
-    }
-    if digits == 0 {
-        return err(StrErr.Empty)
-    }
-    return ok(acc)
-}
-
-
-// ---------------------------------------------------------------------------------
-// Character classes (ASCII), and a few more ways to look at text.
-// ---------------------------------------------------------------------------------
-
 /// `0` to `9`.
 up fn is_digit(c: u8) -> bool {
     return c >= '0' && c <= '9'
@@ -373,6 +304,7 @@ up fn is_alpha(c: u8) -> bool {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }
 
+/// Whether `c` is one of `A` to `Z`, `a` to `z` and `0` to `9`.
 up fn is_alnum(c: u8) -> bool {
     return is_alpha(c) || is_digit(c)
 }
@@ -397,8 +329,14 @@ up fn count_byte(s: str, target: u8) -> i64 {
     return bytes.count_byte(^s[..], target)
 }
 
+/// How many times `part` is in `s`, none of them within another: `count("aaaa", "aa")` is 2. An empty one is found
+/// before each byte and at the end.
+up fn count(s: str, part: str) -> i64 {
+    return bytes.count(^s[..], ^part[..])
+}
+
 /// The order of `a` and `b` by their bytes: negative, 0 or positive, as `std.sort` takes, so that
-/// `sort.quicksort(names, str.compare)` needs nothing more. 0 exactly where `a == b`; where one
+/// `sort.sort(names, str.compare)` needs nothing more. 0 exactly where `a == b`; where one
 /// begins the other the shorter is first. Of UTF-8 it is the order of the code points, and no
 /// alphabet's.
 up fn compare(a: str, b: str) -> i64 {
@@ -500,12 +438,12 @@ test "str extended utilities" {
     assert(found1 != null && found1 == 6)
     assert(index_of("hello world", "xyz") == null)
 
-    var parts = split_byte("a,bb,ccc", ',', &testing.alloc)
-    defer parts.free()
-    assert(parts.len == 3)
-    assert(parts.ptr[0] == "a")
-    assert(parts.ptr[1] == "bb")
-    assert(parts.ptr[2] == "ccc")
+    var n = 0
+    loop part in split("a,bb,ccc", ",") {
+        n += 1
+        assert(part.len == n)
+    }
+    assert(n == 3)
 
     let upper = to_upper("Strata v0.8", &arena)
     let lo = to_lower("Strata v0.8", &arena)
@@ -519,79 +457,6 @@ test "str extended utilities" {
     testing.out(" | ")
     testing.outln(rep)
     assert(testing.printed() == "STRATA V0.8 | 1-two-1\n")
-}
-
-test fn refuse(e: StrErr) {
-    match e {
-        StrErr.Empty => { testing.outln("Empty") }
-        StrErr.InvalidDigit(c) => {
-            testing.out("InvalidDigit ")
-            testing.outln_i64(c as i64)
-        }
-    }
-}
-
-test fn show_plain(text: str) {
-    testing.out("parse_i64 ")
-    testing.out(text)
-    testing.out(" -> ")
-    let v = parse_i64(text) catch |e| {
-        refuse(e)
-        return
-    }
-    testing.outln_i64(v)
-}
-
-test fn show_sep(text: str) {
-    testing.out("str_parse_i64 ")
-    testing.out(text)
-    testing.out(" -> ")
-    let v = parse_literal_i64(text) catch |e| {
-        refuse(e)
-        return
-    }
-    testing.outln_i64(v)
-}
-
-test fn show_hex(text: str) {
-    testing.out("hex ")
-    testing.out(text)
-    testing.out(" -> ")
-    let v = parse_hex(text) catch |e| {
-        refuse(e)
-        return
-    }
-    testing.out_i64((v >> 32) as i64)
-    testing.out(" ")
-    testing.outln_i64((v & 0xffffffff) as i64)
-}
-
-test "bug68 parse integers reject out of range" {
-    let texts: [9]str = [
-        "9223372036854775807",
-        "9223372036854775808",
-        "-9223372036854775808",
-        "-9223372036854775809",
-        "18446744073709551617",
-        "99999999999999999999999999",
-        "-0",
-        "000000000000000000000000000042",
-        "12a",
-    ]
-    loop i in 0..9 {
-        show_plain(texts[i])
-        show_sep(texts[i])
-    }
-    show_sep("+9_223_372_036_854_775_807")
-    show_sep("+9_223_372_036_854_775_808")
-    show_sep("-9_223_372_036_854_775_808")
-    show_hex("0xffffffffffffffff")
-    show_hex("0x10000000000000000")
-    show_hex("0x10000000000000005")
-    show_hex("FFFF_FFFF_FFFF_FFFF_F")
-    show_hex("0x000000000000000000000001f")
-    show_hex("0x7fffffffffffffff")
-    assert(testing.printed() == "parse_i64 9223372036854775807 -> 9223372036854775807\nstr_parse_i64 9223372036854775807 -> 9223372036854775807\nparse_i64 9223372036854775808 -> InvalidDigit 56\nstr_parse_i64 9223372036854775808 -> InvalidDigit 56\nparse_i64 -9223372036854775808 -> -9223372036854775808\nstr_parse_i64 -9223372036854775808 -> -9223372036854775808\nparse_i64 -9223372036854775809 -> InvalidDigit 57\nstr_parse_i64 -9223372036854775809 -> InvalidDigit 57\nparse_i64 18446744073709551617 -> InvalidDigit 55\nstr_parse_i64 18446744073709551617 -> InvalidDigit 55\nparse_i64 99999999999999999999999999 -> InvalidDigit 57\nstr_parse_i64 99999999999999999999999999 -> InvalidDigit 57\nparse_i64 -0 -> 0\nstr_parse_i64 -0 -> 0\nparse_i64 000000000000000000000000000042 -> 42\nstr_parse_i64 000000000000000000000000000042 -> 42\nparse_i64 12a -> InvalidDigit 97\nstr_parse_i64 12a -> InvalidDigit 97\nstr_parse_i64 +9_223_372_036_854_775_807 -> 9223372036854775807\nstr_parse_i64 +9_223_372_036_854_775_808 -> InvalidDigit 56\nstr_parse_i64 -9_223_372_036_854_775_808 -> -9223372036854775808\nhex 0xffffffffffffffff -> 4294967295 4294967295\nhex 0x10000000000000000 -> InvalidDigit 48\nhex 0x10000000000000005 -> InvalidDigit 53\nhex FFFF_FFFF_FFFF_FFFF_F -> InvalidDigit 70\nhex 0x000000000000000000000001f -> 0 31\nhex 0x7fffffffffffffff -> 2147483647 4294967295\n")
 }
 
 test "character classes, the last place of a text, and stripping" {
@@ -690,4 +555,41 @@ test "bug642 what is trimmed is what is a space" {
         assert((trim(one[..] as str).len == 0) == is_space(i as u8))
     }
     assert(trim("\x0b\x0c a\x0bb \x0c") == "a\x0bb" && trim_start("\x0b a ") == "a " && trim_end(" a\x0c") == " a")
+}
+
+test fn joined(parts: vec.Vec[str], a: mem.Allocator) -> str {
+    return join(parts.ptr[..parts.len], "|", a)
+}
+
+test "split_once, split_any, words and copy" {
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    let p = split_once("key=a=b", "=")
+    assert(p != null)
+    let (name, value) = p
+    assert(name == "key" && value == "a=b" && split_once("none", "=") == null)
+    let q = split_once("::x", "::")
+    assert(q != null && q.0 == "" && q.1 == "x")
+    var parts = vec.Vec.new[str](&arena)
+    loop w in split_any("a,b; c,,d;", ",; ") { parts.push(w) }
+    assert(joined(parts, &arena) == "a|b||c||d|")
+    parts.clear()
+    loop w in split_any("", ",") { parts.push(w) }
+    assert(parts.len == 1 && parts.ptr[0] == "")
+    parts.clear()
+    loop w in words("  two\twords \r\n é3 ") { parts.push(w) }
+    assert(joined(parts, &arena) == "two|words|é3")
+    loop w in words(" \n ") { panic("a word of nothing") }
+    var room = [65 as u8; 4]
+    let kept = copy(room[..] as str, &arena)
+    room[0] = 66
+    assert(kept == "AAAA" && copy("", &arena) == "")
+}
+
+test "how many times one text is in another" {
+    assert(count("one two one", "one") == 2 && count("aaaaa", "aa") == 2 && count("abc", "") == 4)
+    assert(count("abc", "c") == 1 && count("", "a") == 0 && count("ab", "abc") == 0 && count("", "") == 1)
+    var a = mem.Arena.new(&testing.alloc)
+    defer a.destroy()
+    loop n in 0..40 { assert(count(repeat("ab-", n, &a), "b-") == n) }
 }

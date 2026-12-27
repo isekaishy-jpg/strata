@@ -29,7 +29,7 @@ A scheduler in `std` runs nodes that have input waiting, on a pool of about one 
 
 This gives what `async`/`await` is used for, without a second kind of function and without the compiler turning functions into hidden state machines: the state machines are written as nodes, and their connections as wires. What it gives up is straight-line code that waits in the middle of a function ("read, then look up, then reply" becomes a node with three states, or three nodes in a chain); sequence helpers in `std` (below) recover most of that.
 
-What it rests on exists: queues (`std.spsc`, `std.chan`, `kit.ds.mpmc`), atomics (`std.atomic`), thread-locals, completion ports (`std.iocp`) and the escape check. `kit.jobs.runtime` already has some of its parts, written as a library: workers, dependencies between tasks, and scopes whose work ends before they do.
+What it rests on exists: queues (`std.spsc`, `std.chan`, `std.workdeque`), atomics (`std.atomic`), thread-locals, completion ports (`std.iocp`) and the escape check. `kit.jobs.runtime` already has some of its parts, written as a library: workers, dependencies between tasks, and scopes whose work ends before they do.
 
 ## Why this direction
 

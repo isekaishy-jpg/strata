@@ -22,14 +22,14 @@ use std.mem
 use std.path
 use std.str as text
 use std.vec
-use kit.data.codec
-use kit.data.json
+use std.json
 use kit.math.quat
 use kit.math.trs
 use kit.model.draco
 use kit.model.material
 use kit.model.mesh
 use kit.model.meshopt
+use std.base64
 
 up type GltfErr =
     | Corrupt
@@ -51,7 +51,7 @@ type Unpacked = { view: i64, positions: i64, mesh: i64, box: [6]f64, data: draco
 
 /// An open file. What is read from it is from the allocator it was opened with, and is good for as long: an arena suits.
 up type Document = {
-    root: *json.JsonVal,
+    root: json.Value,
     binary: []u8,
     folder: ?str,
     buffers: vec.Vec[?[]u8],
@@ -84,39 +84,30 @@ fn nothing[T]() -> []T {
     return mem.view(none, 0)
 }
 
-fn items(v: ?*json.JsonVal) -> []*json.JsonVal {
-    let none: ?^*json.JsonVal = null
-    if v == null { return mem.view(none, 0) }
-    match v.* {
-        json.JsonVal.Arr(list) => { return list }
-        _ => { return mem.view(none, 0) }
-    }
-}
+fn list(f: *Document, name: str) -> []json.Value { return json.items(json.get(&f.root, name)) }
 
-fn list(f: *Document, name: str) -> []*json.JsonVal { return items(json.obj_get(f.root, name)) }
-
-fn whole(v: ?*json.JsonVal, key: str, missing: i64) -> i64 {
-    let field = json.obj_get(v, key)
+fn whole(v: ?*json.Value, key: str, missing: i64) -> i64 {
+    let field = json.get(v, key)
     if field == null { return missing }
-    let n = json.as_f64(field)
+    let n = json.as_float(field)
     // An index written as `3.0` is still 3. Anything else that is not a count is no index.
     if n == null || n != math.floor(n) || math.abs(n) > 9.0e15 { return -1 << 40 }
     return n as i64
 }
 
-fn numbers(v: ?*json.JsonVal, out: []f64) -> bool {
-    let from = items(v)
+fn numbers(v: ?*json.Value, out: []f64) -> bool {
+    let from = json.items(v)
     if from.len != out.len { return false }
     loop i in 0..out.len {
-        let n = json.as_f64(from[i])
+        let n = json.as_float(&from[i])
         if n == null { return false }
         out[i] = n
     }
     return true
 }
 
-fn name(v: ?*json.JsonVal) -> str {
-    let s = json.as_str(json.obj_get(v, "name"))
+fn name(v: ?*json.Value) -> str {
+    let s = json.as_str(json.get(v, "name"))
     return if s == null { "" } else { s }
 }
 
@@ -158,7 +149,7 @@ fn fetch(f: *Document, uri: str) -> []u8 ! GltfErr {
     if text.starts_with(uri, "data:") {
         let comma = text.index_of(uri, ",")
         if comma == null || !text.ends_with(uri[0..comma], ";base64") { return err(GltfErr.Unsupported) }
-        let data = codec.base64_decode(uri[comma + 1..uri.len], f.alloc) catch { return err(GltfErr.Corrupt) }
+        let data = base64.decode(uri[comma + 1..uri.len], f.alloc) catch { return err(GltfErr.Corrupt) }
         return ok(data)
     }
     let folder = f.folder
@@ -173,8 +164,8 @@ fn buffer(f: *Document, i: i64) -> []u8 ! GltfErr {
     if i < 0 || i >= all.len { return err(GltfErr.Corrupt) }
     let held = f.buffers.ptr[i]
     if held != null { return ok(held) }
-    let length = whole(all[i], "byteLength", -1)
-    let uri = json.as_str(json.obj_get(all[i], "uri"))
+    let length = whole(&all[i], "byteLength", -1)
+    let uri = json.as_str(json.get(&all[i], "uri"))
     var data = f.binary
     if uri == null {
         if i != 0 { return err(GltfErr.MissingBuffer) }
@@ -192,15 +183,15 @@ fn piece(f: *Document, i: i64, from: i64, size: i64) -> []u8 ! GltfErr {
 }
 
 /// What is in buffer view `i`, that is packed as `how` says.
-fn loosen(f: *Document, i: i64, how: *json.JsonVal) -> []u8 ! GltfErr {
+fn loosen(f: *Document, i: i64, how: *json.Value) -> []u8 ! GltfErr {
     let held = f.views.ptr[i]
     if held != null { return ok(held) }
     let b = try f.piece(whole(how, "buffer", -1), whole(how, "byteOffset", 0), whole(how, "byteLength", -1))
     let count = whole(how, "count", -1)
     let stride = whole(how, "byteStride", -1)
-    if count < 1 || stride < 1 || stride > 256 || count > LIMIT || count * stride != whole(f.list("bufferViews")[i], "byteLength", -1) { return err(GltfErr.Corrupt) }
-    let mode = json.as_str(json.obj_get(how, "mode"))
-    let filter = json.as_str(json.obj_get(how, "filter"))
+    if count < 1 || stride < 1 || stride > 256 || count > LIMIT || count * stride != whole(&f.list("bufferViews")[i], "byteLength", -1) { return err(GltfErr.Corrupt) }
+    let mode = json.as_str(json.get(how, "mode"))
+    let filter = json.as_str(json.get(how, "filter"))
     if mode == null { return err(GltfErr.Corrupt) }
     let data = meshopt.decode(b, mode, if filter == null { "NONE" } else { filter }, count, stride, f.alloc) catch |e| {
         return err(match e {
@@ -216,12 +207,12 @@ fn loosen(f: *Document, i: i64, how: *json.JsonVal) -> []u8 ! GltfErr {
 fn view(f: *Document, i: i64) -> ([]u8, i64) ! GltfErr {
     let all = f.list("bufferViews")
     if i < 0 || i >= all.len { return err(GltfErr.Corrupt) }
-    let extra = json.obj_get(all[i], "extensions")
-    var packed = json.obj_get(extra, "KHR_meshopt_compression")
-    if packed == null { packed = json.obj_get(extra, "EXT_meshopt_compression") }
+    let extra = json.get(&all[i], "extensions")
+    var packed = json.get(extra, "KHR_meshopt_compression")
+    if packed == null { packed = json.get(extra, "EXT_meshopt_compression") }
     // The plain data of a packed view may stand in a buffer that is not there.
-    if packed != null { return ok((try f.loosen(i, packed), whole(all[i], "byteStride", 0))) }
-    return ok((try f.piece(whole(all[i], "buffer", -1), whole(all[i], "byteOffset", 0), whole(all[i], "byteLength", -1)), whole(all[i], "byteStride", 0)))
+    if packed != null { return ok((try f.loosen(i, packed), whole(&all[i], "byteStride", 0))) }
+    return ok((try f.piece(whole(&all[i], "buffer", -1), whole(&all[i], "byteOffset", 0), whole(&all[i], "byteLength", -1)), whole(&all[i], "byteStride", 0)))
 }
 
 fn width(component: i64) -> i64 {
@@ -271,15 +262,15 @@ fn copy(b: []u8, offset: i64, step: i64, kind: i64, normalized: bool, count: i64
 fn accessor(f: *Document, i: i64, wide: i64) -> Numbers ! GltfErr {
     let all = f.list("accessors")
     if i < 0 || i >= all.len { return err(GltfErr.Corrupt) }
-    let a = all[i]
+    let a = &all[i]
     let count = whole(a, "count", -1)
     let kind = whole(a, "componentType", 0)
-    let shape = json.as_str(json.obj_get(a, "type"))
+    let shape = json.as_str(json.get(a, "type"))
     if count < 1 || width(kind) == 0 || shape == null { return err(GltfErr.Corrupt) }
     let has: i64 = if shape == "SCALAR" { 1 } else if shape == "VEC2" { 2 } else if shape == "VEC3" { 3 } else if shape == "VEC4" { 4 } else if shape == "MAT4" { 16 } else { 0 }
     if has != wide { return err(GltfErr.Corrupt) }
     if count > LIMIT { return err(GltfErr.TooLarge) }
-    let flag = json.as_bool(json.obj_get(a, "normalized"))
+    let flag = json.as_bool(json.get(a, "normalized"))
     let normalized = flag != null && flag
     let size = count * wide * 8 + 8
     let memory = mem.try_alloc_bytes(&mem.heap, size)
@@ -292,11 +283,11 @@ fn accessor(f: *Document, i: i64, wide: i64) -> Numbers ! GltfErr {
         let (b, step) = try f.view(from)
         if !copy(b, whole(a, "byteOffset", 0), step, kind, normalized, count, wide, out.p) { return err(GltfErr.Corrupt) }
     }
-    let sparse = json.obj_get(a, "sparse")
+    let sparse = json.get(a, "sparse")
     if sparse != null {
         let n = whole(sparse, "count", -1)
-        let where_ = json.obj_get(sparse, "indices")
-        let what = json.obj_get(sparse, "values")
+        let where_ = json.get(sparse, "indices")
+        let what = json.get(sparse, "values")
         if n < 1 || n > count { return err(GltfErr.Corrupt) }
         let held = mem.alloc_bytes(&mem.heap, n * (wide + 1) * 8) as ^f64
         defer mem.heap.free(held as ^u8, (n * (wide + 1) * 8) as u64, 8)
@@ -319,13 +310,13 @@ fn accessor(f: *Document, i: i64, wide: i64) -> Numbers ! GltfErr {
 fn wide_of(f: *Document, i: i64) -> i64 {
     let all = f.list("accessors")
     if i < 0 || i >= all.len { return 0 }
-    let shape = json.as_str(json.obj_get(all[i], "type"))
+    let shape = json.as_str(json.get(&all[i], "type"))
     if shape == null { return 0 }
     return if shape == "SCALAR" { 1 } else if shape == "VEC2" { 2 } else if shape == "VEC3" { 3 } else if shape == "VEC4" { 4 } else if shape == "MAT4" { 16 } else { 0 }
 }
 
 /// What a primitive's attributes are read from: accessors, and Draco for those that `ids` names.
-type From = { packed: ?*draco.Packed = null, ids: ?*json.JsonVal = null }
+type From = { packed: ?*draco.Packed = null, ids: ?*json.Value = null }
 
 fn cell(x: i64, y: i64, z: i64, size: i64) -> i64 {
     let h = (x *% 73856093) ^ (y *% 19349663) ^ (z *% 83492791)
@@ -382,20 +373,20 @@ fn mend(a: *draco.Attribute, b: *draco.Attribute, in_a: *[6]f64, in_b: *[6]f64) 
 }
 
 /// The packed triangles of a primitive of mesh `mesh`, if it has them and no plain ones as well.
-fn unpack(f: *Document, p: *json.JsonVal, mesh: i64) -> From ! GltfErr {
-    let has = json.obj_get(json.obj_get(p, "extensions"), "KHR_draco_mesh_compression")
+fn unpack(f: *Document, p: *json.Value, mesh: i64) -> From ! GltfErr {
+    let has = json.get(json.get(p, "extensions"), "KHR_draco_mesh_compression")
     if has == null { return ok(From {}) }
     let all = f.list("accessors")
-    let at = whole(json.obj_get(p, "attributes"), "POSITION", -1)
+    let at = whole(json.get(p, "attributes"), "POSITION", -1)
     if at < 0 || at >= all.len { return err(GltfErr.Corrupt) }
-    if json.obj_get(all[at], "bufferView") != null { return ok(From {}) }
-    let ids = json.obj_get(has, "attributes")
+    if json.get(&all[at], "bufferView") != null { return ok(From {}) }
+    let ids = json.get(has, "attributes")
     let from = whole(has, "bufferView", -1)
     loop i in 0..f.unpacked.len { if f.unpacked.ptr[i].view == from { return ok(From { packed: &f.unpacked.ptr[i].data, ids }) } }
     // The accessors tell how many there are. Some encoders leave out triangles without telling them.
     let ki = whole(p, "indices", -1)
-    let corners = if ki >= 0 && ki < all.len { whole(all[ki], "count", 0) } else { 0 }
-    let most = math.min(math.max(math.max(whole(all[at], "count", 0), corners), 500) * 2, LIMIT)
+    let corners = if ki >= 0 && ki < all.len { whole(&all[ki], "count", 0) } else { 0 }
+    let most = math.min(math.max(math.max(whole(&all[at], "count", 0), corners), 500) * 2, LIMIT)
     let (b, _) = try f.view(from)
     let data = draco.decode(b, most, &mem.heap) catch |e| {
         return err(match e {
@@ -436,8 +427,8 @@ fn attribute(f: *Document, from: *From, key: str, i: i64, wide: i64) -> Numbers 
     let a = packed.find(id)
     if a == null || a.wide != wide { return err(GltfErr.Corrupt) }
     // What whole numbers stand for is in the accessor.
-    let flag = json.as_bool(json.obj_get(all[i], "normalized"))
-    let kind = if flag != null && flag { whole(all[i], "componentType", 0) } else { 0 }
+    let flag = json.as_bool(json.get(&all[i], "normalized"))
+    let kind = if flag != null && flag { whole(&all[i], "componentType", 0) } else { 0 }
     let top = if kind == 5120 { 127.0 } else if kind == 5121 { 255.0 } else if kind == 5122 { 32767.0 } else if kind == 5123 { 65535.0 } else { 1.0 }
     let n = packed.points
     let memory = mem.try_alloc_bytes(&mem.heap, n * wide * 8 + 8)
@@ -480,9 +471,9 @@ fn stood(t: [3]f64, q: [4]f64, s: [3]f64) -> ?Matrix {
 
 /// Where node `i` is in its parent.
 fn placed(f: *Document, i: i64) -> Matrix ! GltfErr {
-    let node = f.list("nodes")[i]
+    let node = &f.list("nodes")[i]
     var m = IDENTITY
-    let given = json.obj_get(node, "matrix")
+    let given = json.get(node, "matrix")
     if given != null {
         if !numbers(given, m[..]) { return err(GltfErr.Corrupt) }
         return ok(m)
@@ -490,9 +481,9 @@ fn placed(f: *Document, i: i64) -> Matrix ! GltfErr {
     var t: [3]f64 = [0.0; 3]
     var q: [4]f64 = [0.0, 0.0, 0.0, 1.0]
     var s: [3]f64 = [1.0; 3]
-    let vt = json.obj_get(node, "translation")
-    let vq = json.obj_get(node, "rotation")
-    let vs = json.obj_get(node, "scale")
+    let vt = json.get(node, "translation")
+    let vq = json.get(node, "rotation")
+    let vs = json.get(node, "scale")
     if (vt != null && !numbers(vt, t[..])) || (vq != null && !numbers(vq, q[..])) || (vs != null && !numbers(vs, s[..])) { return err(GltfErr.Corrupt) }
     let stances = f.stances
     if stances != null {
@@ -531,28 +522,28 @@ fn cofactors(m: *Matrix) -> [10]f64 {
 type Placement = { set: i64 = 0, moved: bool = false, u: [3]f64 = [1.0, 0.0, 0.0], v: [3]f64 = [0.0, 1.0, 0.0] }
 
 /// The texture references of a material, in the order that decides where all its pictures go.
-fn textures(m: *json.JsonVal) -> [7]?*json.JsonVal {
-    let pbr = json.obj_get(m, "pbrMetallicRoughness")
-    let old = json.obj_get(json.obj_get(m, "extensions"), "KHR_materials_pbrSpecularGlossiness")
-    return [json.obj_get(pbr, "baseColorTexture"), json.obj_get(pbr, "metallicRoughnessTexture"), json.obj_get(old, "diffuseTexture"), json.obj_get(old, "specularGlossinessTexture"), json.obj_get(m, "normalTexture"), json.obj_get(m, "occlusionTexture"), json.obj_get(m, "emissiveTexture")]
+fn textures(m: *json.Value) -> [7]?*json.Value {
+    let pbr = json.get(m, "pbrMetallicRoughness")
+    let old = json.get(json.get(m, "extensions"), "KHR_materials_pbrSpecularGlossiness")
+    return [json.get(pbr, "baseColorTexture"), json.get(pbr, "metallicRoughnessTexture"), json.get(old, "diffuseTexture"), json.get(old, "specularGlossinessTexture"), json.get(m, "normalTexture"), json.get(m, "occlusionTexture"), json.get(m, "emissiveTexture")]
 }
 
-fn placement(m: *json.JsonVal) -> Placement ! GltfErr {
+fn placement(m: *json.Value) -> Placement ! GltfErr {
     var p = Placement {}
     let all = textures(m)
     loop i in 0..7 {
         let t = all[i]
         if t == null { continue }
         p.set = whole(t, "texCoord", 0)
-        let move = json.obj_get(json.obj_get(t, "extensions"), "KHR_texture_transform")
+        let move = json.get(json.get(t, "extensions"), "KHR_texture_transform")
         if move != null {
             p.set = whole(move, "texCoord", p.set)
             var offset: [2]f64 = [0.0; 2]
             var scale: [2]f64 = [1.0; 2]
-            let o = json.obj_get(move, "offset")
-            let s = json.obj_get(move, "scale")
+            let o = json.get(move, "offset")
+            let s = json.get(move, "scale")
             if (o != null && !numbers(o, offset[..])) || (s != null && !numbers(s, scale[..])) { return err(GltfErr.Corrupt) }
-            let r = json.as_f64(json.obj_get(move, "rotation"))
+            let r = json.as_float(json.get(move, "rotation"))
             let turn = if r == null { 0.0 } else { r }
             p.u = [math.cos(turn) * scale[0], math.sin(turn) * scale[1], offset[0]]
             p.v = [-math.sin(turn) * scale[0], math.cos(turn) * scale[1], offset[1]]
@@ -566,8 +557,8 @@ fn placement(m: *json.JsonVal) -> Placement ! GltfErr {
 
 type Skin = { mats: vec.Vec[Matrix] }
 
-fn number_of(v: ?*json.JsonVal, key: str, missing: f64) -> f64 {
-    let n = json.as_f64(json.obj_get(v, key))
+fn number_of(v: ?*json.Value, key: str, missing: f64) -> f64 {
+    let n = json.as_float(json.get(v, key))
     return if n == null { missing } else { n }
 }
 
@@ -593,7 +584,7 @@ fn longer(old: ?^f32, kept: i64, all: i64, fill: f32, alloc: mem.Allocator) -> ^
 }
 
 /// The colours and second coordinates of `n` vertices that were added after the first `base`.
-fn extras(f: *Document, from: *From, out: *Shape, has: ?*json.JsonVal, base: i64, n: i64) -> bool ! GltfErr {
+fn extras(f: *Document, from: *From, out: *Shape, has: ?*json.Value, base: i64, n: i64) -> bool ! GltfErr {
     let kc = whole(has, "COLOR_0", -1)
     let ks = whole(has, "TEXCOORD_1", -1)
     if kc != -1 || out.colors != null { out.colors = try longer(out.colors, base * 4, (base + n) * 4, 1.0, f.alloc) }
@@ -602,14 +593,14 @@ fn extras(f: *Document, from: *From, out: *Shape, has: ?*json.JsonVal, base: i64
     if kc != -1 && colors != null {
         let all = f.list("accessors")
         if kc < 0 || kc >= all.len { return err(GltfErr.Corrupt) }
-        let shape = json.as_str(json.obj_get(all[kc], "type"))
+        let shape = json.as_str(json.get(&all[kc], "type"))
         let wide: i64 = if shape != null && shape == "VEC3" { 3 } else { 4 }
         var c = try f.attribute(from, "COLOR_0", kc, wide)
         defer c.free()
         if c.count != n { return err(GltfErr.Corrupt) }
         // Whole numbers here always stand for 0 to 1, but some files forget to say so.
-        let kind = whole(all[kc], "componentType", 0)
-        let flag = json.as_bool(json.obj_get(all[kc], "normalized"))
+        let kind = whole(&all[kc], "componentType", 0)
+        let flag = json.as_bool(json.get(&all[kc], "normalized"))
         let top = if flag != null && flag { 1.0 } else if kind == 5121 { 255.0 } else if kind == 5123 { 65535.0 } else { 1.0 }
         loop i in 0..n { loop k in 0..wide { colors[(base + i) * 4 + k] = (c.p[i * wide + k] / top) as f32 } }
     }
@@ -624,11 +615,11 @@ fn extras(f: *Document, from: *From, out: *Shape, has: ?*json.JsonVal, base: i64
 }
 
 /// Add to `n` threes what the morph targets of a primitive say of `key`, as much as each weighs.
-fn morph(f: *Document, p: *json.JsonVal, key: str, weights: []f64, to: ^f64, n: i64) -> bool ! GltfErr {
-    let targets = items(json.obj_get(p, "targets"))
+fn morph(f: *Document, p: *json.Value, key: str, weights: []f64, to: ^f64, n: i64) -> bool ! GltfErr {
+    let targets = json.items(json.get(p, "targets"))
     loop j in 0..math.min(targets.len, weights.len) {
         let w = weights[j]
-        let at = whole(targets[j], key, -1)
+        let at = whole(&targets[j], key, -1)
         if w == 0.0 || at == -1 { continue }
         var by = try f.accessor(at, 3)
         defer by.free()
@@ -646,22 +637,22 @@ fn weighed(f: *Document, i: i64, which: i64, own: *bool) -> []f64 ! GltfErr {
         let now = stances[i].weights
         if now != null { return ok(now) }
     }
-    var from = json.obj_get(f.list("nodes")[i], "weights")
+    var from = json.get(&f.list("nodes")[i], "weights")
     if from == null {
         own.* = false
-        from = json.obj_get(f.list("meshes")[which], "weights")
+        from = json.get(&f.list("meshes")[which], "weights")
     }
-    let out = mem.alloc_array[f64](f.alloc, items(from).len + 1)[0..items(from).len]
+    let out = mem.alloc_array[f64](f.alloc, json.items(from).len + 1)[0..json.items(from).len]
     if !numbers(from, out) { return err(GltfErr.Corrupt) }
     return ok(out)
 }
 
 /// Add one primitive of mesh `which`, where `world` puts it, or where the joints of `skin` do.
-fn primitive(f: *Document, out: *mesh.Mesh, p: *json.JsonVal, world: *Matrix, skin: ?*Skin, weigh: []f64, label: str, which: i64, more: ?*Shape) -> bool ! GltfErr {
+fn primitive(f: *Document, out: *mesh.Mesh, p: *json.Value, world: *Matrix, skin: ?*Skin, weigh: []f64, label: str, which: i64, more: ?*Shape) -> bool ! GltfErr {
     var mode = whole(p, "mode", 4)
     if mode >= 0 && mode < 4 { return ok(false) }
     if mode < 4 || mode > 6 { return err(GltfErr.Corrupt) }
-    let has = json.obj_get(p, "attributes")
+    let has = json.get(p, "attributes")
     let at = whole(has, "POSITION", -1)
     if at < 0 { return ok(false) }
     var from = try f.unpack(p, which)
@@ -688,7 +679,7 @@ fn primitive(f: *Document, out: *mesh.Mesh, p: *json.JsonVal, world: *Matrix, sk
     let materials = f.list("materials")
     let km = whole(p, "material", -1)
     if km < -1 || km >= materials.len { return err(GltfErr.Corrupt) }
-    let put = if km >= 0 { try placement(materials[km]) } else { Placement {} }
+    let put = if km >= 0 { try placement(&materials[km]) } else { Placement {} }
     let sets: [8]str = ["TEXCOORD_0", "TEXCOORD_1", "TEXCOORD_2", "TEXCOORD_3", "TEXCOORD_4", "TEXCOORD_5", "TEXCOORD_6", "TEXCOORD_7"]
     var kt = whole(has, sets[put.set], -1)
     var set = put.set
@@ -780,7 +771,7 @@ fn primitive(f: *Document, out: *mesh.Mesh, p: *json.JsonVal, world: *Matrix, sk
         order = told
     } else if ki != -1 {
         let all = f.list("accessors")
-        if ki < 0 || ki >= all.len || whole(all[ki], "componentType", 0) == 5126 { return err(GltfErr.Corrupt) }
+        if ki < 0 || ki >= all.len || whole(&all[ki], "componentType", 0) == 5126 { return err(GltfErr.Corrupt) }
         order = try f.accessor(ki, 1)
     }
     let count = if order != null { order.count } else { n }
@@ -800,7 +791,7 @@ fn primitive(f: *Document, out: *mesh.Mesh, p: *json.JsonVal, world: *Matrix, sk
         }
         loop e in 0..3 { out.indices.push((base + (if order != null { order.p[k[e]] as i64 } else { k[e] })) as u32) }
     }
-    if out.indices.len > first { out.parts.push(mesh.Part { name: label, material: if km >= 0 { name(materials[km]) } else { "" }, first, count: out.indices.len - first, surface: km }) }
+    if out.indices.len > first { out.parts.push(mesh.Part { name: label, material: if km >= 0 { name(&materials[km]) } else { "" }, first, count: out.indices.len - first, surface: km }) }
     return ok(true)
 }
 
@@ -839,20 +830,20 @@ up fn open(b: []u8, folder: ?str, alloc: mem.Allocator) -> Document ! GltfErr {
         }
         if chunk == 0 { return err(GltfErr.Corrupt) }
     } else if b.len > 3 && b[0] == 0xef && b[1] == 0xbb && b[2] == 0xbf { source = b[3..b.len] }
-    let root = json.parse_real(source as str, alloc) catch { return err(GltfErr.Corrupt) }
-    let version = json.as_str(json.obj_get(json.obj_get(root, "asset"), "version"))
+    let root = json.parse(source as str, alloc) catch { return err(GltfErr.Corrupt) }
+    let version = json.as_str(json.get(json.get(&root, "asset"), "version"))
     if version == null { return err(GltfErr.Corrupt) }
     if !text.starts_with(version, "2.") { return err(GltfErr.Unsupported) }
-    var f = Document { root, binary, folder, buffers: vec.Vec.new[?[]u8](alloc), views: vec.Vec.new[?[]u8](&mem.heap), unpacked: vec.Vec.new[Unpacked](&mem.heap), alloc, parents: nothing[i64](), backward: json.obj_get(json.obj_get(root, "extensions"), "VRM") != null }
+    var f = Document { root, binary, folder, buffers: vec.Vec.new(alloc), views: vec.Vec.new(&mem.heap), unpacked: vec.Vec.new(&mem.heap), alloc, parents: nothing(), backward: json.get(json.get(&root, "extensions"), "VRM") != null }
     loop _ in 0..f.list("buffers").len { f.buffers.push(null) }
     loop _ in 0..f.list("bufferViews").len { f.views.push(null) }
     let nodes = f.list("nodes")
     f.parents = mem.alloc_array[i64](alloc, nodes.len + 1)[0..nodes.len]
     loop i in 0..nodes.len { f.parents[i] = -1 }
     loop i in 0..nodes.len {
-        let kids = items(json.obj_get(nodes[i], "children"))
+        let kids = json.items(json.get(&nodes[i], "children"))
         loop j in 0..kids.len {
-            let k = json.as_i64(kids[j])
+            let k = json.as_int(&kids[j])
             if k != null && k >= 0 && k < nodes.len { f.parents[k] = i }
         }
     }
@@ -873,9 +864,9 @@ fn walk(f: *Document, alloc: mem.Allocator) -> Tree ! GltfErr {
     defer child.free()
     loop _ in 0..nodes.len { places.push(IDENTITY); reached.push(false); child.push(false); parents.push(-1) }
     loop i in 0..nodes.len {
-        let kids = items(json.obj_get(nodes[i], "children"))
+        let kids = json.items(json.get(&nodes[i], "children"))
         loop j in 0..kids.len {
-            let k = json.as_i64(kids[j])
+            let k = json.as_int(&kids[j])
             if k == null || k < 0 || k >= nodes.len { return err(GltfErr.Corrupt) }
             child.ptr[k] = true
         }
@@ -883,12 +874,12 @@ fn walk(f: *Document, alloc: mem.Allocator) -> Tree ! GltfErr {
     var queue = vec.Vec.new[i64](alloc)
     // Joints may be outside the scene that is shown, so every tree is walked, the scene's first.
     let scenes = f.list("scenes")
-    let scene = whole(f.root, "scene", 0)
+    let scene = whole(&f.root, "scene", 0)
     if scenes.len > 0 {
         if scene < 0 || scene >= scenes.len { return err(GltfErr.Corrupt) }
-        let roots = items(json.obj_get(scenes[scene], "nodes"))
+        let roots = json.items(json.get(&scenes[scene], "nodes"))
         loop j in 0..roots.len {
-            let k = json.as_i64(roots[j])
+            let k = json.as_int(&roots[j])
             if k == null || k < 0 || k >= nodes.len { return err(GltfErr.Corrupt) }
             if reached.ptr[k] { return err(GltfErr.Corrupt) }
             places.ptr[k] = try f.placed(k)
@@ -912,9 +903,9 @@ fn walk(f: *Document, alloc: mem.Allocator) -> Tree ! GltfErr {
             let i = queue.ptr[next]
             next += 1
             if turn == 1 && next <= shown { continue }
-            let kids = items(json.obj_get(nodes[i], "children"))
+            let kids = json.items(json.get(&nodes[i], "children"))
             loop j in 0..kids.len {
-                let kid = json.as_i64(kids[j])
+                let kid = json.as_int(&kids[j])
                 if kid == null || reached.ptr[kid] { return err(GltfErr.Corrupt) }
                 places.ptr[kid] = product(places.ptr[i], try f.placed(kid))
                 reached.ptr[kid] = true
@@ -929,9 +920,9 @@ fn walk(f: *Document, alloc: mem.Allocator) -> Tree ! GltfErr {
 
 /// Refuse a file that needs what is not here.
 fn check(f: *Document) -> bool ! GltfErr {
-    let needed = items(json.obj_get(f.root, "extensionsRequired"))
+    let needed = json.items(json.get(&f.root, "extensionsRequired"))
     loop i in 0..needed.len {
-        let s = json.as_str(needed[i])
+        let s = json.as_str(&needed[i])
         if s == null { return err(GltfErr.Corrupt) }
         if s == "KHR_draco_mesh_compression" || s == "KHR_meshopt_compression" || s == "EXT_meshopt_compression" { continue }
         if !harmless(s) { return err(GltfErr.Unsupported) }
@@ -940,20 +931,20 @@ fn check(f: *Document) -> bool ! GltfErr {
 }
 
 /// Fill `skin` with where the joints of a node are. False if it has none.
-fn joints(f: *Document, node: *json.JsonVal, places: ^Matrix, skin: *Skin) -> bool ! GltfErr {
+fn joints(f: *Document, node: *json.Value, places: ^Matrix, skin: *Skin) -> bool ! GltfErr {
     let ks = whole(node, "skin", -1)
     if ks == -1 { return ok(false) }
     let count = f.list("nodes").len
     let skins = f.list("skins")
     if ks < 0 || ks >= skins.len { return err(GltfErr.Corrupt) }
-    let joints = items(json.obj_get(skins[ks], "joints"))
-    let ki = whole(skins[ks], "inverseBindMatrices", -1)
+    let joints = json.items(json.get(&skins[ks], "joints"))
+    let ki = whole(&skins[ks], "inverseBindMatrices", -1)
     var inverse: ?Numbers = null
     defer if inverse != null { mem.heap.free(inverse.p as ^u8, (inverse.count * 128 + 8) as u64, 8) }
     if ki != -1 { inverse = try f.accessor(ki, 16) }
     if inverse != null && inverse.count < joints.len { return err(GltfErr.Corrupt) }
     loop j in 0..joints.len {
-        let k = json.as_i64(joints[j])
+        let k = json.as_int(&joints[j])
         if k == null || k < 0 || k >= count { return err(GltfErr.Corrupt) }
         var m = places[k]
         if inverse != null {
@@ -970,8 +961,8 @@ fn joints(f: *Document, node: *json.JsonVal, places: ^Matrix, skin: *Skin) -> bo
 let CROWD: i64 = 200000
 
 /// Where the mesh of a node is shown, in the node, if it is many times (`EXT_mesh_gpu_instancing`), or null.
-fn many(f: *Document, node: *json.JsonVal, alloc: mem.Allocator) -> ?[]Matrix ! GltfErr {
-    let has = json.obj_get(json.obj_get(json.obj_get(node, "extensions"), "EXT_mesh_gpu_instancing"), "attributes")
+fn many(f: *Document, node: *json.Value, alloc: mem.Allocator) -> ?[]Matrix ! GltfErr {
+    let has = json.get(json.get(json.get(node, "extensions"), "EXT_mesh_gpu_instancing"), "attributes")
     if has == null { return ok(null) }
     let names: [3]str = ["TRANSLATION", "ROTATION", "SCALE"]
     var out: ?[]Matrix = null
@@ -1019,26 +1010,26 @@ up fn Document.mesh(f: *Document) -> mesh.Mesh ! GltfErr {
     let meshes = f.list("meshes")
     loop q in 0..t.shown {
         let i = t.order.ptr[q]
-        let which = whole(nodes[i], "mesh", -1)
+        let which = whole(&nodes[i], "mesh", -1)
         if which == -1 { continue }
         if which < 0 || which >= meshes.len { return err(GltfErr.Corrupt) }
-        var skin = Skin { mats: vec.Vec.new[Matrix](&mem.heap) }
+        var skin = Skin { mats: vec.Vec.new(&mem.heap) }
         defer skin.mats.free()
-        let bent = try f.joints(nodes[i], t.places.ptr, &skin)
-        let own = name(nodes[i])
-        let label = if own.len > 0 { own } else { name(meshes[which]) }
-        let parts = items(json.obj_get(meshes[which], "primitives"))
+        let bent = try f.joints(&nodes[i], t.places.ptr, &skin)
+        let own = name(&nodes[i])
+        let label = if own.len > 0 { own } else { name(&meshes[which]) }
+        let parts = json.items(json.get(&meshes[which], "primitives"))
         var single = false
         let weigh = try f.weighed(i, which, &single)
-        let crowd = try f.many(nodes[i], &memory)
+        let crowd = try f.many(&nodes[i], &memory)
         if crowd != null && !bent {
             loop k in 0..crowd.len {
                 var place = product(t.places.ptr[i], crowd[k])
-                loop j in 0..parts.len { _ = try f.primitive(&out, parts[j], &place, null, weigh, label, which, null) }
+                loop j in 0..parts.len { _ = try f.primitive(&out, &parts[j], &place, null, weigh, label, which, null) }
             }
             continue
         }
-        loop j in 0..parts.len { _ = try f.primitive(&out, parts[j], &t.places.ptr[i], if bent { &skin } else { null }, weigh, label, which, null) }
+        loop j in 0..parts.len { _ = try f.primitive(&out, &parts[j], &t.places.ptr[i], if bent { &skin } else { null }, weigh, label, which, null) }
     }
     if out.indices.len == 0 { return err(GltfErr.NoTriangles) }
     // The format says that shapes without normals are flat.
@@ -1095,15 +1086,15 @@ up type Camera = { name: str = "", fov: f64 = 0.0 }
 up type Scene = { shapes: vec.Vec[Shape], nodes: vec.Vec[Node], lights: vec.Vec[Light], cameras: vec.Vec[Camera], levels: vec.Vec[Level] }
 
 fn lights(f: *Document, out: *vec.Vec[Light]) -> bool ! GltfErr {
-    let all = items(json.obj_get(json.obj_get(json.obj_get(f.root, "extensions"), "KHR_lights_punctual"), "lights"))
+    let all = json.items(json.get(json.get(json.get(&f.root, "extensions"), "KHR_lights_punctual"), "lights"))
     loop i in 0..all.len {
-        let kind = json.as_str(json.obj_get(all[i], "type"))
+        let kind = json.as_str(json.get(&all[i], "type"))
         if kind == null { return err(GltfErr.Corrupt) }
-        var l = Light { name: name(all[i]), power: number_of(all[i], "intensity", 1.0), range: math.max(0.0, number_of(all[i], "range", 0.0)) }
+        var l = Light { name: name(&all[i]), power: number_of(&all[i], "intensity", 1.0), range: math.max(0.0, number_of(&all[i], "range", 0.0)) }
         l.kind = if kind == "directional" { Lamp.Sun } else if kind == "spot" { Lamp.Spot } else { Lamp.Point }
-        let color = json.obj_get(all[i], "color")
+        let color = json.get(&all[i], "color")
         if color != null && !numbers(color, l.color[..]) { return err(GltfErr.Corrupt) }
-        let cone = json.obj_get(all[i], "spot")
+        let cone = json.get(&all[i], "spot")
         l.inner = number_of(cone, "innerConeAngle", l.inner)
         l.outer = number_of(cone, "outerConeAngle", l.outer)
         out.push(l)
@@ -1119,10 +1110,10 @@ up fn Document.clips(f: *Document) -> vec.Vec[Clip] ! GltfErr {
     let all = f.list("animations")
     var out = vec.Vec.new[Clip](f.alloc)
     loop i in 0..all.len {
-        var c = Clip { name: name(all[i]) }
-        let samplers = items(json.obj_get(all[i], "samplers"))
+        var c = Clip { name: name(&all[i]) }
+        let samplers = json.items(json.get(&all[i], "samplers"))
         loop j in 0..samplers.len {
-            var times = try f.accessor(whole(samplers[j], "input", -1), 1)
+            var times = try f.accessor(whole(&samplers[j], "input", -1), 1)
             defer times.free()
             loop k in 0..times.count { c.length = math.max(c.length, times.p[k]) }
         }
@@ -1135,8 +1126,8 @@ up fn Document.clips(f: *Document) -> vec.Vec[Clip] ! GltfErr {
 up type Moment = { clip: i64 = -1, time: f64 = 0.0 }
 
 /// How the keys of a sampler go to one another: 0 by steps, 1 straight, 2 by splines, or -1 for none of these.
-fn way_of(sampler: *json.JsonVal) -> i64 {
-    let field = json.obj_get(sampler, "interpolation")
+fn way_of(sampler: *json.Value) -> i64 {
+    let field = json.get(sampler, "interpolation")
     if field == null { return 1 }
     let said = json.as_str(field)
     if said == null { return -1 }
@@ -1193,22 +1184,22 @@ fn stand(f: *Document, now: Moment, alloc: mem.Allocator) -> bool ! GltfErr {
     if now.clip < 0 || now.clip >= all.len || now.time - now.time != 0.0 { return err(GltfErr.Corrupt) }
     let stances = mem.alloc_array[Stance](alloc, count + 1)
     loop i in 0..count { stances[i] = Stance {} }
-    let samplers = items(json.obj_get(all[now.clip], "samplers"))
-    let channels = items(json.obj_get(all[now.clip], "channels"))
+    let samplers = json.items(json.get(&all[now.clip], "samplers"))
+    let channels = json.items(json.get(&all[now.clip], "channels"))
     loop i in 0..channels.len {
-        let target = json.obj_get(channels[i], "target")
+        let target = json.get(&channels[i], "target")
         let node = whole(target, "node", -1)
-        let said = json.as_str(json.obj_get(target, "path"))
-        let from = whole(channels[i], "sampler", -1)
+        let said = json.as_str(json.get(target, "path"))
+        let from = whole(&channels[i], "sampler", -1)
         if said == null || node < -1 || node >= count || from < 0 || from >= samplers.len { return err(GltfErr.Corrupt) }
         // Extensions animate other things, such as the color of a light.
         let which: i64 = if said == "translation" { 0 } else if said == "rotation" { 1 } else if said == "scale" { 2 } else if said == "weights" { 3 } else { -1 }
         if which < 0 || node == -1 { continue }
-        let way = way_of(samplers[from])
+        let way = way_of(&samplers[from])
         if way < 0 { return err(GltfErr.Corrupt) }
-        var times = try f.accessor(whole(samplers[from], "input", -1), 1)
+        var times = try f.accessor(whole(&samplers[from], "input", -1), 1)
         defer times.free()
-        var values = try f.accessor(whole(samplers[from], "output", -1), [3, 4, 3, 1][which])
+        var values = try f.accessor(whole(&samplers[from], "output", -1), [3, 4, 3, 1][which])
         defer values.free()
         // Each key has its value, and with splines a tangent before and after it.
         let each: i64 = if way == 2 { 3 } else { 1 }
@@ -1236,17 +1227,17 @@ fn blinking(f: *Document) -> []bool ! GltfErr {
     loop i in 0..out.len { out[i] = false }
     let all = f.list("animations")
     loop a in 0..all.len {
-        let samplers = items(json.obj_get(all[a], "samplers"))
-        let channels = items(json.obj_get(all[a], "channels"))
+        let samplers = json.items(json.get(&all[a], "samplers"))
+        let channels = json.items(json.get(&all[a], "channels"))
         loop i in 0..channels.len {
-            let target = json.obj_get(channels[i], "target")
+            let target = json.get(&channels[i], "target")
             let node = whole(target, "node", -1)
-            let said = json.as_str(json.obj_get(target, "path"))
-            let from = whole(channels[i], "sampler", -1)
+            let said = json.as_str(json.get(target, "path"))
+            let from = whole(&channels[i], "sampler", -1)
             if said == null || said != "scale" || node < 0 || node >= out.len || out[node] || from < 0 || from >= samplers.len { continue }
-            let way = json.as_str(json.obj_get(samplers[from], "interpolation"))
+            let way = json.as_str(json.get(&samplers[from], "interpolation"))
             if way == null || way != "STEP" { continue }
-            var values = try f.accessor(whole(samplers[from], "output", -1), 3)
+            var values = try f.accessor(whole(&samplers[from], "output", -1), 3)
             defer values.free()
             var none = false
             var some = false
@@ -1270,11 +1261,11 @@ fn plain(f: *Document, node: i64, which: i64, made: ^i64, out: *vec.Vec[Shape]) 
     let weigh = try f.weighed(node, which, &own)
     if own { return ok(-2) }
     if made[which] != -1 { return ok(made[which]) }
-    var s = Shape { name: name(meshes[which]), mesh: mesh.Mesh.new(f.alloc) }
+    var s = Shape { name: name(&meshes[which]), mesh: mesh.Mesh.new(f.alloc) }
     s.mesh.normals = true
     var start = IDENTITY
-    let parts = items(json.obj_get(meshes[which], "primitives"))
-    loop j in 0..parts.len { _ = try f.primitive(&s.mesh, parts[j], &start, null, weigh, s.name, which, &s) }
+    let parts = json.items(json.get(&meshes[which], "primitives"))
+    loop j in 0..parts.len { _ = try f.primitive(&s.mesh, &parts[j], &start, null, weigh, s.name, which, &s) }
     made[which] = if s.mesh.indices.len > 0 { out.len } else { -2 }
     if made[which] >= 0 { out.push(s) }
     return ok(made[which])
@@ -1295,14 +1286,14 @@ fn single(f: *Document, top: i64) -> ?Level ! GltfErr {
         steps += 1
         // More than this is no simple level.
         if steps > 64 { return ok(null) }
-        let which = whole(nodes[q.shape], "mesh", -1)
+        let which = whole(&nodes[q.shape], "mesh", -1)
         if which != -1 {
-            if found != null || whole(nodes[q.shape], "skin", -1) != -1 { return ok(null) }
+            if found != null || whole(&nodes[q.shape], "skin", -1) != -1 { return ok(null) }
             found = Level { shape: which, at: q.at, next: q.shape }
         }
-        let kids = items(json.obj_get(nodes[q.shape], "children"))
+        let kids = json.items(json.get(&nodes[q.shape], "children"))
         loop j in 0..kids.len {
-            let kid = json.as_i64(kids[j])
+            let kid = json.as_int(&kids[j])
             if kid == null || kid < 0 || kid >= nodes.len { return err(GltfErr.Corrupt) }
             stack.push(Level { shape: kid, at: product(q.at, try f.placed(kid)) })
         }
@@ -1311,24 +1302,24 @@ fn single(f: *Document, top: i64) -> ?Level ! GltfErr {
 }
 
 /// A number of a list that a file may have, or 0.
-fn told(list: []*json.JsonVal, i: i64) -> f64 {
+fn told(list: []json.Value, i: i64) -> f64 {
     if i >= list.len { return 0.0 }
-    let v = json.as_f64(list[i])
+    let v = json.as_float(&list[i])
     return if v != null && v > 0.0 && v < 1.0e9 { v } else { 0.0 }
 }
 
 /// Read the lower detail levels of a node (`MSFT_lod`), up to one that is not a single mesh.
 fn lower(f: *Document, node: i64, n: *Node, made: ^i64, out: *Scene) -> bool ! GltfErr {
     let nodes = f.list("nodes")
-    let ids = items(json.obj_get(json.obj_get(json.obj_get(nodes[node], "extensions"), "MSFT_lod"), "ids"))
-    let extras = json.obj_get(nodes[node], "extras")
-    let covers = items(json.obj_get(extras, "MSFT_screencoverage"))
-    let far = items(json.obj_get(extras, "distances"))
+    let ids = json.items(json.get(json.get(json.get(&nodes[node], "extensions"), "MSFT_lod"), "ids"))
+    let extras = json.get(&nodes[node], "extras")
+    let covers = json.items(json.get(extras, "MSFT_screencoverage"))
+    let far = json.items(json.get(extras, "distances"))
     n.far = told(far, 0)
     n.cover = told(covers, 0)
     var last: i64 = -1
     loop i in 0..ids.len {
-        let k = json.as_i64(ids[i])
+        let k = json.as_int(&ids[i])
         if k == null || k < 0 || k >= nodes.len { return err(GltfErr.Corrupt) }
         let found = try f.single(k)
         if found == null { break }
@@ -1356,12 +1347,12 @@ up fn Document.posed(f: *Document, now: Moment) -> Scene ! GltfErr {
     var memory = mem.Arena.new(&mem.heap)
     defer memory.destroy()
     let t = try f.walk(&memory)
-    var out = Scene { shapes: vec.Vec.new[Shape](alloc), nodes: vec.Vec.new[Node](alloc), lights: vec.Vec.new[Light](alloc), cameras: vec.Vec.new[Camera](alloc), levels: vec.Vec.new[Level](alloc) }
+    var out = Scene { shapes: vec.Vec.new(alloc), nodes: vec.Vec.new(alloc), lights: vec.Vec.new(alloc), cameras: vec.Vec.new(alloc), levels: vec.Vec.new(alloc) }
     _ = try f.lights(&out.lights)
     let cameras = f.list("cameras")
     loop i in 0..cameras.len {
-        let v = number_of(json.obj_get(cameras[i], "perspective"), "yfov", 0.0)
-        out.cameras.push(Camera { name: name(cameras[i]), fov: if v > 0.0 && v < math.PI { v } else { 0.0 } })
+        let v = number_of(json.get(&cameras[i], "perspective"), "yfov", 0.0)
+        out.cameras.push(Camera { name: name(&cameras[i]), fov: if v > 0.0 && v < math.PI { v } else { 0.0 } })
     }
     let made = mem.alloc_array[i64](&memory, meshes.len + 1)
     loop i in 0..meshes.len { made[i] = -1 }
@@ -1371,30 +1362,30 @@ up fn Document.posed(f: *Document, now: Moment) -> Scene ! GltfErr {
         let i = t.order.ptr[q]
         where_[i] = out.nodes.len
         let up_ = t.parents.ptr[i]
-        var n = Node { name: name(nodes[i]), parent: if up_ < 0 { -1 } else { where_[up_] }, at: try f.placed(i), blinks: blinks[i] }
-        n.camera = whole(nodes[i], "camera", -1)
-        n.light = whole(json.obj_get(json.obj_get(nodes[i], "extensions"), "KHR_lights_punctual"), "light", -1)
+        var n = Node { name: name(&nodes[i]), parent: if up_ < 0 { -1 } else { where_[up_] }, at: try f.placed(i), blinks: blinks[i] }
+        n.camera = whole(&nodes[i], "camera", -1)
+        n.light = whole(json.get(json.get(&nodes[i], "extensions"), "KHR_lights_punctual"), "light", -1)
         if n.camera < -1 || n.camera >= out.cameras.len || n.light < -1 || n.light >= out.lights.len { return err(GltfErr.Corrupt) }
         _ = try f.lower(i, &n, made, &out)
-        let which = whole(nodes[i], "mesh", -1)
+        let which = whole(&nodes[i], "mesh", -1)
         if which != -1 {
             if which < 0 || which >= meshes.len { return err(GltfErr.Corrupt) }
-            var skin = Skin { mats: vec.Vec.new[Matrix](&mem.heap) }
+            var skin = Skin { mats: vec.Vec.new(&mem.heap) }
             defer skin.mats.free()
-            let bent = try f.joints(nodes[i], t.places.ptr, &skin)
+            let bent = try f.joints(&nodes[i], t.places.ptr, &skin)
             // Where its own weights shape it, it is not the mesh that others show.
             var single = false
             let weigh = try f.weighed(i, which, &single)
             var own = if bent || single { -1 } else { made[which] }
             if own >= 0 { triangles += 1 }
             if own < 0 {
-                var s = Shape { name: name(meshes[which]), mesh: mesh.Mesh.new(alloc) }
+                var s = Shape { name: name(&meshes[which]), mesh: mesh.Mesh.new(alloc) }
                 s.mesh.normals = true
                 var start = IDENTITY
                 let world = if bent { t.places.ptr[i] } else { start }
                 start = world
-                let parts = items(json.obj_get(meshes[which], "primitives"))
-                loop j in 0..parts.len { _ = try f.primitive(&s.mesh, parts[j], &start, if bent { &skin } else { null }, weigh, s.name, which, &s) }
+                let parts = json.items(json.get(&meshes[which], "primitives"))
+                loop j in 0..parts.len { _ = try f.primitive(&s.mesh, &parts[j], &start, if bent { &skin } else { null }, weigh, s.name, which, &s) }
                 triangles += s.mesh.indices.len
                 own = if s.mesh.indices.len > 0 { out.shapes.len } else { -2 }
                 if own >= 0 { out.shapes.push(s) }
@@ -1406,7 +1397,7 @@ up fn Document.posed(f: *Document, now: Moment) -> Scene ! GltfErr {
             }
             n.shape = math.max(own, -1)
         }
-        let crowd = try f.many(nodes[i], &memory)
+        let crowd = try f.many(&nodes[i], &memory)
         if crowd == null || n.shape < 0 {
             out.nodes.push(n)
             continue
@@ -1436,10 +1427,10 @@ up fn Document.nodes(f: *Document) -> i64 { return f.list("nodes").len }
 /// one that is slanted has no such parts, and gives NaN.
 up fn Document.node(f: *Document, node: i64) -> (str, i64, [3]f32, [4]f32, [3]f32) {
     let all = f.list("nodes")
-    let label = name(all[node])
+    let label = name(&all[node])
     let bad = (label, f.parents[node], [math.NAN as f32; 3], [math.NAN as f32; 4], [math.NAN as f32; 3])
     let m = f.placed(node) catch { return bad }
-    if json.obj_get(all[node], "matrix") != null {
+    if json.get(&all[node], "matrix") != null {
         var rows: [4][4]f64 = [[0.0; 4]; 4]
         loop c in 0..4 { loop r in 0..4 { rows[c][r] = m[c * 4 + r] } }
         let apart = trs.Trs.from_matrix(rows)
@@ -1452,30 +1443,30 @@ up fn Document.node(f: *Document, node: i64) -> (str, i64, [3]f32, [4]f32, [3]f3
         return (label, f.parents[node], apart.at as [3]f32, [q.x as f32, q.y as f32, q.z as f32, q.w as f32], apart.size as [3]f32)
     }
     var (t, q, s) = ([0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3])
-    let part = fn(v: ?*json.JsonVal, out: []f64) { if v != null { _ = numbers(v, out) } }
-    part(json.obj_get(all[node], "translation"), t[..])
-    part(json.obj_get(all[node], "rotation"), q[..])
-    part(json.obj_get(all[node], "scale"), s[..])
+    let part = fn(v: ?*json.Value, out: []f64) { if v != null { _ = numbers(v, out) } }
+    part(json.get(&all[node], "translation"), t[..])
+    part(json.get(&all[node], "rotation"), q[..])
+    part(json.get(&all[node], "scale"), s[..])
     return (label, f.parents[node], t as [3]f32, (q / math.norm(q)) as [4]f32, s as [3]f32)
 }
 
 /// The skin that a node's mesh is bent by, or -1; the names of the mesh's shapes, "" where the file has none; and how much of
 /// each there is at rest.
 up fn Document.node_mesh(f: *Document, node: i64) -> (i64, []str, []f32) {
-    let n = f.list("nodes")[node]
+    let n = &f.list("nodes")[node]
     let meshes = f.list("meshes")
     let which = whole(n, "mesh", -1)
-    let none: (i64, []str, []f32) = (-1, nothing[str](), nothing[f32]())
+    let none: (i64, []str, []f32) = (-1, nothing(), nothing())
     if which < 0 || which >= meshes.len { return none }
-    let parts = items(json.obj_get(meshes[which], "primitives"))
-    let count = if parts.len > 0 { items(json.obj_get(parts[0], "targets")).len } else { 0 }
+    let parts = json.items(json.get(&meshes[which], "primitives"))
+    let count = if parts.len > 0 { json.items(json.get(&parts[0], "targets")).len } else { 0 }
     let names = mem.alloc_array[str](f.alloc, count + 1)[0..count]
-    let given = items(json.obj_get(json.obj_get(meshes[which], "extras"), "targetNames"))
+    let given = json.items(json.get(json.get(&meshes[which], "extras"), "targetNames"))
     let much = mem.alloc_array[f32](f.alloc, count + 1)[0..count]
     var own = false
     let weights = f.weighed(node, which, &own) catch { return none }
     loop i in 0..count {
-        let s = if i < given.len { json.as_str(given[i]) } else { null }
+        let s = if i < given.len { json.as_str(&given[i]) } else { null }
         names[i] = if s == null { "" } else { s }
         much[i] = if i < weights.len { weights[i] as f32 } else { 0.0 }
     }
@@ -1486,11 +1477,11 @@ up fn Document.skins(f: *Document) -> i64 { return f.list("skins").len }
 
 /// A skin's name, its joints as nodes, and for each the matrix from the mesh to the joint at rest, by columns.
 up fn Document.skin(f: *Document, skin: i64) -> (str, []i32, [][4][4]f32) {
-    let s = f.list("skins")[skin]
-    let listed = items(json.obj_get(s, "joints"))
+    let s = &f.list("skins")[skin]
+    let listed = json.items(json.get(s, "joints"))
     let joints = mem.alloc_array[i32](f.alloc, listed.len + 1)[0..listed.len]
     loop i in 0..listed.len {
-        let k = json.as_i64(listed[i])
+        let k = json.as_int(&listed[i])
         joints[i] = if k == null || k < 0 || k >= f.nodes() { -1 } else { k as i32 }
     }
     let binds = mem.alloc_array[[4][4]f32](f.alloc, listed.len + 1)[0..listed.len]
@@ -1508,30 +1499,30 @@ up fn Document.animations(f: *Document) -> i64 { return f.list("animations").len
 
 /// An animation's name, and how many tracks it has.
 up fn Document.animation(f: *Document, animation: i64) -> (str, i64) {
-    let a = f.list("animations")[animation]
-    return (name(a), items(json.obj_get(a, "channels")).len)
+    let a = &f.list("animations")[animation]
+    return (name(a), json.items(json.get(a, "channels")).len)
 }
 
 /// One track: the node or -1; what of it moves, "translation", "rotation", "scale" or "weights", or the pointer of
 /// `KHR_animation_pointer`; "step", "linear" or "cubic"; the times in seconds; and the values one after another, for "cubic"
 /// the slope in, the value and the slope out of each key.
 up fn Document.track(f: *Document, animation: i64, track: i64) -> (i64, str, str, []f32, []f32) {
-    let a = f.list("animations")[animation]
-    let c = items(json.obj_get(a, "channels"))[track]
-    let samplers = items(json.obj_get(a, "samplers"))
-    let target = json.obj_get(c, "target")
-    let none: []f32 = nothing[f32]()
+    let a = &f.list("animations")[animation]
+    let c = &json.items(json.get(a, "channels"))[track]
+    let samplers = json.items(json.get(a, "samplers"))
+    let target = json.get(c, "target")
+    let none: []f32 = nothing()
     var node = whole(target, "node", -1)
-    let path_ = json.as_str(json.obj_get(target, "path"))
+    let path_ = json.as_str(json.get(target, "path"))
     var what = if path_ == null { "" } else { path_ }
     if what == "pointer" {
-        let to = json.as_str(json.obj_get(json.obj_get(json.obj_get(target, "extensions"), "KHR_animation_pointer"), "pointer"))
+        let to = json.as_str(json.get(json.get(json.get(target, "extensions"), "KHR_animation_pointer"), "pointer"))
         if to != null { what = to }
         node = -1
     }
     let from = whole(c, "sampler", -1)
     if from < 0 || from >= samplers.len { return (node, what, "", none, none) }
-    let way = way_of(samplers[from])
+    let way = way_of(&samplers[from])
     let said = if way < 0 { "" } else { ["step", "linear", "cubic"][way] }
     let narrow = fn(f: *Document, i: i64) -> []f32 ! GltfErr {
         var all = try f.accessor(i, f.wide_of(i))
@@ -1540,8 +1531,8 @@ up fn Document.track(f: *Document, animation: i64, track: i64) -> (i64, str, str
         loop k in 0..out.len { out[k] = all.p[k] as f32 }
         return ok(out)
     }
-    let times = narrow(f, whole(samplers[from], "input", -1)) catch { return (node, what, said, none, none) }
-    let values = narrow(f, whole(samplers[from], "output", -1)) catch { return (node, what, said, times, none) }
+    let times = narrow(f, whole(&samplers[from], "input", -1)) catch { return (node, what, said, none, none) }
+    let values = narrow(f, whole(&samplers[from], "output", -1)) catch { return (node, what, said, times, none) }
     return (node, what, said, times, values)
 }
 
@@ -1550,10 +1541,10 @@ fn drawn(f: *Document, which: i64) -> (i64, i64, i64, i64) {
     var n = 0
     let meshes = f.list("meshes")
     loop i, node in f.list("nodes") {
-        let m = whole(node, "mesh", -1)
+        let m = whole(&node, "mesh", -1)
         if m < 0 || m >= meshes.len { continue }
-        loop k, p in items(json.obj_get(meshes[m], "primitives")) {
-            let mode = whole(p, "mode", 4)
+        loop k, p in json.items(json.get(&meshes[m], "primitives")) {
+            let mode = whole(&p, "mode", 4)
             if mode < 4 || mode > 6 { continue }
             if n == which { return (i, m, k, n) }
             n += 1
@@ -1562,17 +1553,17 @@ fn drawn(f: *Document, which: i64) -> (i64, i64, i64, i64) {
     return (-1, -1, -1, n)
 }
 
-fn drawn_part(f: *Document, mesh: i64) -> ?*json.JsonVal {
+fn drawn_part(f: *Document, mesh: i64) -> ?*json.Value {
     let (_, m, k, _) = f.drawn(mesh)
-    return if m < 0 { null } else { items(json.obj_get(f.list("meshes")[m], "primitives"))[k] }
+    return if m < 0 { null } else { &json.items(json.get(&f.list("meshes")[m], "primitives"))[k] }
 }
 
 /// All numbers of an attribute of a primitive, `wide` to a point; none where it has none, or what it has cannot be read.
-fn attribute_of(f: *Document, p: *json.JsonVal, has: ?*json.JsonVal, mesh: i64, key: str, wide: i64) -> []f32 {
+fn attribute_of(f: *Document, p: *json.Value, has: ?*json.Value, mesh: i64, key: str, wide: i64) -> []f32 {
     let at = whole(has, key, -1)
-    if at < 0 { return nothing[f32]() }
-    var from = f.unpack(p, mesh) catch { return nothing[f32]() }
-    var all = f.attribute(&from, key, at, wide) catch { return nothing[f32]() }
+    if at < 0 { return nothing() }
+    var from = f.unpack(p, mesh) catch { return nothing() }
+    var all = f.attribute(&from, key, at, wide) catch { return nothing() }
     defer all.free()
     let out = mem.alloc_array[f32](f.alloc, all.count * wide + 1)[0..all.count * wide]
     loop i in 0..out.len { out[i] = all.p[i] as f32 }
@@ -1590,10 +1581,10 @@ up fn Document.mesh_of(f: *Document, mesh: i64) -> (i64, i64, i64, i64) {
     let (node, _, _, _) = f.drawn(mesh)
     let p = f.drawn_part(mesh)
     if p == null { return (-1, -1, 0, 0) }
-    let has = json.obj_get(p, "attributes")
+    let has = json.get(p, "attributes")
     var ties = 0
     loop key in ["JOINTS_0", "JOINTS_1", "JOINTS_2", "JOINTS_3"][..] { if whole(has, key, -1) >= 0 { ties += 1 } }
-    return (node, whole(f.list("nodes")[node], "skin", -1), ties, items(json.obj_get(p, "targets")).len)
+    return (node, whole(&f.list("nodes")[node], "skin", -1), ties, json.items(json.get(p, "targets")).len)
 }
 
 /// Where its points are in the mesh, their normals, and their tangents with the side of the third direction; the last two may
@@ -1601,8 +1592,8 @@ up fn Document.mesh_of(f: *Document, mesh: i64) -> (i64, i64, i64, i64) {
 up fn Document.mesh_points(f: *Document, mesh: i64) -> ([][3]f32, [][3]f32, [][4]f32) {
     let (_, m, _, _) = f.drawn(mesh)
     let p = f.drawn_part(mesh)
-    if p == null { return (nothing[[3]f32](), nothing[[3]f32](), nothing[[4]f32]()) }
-    let has = json.obj_get(p, "attributes")
+    if p == null { return (nothing(), nothing(), nothing()) }
+    let has = json.get(p, "attributes")
     return (threes(f.attribute_of(p, has, m, "POSITION", 3)), threes(f.attribute_of(p, has, m, "NORMAL", 3)), fours(f.attribute_of(p, has, m, "TANGENT", 4)))
 }
 
@@ -1610,8 +1601,8 @@ up fn Document.mesh_points(f: *Document, mesh: i64) -> ([][3]f32, [][3]f32, [][4
 up fn Document.mesh_ties(f: *Document, mesh: i64, four: i64) -> ([][4]u16, [][4]f32) {
     let (_, m, _, _) = f.drawn(mesh)
     let p = f.drawn_part(mesh)
-    if p == null || four < 0 || four > 3 { return (nothing[[4]u16](), nothing[[4]f32]()) }
-    let has = json.obj_get(p, "attributes")
+    if p == null || four < 0 || four > 3 { return (nothing(), nothing()) }
+    let has = json.get(p, "attributes")
     let of = f.attribute_of(p, has, m, ["JOINTS_0", "JOINTS_1", "JOINTS_2", "JOINTS_3"][four], 4)
     let out = mem.alloc_array[[4]u16](f.alloc, of.len / 4 + 1)[0..of.len / 4]
     loop i in 0..of.len {
@@ -1628,15 +1619,15 @@ up fn Document.mesh_shape(f: *Document, mesh: i64, shape: i64) -> (str, [][3]f32
     let p = f.drawn_part(mesh)
     let none = nothing[[3]f32]()
     if p == null { return ("", none, none, none) }
-    let targets = items(json.obj_get(p, "targets"))
+    let targets = json.items(json.get(p, "targets"))
     if shape < 0 || shape >= targets.len { return ("", none, none, none) }
     let (_, names, _) = f.node_mesh(node)
-    let called = if shape < names.len && names[shape].len > 0 { names[shape] } else { fmt.format(f.alloc, "{} {}", name(f.list("nodes")[node]), shape) }
-    let has: ?*json.JsonVal = targets[shape]
-    let one = fn(f: *Document, has: ?*json.JsonVal, key: str) -> [][3]f32 {
+    let called = if shape < names.len && names[shape].len > 0 { names[shape] } else { fmt.format(f.alloc, "{} {}", name(&f.list("nodes")[node]), shape) }
+    let has: ?*json.Value = &targets[shape]
+    let one = fn(f: *Document, has: ?*json.Value, key: str) -> [][3]f32 {
         let at = whole(has, key, -1)
-        if at < 0 { return nothing[[3]f32]() }
-        var all = f.accessor(at, 3) catch { return nothing[[3]f32]() }
+        if at < 0 { return nothing() }
+        var all = f.accessor(at, 3) catch { return nothing() }
         defer all.free()
         let out = mem.alloc_array[[3]f32](f.alloc, all.count + 1)[0..all.count]
         loop i in 0..all.count * 3 { out[i / 3][i % 3] = all.p[i] as f32 }
@@ -1651,73 +1642,73 @@ up type Surface = material.Surface
 up type Look = material.Look
 
 /// The picture of a texture reference, or -1.
-fn pictured(f: *Document, t: ?*json.JsonVal) -> i64 ! GltfErr {
+fn pictured(f: *Document, t: ?*json.Value) -> i64 ! GltfErr {
     if t == null { return ok(-1) }
     let all = f.list("textures")
     let i = whole(t, "index", -1)
     if i < 0 || i >= all.len { return err(GltfErr.Corrupt) }
-    var from = whole(all[i], "source", -1)
+    var from = whole(&all[i], "source", -1)
     // Some files have only a form that came later.
-    let more = json.obj_get(all[i], "extensions")
+    let more = json.get(&all[i], "extensions")
     let others: [3]str = ["MSFT_texture_dds", "EXT_texture_webp", "KHR_texture_basisu"]
-    loop k in 0..3 { if from == -1 { from = whole(json.obj_get(more, others[k]), "source", -1) } }
+    loop k in 0..3 { if from == -1 { from = whole(json.get(more, others[k]), "source", -1) } }
     if from < -1 || from >= f.list("images").len { return err(GltfErr.Corrupt) }
     return ok(from)
 }
 
 /// Whether any number of a list, or the number itself, is not `usual`. One that is not there is usual.
-fn differs(v: ?*json.JsonVal, key: str, usual: f64) -> bool {
-    let field = json.obj_get(v, key)
+fn differs(v: ?*json.Value, key: str, usual: f64) -> bool {
+    let field = json.get(v, key)
     if field == null { return false }
-    let one = json.as_f64(field)
+    let one = json.as_float(field)
     if one != null { return one != usual }
-    let list = items(field)
+    let list = json.items(field)
     loop i in 0..list.len {
-        let n = json.as_f64(list[i])
+        let n = json.as_float(&list[i])
         if n != null && n != usual { return true }
     }
     return false
 }
 
 /// Where a texture reference puts its picture: the set of coordinates, offset, scale and turn.
-fn place(t: *json.JsonVal) -> [6]f64 {
-    let move = json.obj_get(json.obj_get(t, "extensions"), "KHR_texture_transform")
+fn place(t: *json.Value) -> [6]f64 {
+    let move = json.get(json.get(t, "extensions"), "KHR_texture_transform")
     var o: [2]f64 = [0.0; 2]
     var s: [2]f64 = [1.0; 2]
     if move != null {
-        _ = numbers(json.obj_get(move, "offset"), o[..])
-        _ = numbers(json.obj_get(move, "scale"), s[..])
+        _ = numbers(json.get(move, "offset"), o[..])
+        _ = numbers(json.get(move, "scale"), s[..])
     }
     return [whole(move, "texCoord", whole(t, "texCoord", 0)) as f64, o[0], o[1], s[0], s[1], number_of(move, "rotation", 0.0)]
 }
 
 /// How much light goes through all of a material.
-fn clear(m: *json.JsonVal, alpha: f64) -> f64 {
-    let through = number_of(json.obj_get(json.obj_get(m, "extensions"), "KHR_materials_transmission"), "transmissionFactor", 0.0)
-    let mode = json.as_str(json.obj_get(m, "alphaMode"))
+fn clear(m: *json.Value, alpha: f64) -> f64 {
+    let through = number_of(json.get(json.get(m, "extensions"), "KHR_materials_transmission"), "transmissionFactor", 0.0)
+    let mode = json.as_str(json.get(m, "alphaMode"))
     let blend = if mode != null && mode == "BLEND" { 1.0 - alpha } else { 0.0 }
     return math.clamp(math.max(through, blend), 0.0, 1.0)
 }
 
 /// What a material has that `Surface` has no place for.
-fn besides(m: *json.JsonVal) -> i64 {
-    let more = json.obj_get(m, "extensions")
+fn besides(m: *json.Value) -> i64 {
+    let more = json.get(m, "extensions")
     var x: i64 = 0
-    let mode = json.as_str(json.obj_get(m, "alphaMode"))
-    let through = json.obj_get(more, "KHR_materials_transmission")
-    let thin = json.obj_get(more, "KHR_materials_diffuse_transmission")
+    let mode = json.as_str(json.get(m, "alphaMode"))
+    let through = json.get(more, "KHR_materials_transmission")
+    let thin = json.get(more, "KHR_materials_diffuse_transmission")
     if (mode != null && mode != "OPAQUE") || differs(through, "transmissionFactor", 0.0) || differs(thin, "diffuseTransmissionFactor", 0.0) { x = x | material.TRANSPARENT }
     if differs(m, "emissiveFactor", 0.0) { x = x | material.GLOW }
-    if differs(json.obj_get(more, "KHR_materials_clearcoat"), "clearcoatFactor", 0.0) { x = x | material.COAT }
-    if differs(json.obj_get(more, "KHR_materials_sheen"), "sheenColorFactor", 0.0) { x = x | material.SHEEN }
-    if differs(json.obj_get(more, "KHR_materials_anisotropy"), "anisotropyStrength", 0.0) { x = x | material.BRUSHED }
-    if differs(json.obj_get(more, "KHR_materials_iridescence"), "iridescenceFactor", 0.0) { x = x | material.IRIDESCENT }
-    let level = json.obj_get(more, "KHR_materials_specular")
-    if differs(level, "specularFactor", 1.0) || differs(level, "specularColorFactor", 1.0) || json.obj_get(level, "specularTexture") != null || json.obj_get(level, "specularColorTexture") != null || differs(json.obj_get(more, "KHR_materials_ior"), "ior", 1.5) { x = x | material.REFLECTIVE }
-    if json.obj_get(more, "KHR_materials_unlit") != null { x = x | material.UNLIT }
+    if differs(json.get(more, "KHR_materials_clearcoat"), "clearcoatFactor", 0.0) { x = x | material.COAT }
+    if differs(json.get(more, "KHR_materials_sheen"), "sheenColorFactor", 0.0) { x = x | material.SHEEN }
+    if differs(json.get(more, "KHR_materials_anisotropy"), "anisotropyStrength", 0.0) { x = x | material.BRUSHED }
+    if differs(json.get(more, "KHR_materials_iridescence"), "iridescenceFactor", 0.0) { x = x | material.IRIDESCENT }
+    let level = json.get(more, "KHR_materials_specular")
+    if differs(level, "specularFactor", 1.0) || differs(level, "specularColorFactor", 1.0) || json.get(level, "specularTexture") != null || json.get(level, "specularColorTexture") != null || differs(json.get(more, "KHR_materials_ior"), "ior", 1.5) { x = x | material.REFLECTIVE }
+    if json.get(more, "KHR_materials_unlit") != null { x = x | material.UNLIT }
     // The mesh is laid out for the first picture, so only those that lie otherwise are wrong.
     let all = textures(m)
-    var first: ?*json.JsonVal = null
+    var first: ?*json.Value = null
     loop i in 0..7 {
         let t = all[i]
         if t == null { continue }
@@ -1733,13 +1724,13 @@ fn besides(m: *json.JsonVal) -> i64 {
 /// The materials of a file, by their numbers, and its pictures. It needs no geometry.
 up fn Document.materials(f: *Document) -> Look ! GltfErr {
     let alloc = f.alloc
-    var out = Look { surfaces: vec.Vec.new[Surface](alloc), pictures: vec.Vec.new[Picture](alloc) }
+    var out = Look { surfaces: vec.Vec.new(alloc), pictures: vec.Vec.new(alloc) }
     let images = f.list("images")
     loop i in 0..images.len {
-        var p = Picture { name: name(images[i]) }
-        let uri = json.as_str(json.obj_get(images[i], "uri"))
+        var p = Picture { name: name(&images[i]) }
+        let uri = json.as_str(json.get(&images[i], "uri"))
         if uri == null {
-            let (bytes, _) = try f.view(whole(images[i], "bufferView", -1))
+            let (bytes, _) = try f.view(whole(&images[i], "bufferView", -1))
             if bytes.len > 0 { p.data = bytes }
         } else if text.starts_with(uri, "data:") {
             let bytes = f.fetch(uri) catch { f.binary[0..0] }
@@ -1760,12 +1751,12 @@ up fn Document.materials(f: *Document) -> Look ! GltfErr {
     }
     let all = f.list("materials")
     loop i in 0..all.len {
-        let t = textures(all[i])
-        var s = Surface { name: name(all[i]), response: try f.pictured(t[1]), normal: try f.pictured(t[4]), occlusion: try f.pictured(t[5]) }
-        s.extra = besides(all[i])
-        let mode = json.as_str(json.obj_get(all[i], "alphaMode"))
+        let t = textures(&all[i])
+        var s = Surface { name: name(&all[i]), response: try f.pictured(t[1]), normal: try f.pictured(t[4]), occlusion: try f.pictured(t[5]) }
+        s.extra = besides(&all[i])
+        let mode = json.as_str(json.get(&all[i], "alphaMode"))
         if mode != null && mode == "BLEND" { s.cut = 0.0 }
-        if mode != null && mode == "MASK" { s.cut = math.clamp(number_of(all[i], "alphaCutoff", 0.5), 0.001, 1.0) }
+        if mode != null && mode == "MASK" { s.cut = math.clamp(number_of(&all[i], "alphaCutoff", 0.5), 0.001, 1.0) }
         loop k in 0..7 {
             let first = t[6 - k]
             if first != null { let p = place(first) s.offset = [p[1], p[2]] s.scale = [p[3], p[4]] }
@@ -1774,30 +1765,30 @@ up fn Document.materials(f: *Document) -> Look ! GltfErr {
         s.light_map = try f.pictured(t[6])
         let lit = t[6]
         if lit != null { let p = place(lit) s.shift = [p[1] - s.offset[0], p[2] - s.offset[1]] }
-        let light = json.obj_get(all[i], "emissiveFactor")
+        let light = json.get(&all[i], "emissiveFactor")
         if light != null && !numbers(light, s.light[..]) { return err(GltfErr.Corrupt) }
-        let bright = number_of(json.obj_get(json.obj_get(all[i], "extensions"), "KHR_materials_emissive_strength"), "emissiveStrength", 1.0)
+        let bright = number_of(json.get(json.get(&all[i], "extensions"), "KHR_materials_emissive_strength"), "emissiveStrength", 1.0)
         loop k in 0..3 { s.light[k] *= bright }
         s.strength = number_of(t[4], "scale", 1.0)
         s.occluded = number_of(t[5], "strength", 1.0)
-        let pbr = json.obj_get(all[i], "pbrMetallicRoughness")
-        let old = json.obj_get(json.obj_get(all[i], "extensions"), "KHR_materials_pbrSpecularGlossiness")
+        let pbr = json.get(&all[i], "pbrMetallicRoughness")
+        let old = json.get(json.get(&all[i], "extensions"), "KHR_materials_pbrSpecularGlossiness")
         // A file may have both. The older one is used where it alone has pictures.
         s.glossy = old != null && s.color < 0 && s.response < 0
         let from = if s.glossy { old } else { pbr }
-        let tint = json.obj_get(from, if s.glossy { "diffuseFactor" } else { "baseColorFactor" })
+        let tint = json.get(from, if s.glossy { "diffuseFactor" } else { "baseColorFactor" })
         if tint != null && !numbers(tint, s.tint[..]) { return err(GltfErr.Corrupt) }
         if s.glossy {
             s.color = try f.pictured(t[2])
             s.specular = try f.pictured(t[3])
             s.gloss = number_of(old, "glossinessFactor", 1.0)
-            let shine = json.obj_get(old, "specularFactor")
+            let shine = json.get(old, "specularFactor")
             if shine != null && !numbers(shine, s.shine[..]) { return err(GltfErr.Corrupt) }
         } else {
             s.roughness = number_of(pbr, "roughnessFactor", 1.0)
             s.metallic = number_of(pbr, "metallicFactor", 1.0)
         }
-        s.clear = clear(all[i], s.tint[3])
+        s.clear = clear(&all[i], s.tint[3])
         out.surfaces.push(s)
     }
     return ok(out)

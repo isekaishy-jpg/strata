@@ -95,6 +95,8 @@ pub struct BuildRequest {
     pub stack: Option<u64>,
     /// A pass over the IR before code generation ([`ExtraPass`]), for a tool built on the compiler.
     pub extra_pass: Option<ExtraPass>,
+    /// A check gives the program as lowered too, which it has no need of itself.
+    pub lowered: bool,
     /// More source files to load and check with the entry file, each read once whatever
     /// imports it: a kit's modules, which have no one file they all start from.
     pub also: Vec<PathBuf>,
@@ -117,6 +119,7 @@ impl BuildRequest {
             root: None,
             stack: None,
             extra_pass: None,
+            lowered: false,
             also: Vec::new(),
             shown: None,
         }
@@ -257,6 +260,9 @@ fn test_list(ir: &IrProgram, typed: &TypedProgram, std_dir: Option<&Path>, teste
     let mut callers: Vec<Vec<usize>> = vec![Vec::new(); count + 1];
     let mut reaches = vec![false; count + 1];
     let mut address_taken = vec![false; count];
+    // The test program's `main` hands the functions that call each test to the runner, which no test calls and
+    // which may be made for them: those addresses do not count, wherever they are taken.
+    let runs_tests = |f: usize| ir.functions[f].name.starts_with("__strata_test_");
     for global in &ir.globals {
         for &(_, f) in &global.init_fns {
             if f < count {
@@ -268,16 +274,13 @@ fn test_list(ir: &IrProgram, typed: &TypedProgram, std_dir: Option<&Path>, teste
         if f.id >= count {
             continue;
         }
-        // The test program's `main` hands the functions that call each test to the runner, which
-        // no test calls: those addresses do not count.
-        let entry = f.name == "__strata_test_main";
         let ends = ends_the_program(f, &stops);
         for (block, _) in f.blocks.iter().zip(&ends).filter(|(_, ends)| !**ends) {
             for instr in &block.instrs {
                 match instr {
                     Instr::Call { fn_id, .. } if *fn_id < count => callers[*fn_id].push(f.id),
                     Instr::CallIndirect { .. } => callers[indirect].push(f.id),
-                    Instr::FnAddr { fn_id, .. } if *fn_id < count && !entry => address_taken[*fn_id] = true,
+                    Instr::FnAddr { fn_id, .. } if *fn_id < count && !runs_tests(*fn_id) => address_taken[*fn_id] = true,
                     Instr::GlobalAddr { global_id, .. } if shared.contains(global_id) => reaches[f.id] = true,
                     _ => {}
                 }
@@ -440,7 +443,7 @@ fn global_beside(ir: &IrProgram, f: usize, name: &str) -> Option<usize> {
     ir.globals.iter().find(|g| g.name == whole).map(|g| g.id)
 }
 
-/// The table of a release program: each function's name as `module.function`, ended by a 0, in the
+/// The table of a release program: how many functions there are, then each one's name as `module.function`, ended by a 0, in the
 /// order the linker puts them in the table Windows finds them by. A function of the compiler's or of
 /// module `own` has no name in it.
 fn name_table(obj: &CompiledObject, typed: &TypedProgram, own: Option<usize>) -> Vec<u8> {
@@ -448,6 +451,7 @@ fn name_table(obj: &CompiledObject, typed: &TypedProgram, own: Option<usize>) ->
     let mut symbols: Vec<_> = obj.fn_symbols.iter().filter(|s| s.size > 0).collect();
     symbols.sort_by_key(|s| s.offset);
     let mut bytes = vec![0; 8];
+    bytes.extend((symbols.len() as u64).to_le_bytes());
     for s in symbols {
         let name = match (module_of(&s.name), tests.get(s.name.as_str())) {
             (_, Some(test)) => format!("test \"{test}\""),
@@ -531,7 +535,8 @@ pub fn build(request: &BuildRequest) -> Result<BuildResult, Errors> {
 }
 
 /// The program `request` describes as the type checker leaves it, before anything is lowered:
-/// for a tool built on the compiler that works from the checked program rather than from its IR.
+/// for a tool built on the compiler that works from the checked program rather than from its IR. Every
+/// fixed value in it is worked out.
 /// Loaded and checked exactly as [`build`] does it.
 pub fn check_program(request: &BuildRequest) -> Result<TypedProgram, Errors> {
     check_with_inputs(request).map(|(typed, _)| typed)
@@ -599,6 +604,7 @@ fn front(request: &BuildRequest, used_only: bool) -> Result<Front, Errors> {
 
     modules.debug_build = request.checks && !request.denies_debug;
     modules.used_only = used_only && !matches!(request.product, Product::Tests | Product::Check { .. });
+    modules.every_value = !used_only;
     let typed = match &request.product {
         Product::Tests => Sema::analyze_tests(modules)?,
         Product::Program | Product::Windowed => Sema::analyze_with_options(modules, true)?,
@@ -610,12 +616,18 @@ fn front(request: &BuildRequest, used_only: bool) -> Result<Front, Errors> {
 
 fn build_here(request: &BuildRequest) -> Result<BuildResult, Errors> {
     let Front { typed, inputs, embeds, tested, std_dir, object_externs, objects, named_dlls, groups } = front(request, true)?;
+    if matches!(request.product, Product::Check { .. }) && !request.lowered {
+        return Ok(BuildResult { ir: Default::default(), output: Output::Nothing, warnings: typed.warnings, tests: Vec::new(), inputs });
+    }
     let mut warnings = typed.warnings.clone();
     let mut ir = IrLowerer::lower_with_positions(&typed, request.checks, request.checks || request.lines);
     if request.product != Product::Windowed {
         ir.show = None;
     }
-    crate::comptime::fixed::work_out(&typed, &mut ir)?;
+    // A check has worked out the program's own already, and makes nothing of the others.
+    if !matches!(request.product, Product::Check { .. }) {
+        crate::comptime::fixed::work_out(&typed, &mut ir)?;
+    }
     for text in embeds {
         ir.embedded.extend(ir.strings.iter().position(|s| s.iter().copied().eq(text.chars().map(|c| c as u8))));
     }

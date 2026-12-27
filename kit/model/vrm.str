@@ -11,7 +11,7 @@
 use std.fmt
 use std.mem
 use std.vec
-use kit.data.json
+use std.json
 use kit.model.gltf
 
 up type Bone = { name: str, node: i64 }
@@ -35,35 +35,26 @@ up type Gaze = { from: [3]f32, joints: bool, much: [4][2]f32 }
 
 up type Avatar = { ahead: [3]f32, right: [3]f32, bones: []Bone, ties: []Tie, colliders: []Collider, springs: []Spring, expressions: []Expression, gaze: ?Gaze }
 
-fn field(v: ?*json.JsonVal, name: str) -> ?*json.JsonVal { return json.obj_get(v, name) }
-fn items(v: ?*json.JsonVal) -> []*json.JsonVal {
-    let none: ?^*json.JsonVal = null
-    if v == null { return mem.view(none, 0) }
-    return match v.* {
-        json.JsonVal.Arr(list) => list
-        _ => mem.view(none, 0)
-    }
-}
-fn number(v: ?*json.JsonVal, name: str, missing: f64) -> f32 {
-    let n = json.as_f64(field(v, name))
+fn number(v: ?*json.Value, name: str, missing: f64) -> f32 {
+    let n = json.as_float(json.get(v, name))
     return (if n == null { missing } else { n }) as f32
 }
 // A node or another place in a list; -1 for none, and for what is no such number.
-fn place(v: ?*json.JsonVal) -> i64 {
-    let n = json.as_i64(v)
+fn place(v: ?*json.Value) -> i64 {
+    let n = json.as_int(v)
     return if n == null || n < 0 || n > 1 << 30 { -1 } else { n }
 }
-fn said(v: ?*json.JsonVal, name: str) -> str {
-    let s = json.as_str(field(v, name))
+fn said(v: ?*json.Value, name: str) -> str {
+    let s = json.as_str(json.get(v, name))
     return if s == null { "" } else { s }
 }
 // Three numbers: a list in 1.0, and `x`, `y` and `z` in 0.x.
-fn three(v: ?*json.JsonVal, missing: [3]f32) -> [3]f32 {
+fn three(v: ?*json.Value, missing: [3]f32) -> [3]f32 {
     if v == null { return missing }
-    let all = items(v)
+    let all = json.items(v)
     var out = missing
     loop k in 0..3 {
-        let n = if all.len == 3 { json.as_f64(all[k]) } else { json.as_f64(field(v, ["x", "y", "z"][k])) }
+        let n = if all.len == 3 { json.as_float(&all[k]) } else { json.as_float(json.get(v, ["x", "y", "z"][k])) }
         if n != null { out[k] = n as f32 }
     }
     return out
@@ -85,63 +76,56 @@ let CALLED: [16](str, str) = [
     ("blink_r", "blinkRight"), ("lookup", "lookUp"), ("lookdown", "lookDown"), ("lookleft", "lookLeft"), ("lookright", "lookRight"),
 ]
 
-fn yes(v: ?*json.JsonVal, name: str) -> bool {
-    let b = json.as_bool(field(v, name))
+fn yes(v: ?*json.Value, name: str) -> bool {
+    let b = json.as_bool(json.get(v, name))
     return b != null && b
 }
-fn hold(v: ?*json.JsonVal, name: str) -> str {
+fn hold(v: ?*json.Value, name: str) -> str {
     let s = said(v, name)
     return if s == "blend" || s == "block" { s } else { "none" }
 }
 
 // The expressions of 1.0: those it names, and an artist's own.
-fn new_faces(f: *gltf.Document, new: *json.JsonVal) -> []Expression {
+fn new_faces(f: *gltf.Document, new: *json.Value) -> []Expression {
     var all = vec.Vec.new[Expression](&mem.heap)
     defer all.free()
     var parts = vec.Vec.new[Part](&mem.heap)
     defer parts.free()
     loop which in ["preset", "custom"][..] {
-        let group = field(field(new, "expressions"), which)
-        if group == null { continue }
-        match group.* {
-            json.JsonVal.Obj(names, values) => {
-                loop i, name in names {
-                    let e = values[i]
-                    parts.clear()
-                    loop b in items(field(e, "morphTargetBinds")) { parts.push(Part { node: place(field(b, "node")), shape: place(field(b, "index")), much: number(b, "weight", 1.0) }) }
-                    all.push(Expression { name, parts: kept(&parts, f.alloc), whole: yes(e, "isBinary"), blink: hold(e, "overrideBlink"), gaze: hold(e, "overrideLookAt"), mouth: hold(e, "overrideMouth") })
-                }
-            }
-            _ => {}
+        loop m in json.members(json.get(json.get(new, "expressions"), which)) {
+            let e = &m.value
+            parts.clear()
+            loop b in json.items(json.get(e, "morphTargetBinds")) { parts.push(Part { node: place(json.get(&b, "node")), shape: place(json.get(&b, "index")), much: number(&b, "weight", 1.0) }) }
+            all.push(Expression { name: m.name, parts: kept(&parts, f.alloc), whole: yes(e, "isBinary"), blink: hold(e, "overrideBlink"), gaze: hold(e, "overrideLookAt"), mouth: hold(e, "overrideMouth") })
         }
     }
     return kept(&all, f.alloc)
 }
 // Those of 0.x, which name meshes and count to a hundred.
-fn old_faces(f: *gltf.Document, old: ?*json.JsonVal, nodes: []*json.JsonVal) -> []Expression {
+fn old_faces(f: *gltf.Document, old: ?*json.Value, nodes: []json.Value) -> []Expression {
     var all = vec.Vec.new[Expression](&mem.heap)
     defer all.free()
     var parts = vec.Vec.new[Part](&mem.heap)
     defer parts.free()
-    loop e in items(field(field(old, "blendShapeMaster"), "blendShapeGroups")) {
-        var name = said(e, "name")
-        let was = said(e, "presetName")
+    loop e in json.items(json.get(json.get(old, "blendShapeMaster"), "blendShapeGroups")) {
+        var name = said(&e, "name")
+        let was = said(&e, "presetName")
         loop c in CALLED[..] { if c.0 == was { name = c.1 } }
         parts.clear()
-        loop b in items(field(e, "binds")) {
-            let mesh = place(field(b, "mesh"))
-            loop i, n in nodes { if mesh >= 0 && place(field(n, "mesh")) == mesh { parts.push(Part { node: i, shape: place(field(b, "index")), much: number(b, "weight", 100.0) / 100.0 }) } }
+        loop b in json.items(json.get(&e, "binds")) {
+            let mesh = place(json.get(&b, "mesh"))
+            loop i, n in nodes { if mesh >= 0 && place(json.get(&n, "mesh")) == mesh { parts.push(Part { node: i, shape: place(json.get(&b, "index")), much: number(&b, "weight", 100.0) / 100.0 }) } }
         }
-        all.push(Expression { name, parts: kept(&parts, f.alloc), whole: yes(e, "isBinary"), blink: "none", gaze: "none", mouth: "none" })
+        all.push(Expression { name, parts: kept(&parts, f.alloc), whole: yes(&e, "isBinary"), blink: "none", gaze: "none", mouth: "none" })
     }
     return kept(&all, f.alloc)
 }
 
 /// What the file says of an avatar, in the memory of the document's allocator.
 up fn open(f: *gltf.Document) -> ?Avatar {
-    let more = field(f.root, "extensions")
-    let (new, old) = (field(more, "VRMC_vrm"), field(more, "VRM"))
-    let nodes = items(field(f.root, "nodes"))
+    let more = json.get(&f.root, "extensions")
+    let (new, old) = (json.get(more, "VRMC_vrm"), json.get(more, "VRM"))
+    let nodes = json.items(json.get(&f.root, "nodes"))
     if new == null && old == null { return null }
     var bones = vec.Vec.new[Bone](&mem.heap)
     defer bones.free()
@@ -157,74 +141,68 @@ up fn open(f: *gltf.Document) -> ?Avatar {
     defer meets.free()
 
     if new != null {
-        let all = field(field(new, "humanoid"), "humanBones")
-        if all != null {
-            match all.* {
-                json.JsonVal.Obj(names, values) => { loop i, name in names { bones.push(Bone { name, node: place(field(values[i], "node")) }) } }
-                _ => {}
-            }
-        }
+        loop m in json.members(json.get(json.get(new, "humanoid"), "humanBones")) { bones.push(Bone { name: m.name, node: place(json.get(&m.value, "node")) }) }
         loop i, n in nodes {
-            let c = field(field(field(n, "extensions"), "VRMC_node_constraint"), "constraint")
+            let c = json.get(json.get(json.get(&n, "extensions"), "VRMC_node_constraint"), "constraint")
             loop what in ["roll", "aim", "rotation"][..] {
-                let one = field(c, what)
+                let one = json.get(c, what)
                 if one == null { continue }
                 var axis: [3]f32 = [0.0; 3]
                 let (roll, way) = (said(one, "rollAxis"), said(one, "aimAxis"))
                 loop k in 0..3 { if AXES[k] == roll { axis[k] = 1.0 } }
                 loop k in 0..6 { if WAYS[k] == way { axis[k / 2] = if k % 2 == 0 { 1.0 } else { -1.0 } } }
                 if what != "rotation" && axis == [0.0 as f32; 3] { continue }
-                ties.push(Tie { node: i, what, other: place(field(one, "source")), axis, weight: number(one, "weight", 1.0) })
+                ties.push(Tie { node: i, what, other: place(json.get(one, "source")), axis, weight: number(one, "weight", 1.0) })
             }
         }
-        let swing = field(more, "VRMC_springBone")
-        loop c in items(field(swing, "colliders")) {
+        let swing = json.get(more, "VRMC_springBone")
+        loop c in json.items(json.get(swing, "colliders")) {
             // The newer shapes stand beside an old one, for those who do not know them.
-            let wide = field(field(field(c, "extensions"), "VRMC_springBone_extended_collider"), "shape")
-            var shape = field(c, "shape")
+            let wide = json.get(json.get(json.get(&c, "extensions"), "VRMC_springBone_extended_collider"), "shape")
+            var shape = json.get(&c, "shape")
             if wide != null { shape = wide }
-            let (ball, line, plane) = (field(shape, "sphere"), field(shape, "capsule"), field(shape, "plane"))
+            let (ball, line, plane) = (json.get(shape, "sphere"), json.get(shape, "capsule"), json.get(shape, "plane"))
             var what = plane
             if line != null { what = line }
             if ball != null { what = ball }
-            let inside = json.as_bool(field(what, "inside"))
+            let inside = json.as_bool(json.get(what, "inside"))
             var to: ?[3]f32 = null
             var normal: ?[3]f32 = null
-            if line != null { to = three(field(line, "tail"), [0.0; 3]) }
-            if plane != null { normal = three(field(plane, "normal"), [0.0, 0.0, 1.0]) }
-            colliders.push(Collider { node: place(field(c, "node")), at: three(field(what, "offset"), [0.0; 3]), to, normal, radius: number(what, "radius", 0.0), inside: inside != null && inside })
+            if line != null { to = three(json.get(line, "tail"), [0.0; 3]) }
+            if plane != null { normal = three(json.get(plane, "normal"), [0.0, 0.0, 1.0]) }
+            colliders.push(Collider { node: place(json.get(&c, "node")), at: three(json.get(what, "offset"), [0.0; 3]), to, normal, radius: number(what, "radius", 0.0), inside: inside != null && inside })
         }
-        let groups = items(field(swing, "colliderGroups"))
-        loop s in items(field(swing, "springs")) {
+        let groups = json.items(json.get(swing, "colliderGroups"))
+        loop s in json.items(json.get(swing, "springs")) {
             links.clear()
             meets.clear()
-            loop j in items(field(s, "joints")) {
+            loop j in json.items(json.get(&s, "joints")) {
                 links.push(Link {
-                    node: place(field(j, "node")), stiffness: number(j, "stiffness", 1.0), gravity: number(j, "gravityPower", 0.0), down: three(field(j, "gravityDir"), DOWN),
-                    drag: number(j, "dragForce", 0.5), radius: number(j, "hitRadius", 0.0),
+                    node: place(json.get(&j, "node")), stiffness: number(&j, "stiffness", 1.0), gravity: number(&j, "gravityPower", 0.0), down: three(json.get(&j, "gravityDir"), DOWN),
+                    drag: number(&j, "dragForce", 0.5), radius: number(&j, "hitRadius", 0.0),
                 })
             }
-            loop g in items(field(s, "colliderGroups")) {
-                let which = place(g)
+            loop g in json.items(json.get(&s, "colliderGroups")) {
+                let which = place(&g)
                 if which < 0 || which >= groups.len { continue }
-                loop c in items(field(groups[which], "colliders")) { if place(c) >= 0 { meets.push(place(c) as i32) } }
+                loop c in json.items(json.get(&groups[which], "colliders")) { if place(&c) >= 0 { meets.push(place(&c) as i32) } }
             }
-            springs.push(Spring { name: said(s, "name"), center: place(field(s, "center")), links: kept(&links, f.alloc), meets: kept(&meets, f.alloc), last: 0.0 })
+            springs.push(Spring { name: said(&s, "name"), center: place(json.get(&s, "center")), links: kept(&links, f.alloc), meets: kept(&meets, f.alloc), last: 0.0 })
         }
-        let look = field(new, "lookAt")
+        let look = json.get(new, "lookAt")
         var gaze: ?Gaze = null
         if look != null {
             var much: [4][2]f32 = [[90.0, 10.0]; 4]
             loop k, way in ["rangeMapHorizontalInner", "rangeMapHorizontalOuter", "rangeMapVerticalDown", "rangeMapVerticalUp"][..] {
-                much[k] = [number(field(look, way), "inputMaxValue", 90.0), number(field(look, way), "outputScale", 10.0)]
+                much[k] = [number(json.get(look, way), "inputMaxValue", 90.0), number(json.get(look, way), "outputScale", 10.0)]
             }
-            gaze = Gaze { from: three(field(look, "offsetFromHeadBone"), [0.0; 3]), joints: said(look, "type") != "expression", much }
+            gaze = Gaze { from: three(json.get(look, "offsetFromHeadBone"), [0.0; 3]), joints: said(look, "type") != "expression", much }
         }
         return Avatar { expressions: new_faces(f, new), gaze, ahead: [0.0, 0.0, 1.0], right: [-1.0, 0.0, 0.0], bones: kept(&bones, f.alloc), ties: kept(&ties, f.alloc), colliders: kept(&colliders, f.alloc), springs: kept(&springs, f.alloc) }
     }
 
-    loop b in items(field(field(old, "humanoid"), "humanBones")) {
-        var name = said(b, "bone")
+    loop b in json.items(json.get(json.get(old, "humanoid"), "humanBones")) {
+        var name = said(&b, "bone")
         // 1.0 called the thumb's bones by what they are.
         loop k, was in ["leftThumbIntermediate", "leftThumbProximal", "rightThumbIntermediate", "rightThumbProximal"][..] {
             if name == was {
@@ -232,35 +210,35 @@ up fn open(f: *gltf.Document) -> ?Avatar {
                 break
             }
         }
-        bones.push(Bone { name, node: place(field(b, "node")) })
+        bones.push(Bone { name, node: place(json.get(&b, "node")) })
     }
-    let swing = field(old, "secondaryAnimation")
-    let groups = items(field(swing, "colliderGroups"))
+    let swing = json.get(old, "secondaryAnimation")
+    let groups = json.items(json.get(swing, "colliderGroups"))
     // Where each group's colliders begin.
     var firsts = vec.Vec.new[i32](&mem.heap)
     defer firsts.free()
     loop g in groups {
         firsts.push(colliders.len as i32)
-        loop c in items(field(g, "colliders")) {
+        loop c in json.items(json.get(&g, "colliders")) {
             // Its z was written the other way about.
-            let at = three(field(c, "offset"), [0.0; 3])
-            colliders.push(Collider { node: place(field(g, "node")), at: [at.x, at.y, -at.z], to: null, normal: null, radius: number(c, "radius", 0.0), inside: false })
+            let at = three(json.get(&c, "offset"), [0.0; 3])
+            colliders.push(Collider { node: place(json.get(&g, "node")), at: [at.x, at.y, -at.z], to: null, normal: null, radius: number(&c, "radius", 0.0), inside: false })
         }
     }
     firsts.push(colliders.len as i32)
     // A branch begins at a node and goes on by its first children; the others begin one of their own.
     var begins = vec.Vec.new[i64](&mem.heap)
     defer begins.free()
-    loop s in items(field(swing, "boneGroups")) {
+    loop s in json.items(json.get(swing, "boneGroups")) {
         meets.clear()
-        loop g in items(field(s, "colliderGroups")) {
-            let which = place(g)
+        loop g in json.items(json.get(&s, "colliderGroups")) {
+            let which = place(&g)
             if which < 0 || which >= groups.len { continue }
             loop c in firsts.slice()[which] as i64..firsts.slice()[which + 1] as i64 { meets.push(c as i32) }
         }
         let against = kept(&meets, f.alloc)
         begins.clear()
-        loop b in items(field(s, "bones")) { begins.push(place(b)) }
+        loop b in json.items(json.get(&s, "bones")) { begins.push(place(&b)) }
         var next = 0
         // No more branches than nodes, whatever the file says of whose child is whose.
         loop next < begins.len && next < nodes.len * 2 {
@@ -269,24 +247,24 @@ up fn open(f: *gltf.Document) -> ?Avatar {
             links.clear()
             loop at >= 0 && at < nodes.len && links.len < nodes.len {
                 // The name is spelt so in the format.
-                links.push(Link { node: at, stiffness: number(s, "stiffiness", 1.0), gravity: number(s, "gravityPower", 0.0), down: three(field(s, "gravityDir"), DOWN), drag: number(s, "dragForce", 0.4), radius: number(s, "hitRadius", 0.02) })
-                let below = items(field(nodes[at], "children"))
-                if below.len > 1 { loop c in below[1..] { begins.push(place(c)) } }
-                at = if below.len > 0 { place(below[0]) } else { -1 }
+                links.push(Link { node: at, stiffness: number(&s, "stiffiness", 1.0), gravity: number(&s, "gravityPower", 0.0), down: three(json.get(&s, "gravityDir"), DOWN), drag: number(&s, "dragForce", 0.4), radius: number(&s, "hitRadius", 0.02) })
+                let below = json.items(json.get(&nodes[at], "children"))
+                if below.len > 1 { loop c in below[1..] { begins.push(place(&c)) } }
+                at = if below.len > 0 { place(&below[0]) } else { -1 }
             }
             // Every tool takes the last bone for seven centimetres.
-            if links.len > 0 { springs.push(Spring { name: said(s, "comment"), center: place(field(s, "center")), links: kept(&links, f.alloc), meets: against, last: 0.07 }) }
+            if links.len > 0 { springs.push(Spring { name: said(&s, "comment"), center: place(json.get(&s, "center")), links: kept(&links, f.alloc), meets: against, last: 0.07 }) }
         }
     }
-    let look = field(old, "firstPerson")
+    let look = json.get(old, "firstPerson")
     var gaze: ?Gaze = null
     if look != null {
         var much: [4][2]f32 = [[90.0, 10.0]; 4]
         loop k, way in ["lookAtHorizontalInner", "lookAtHorizontalOuter", "lookAtVerticalDown", "lookAtVerticalUp"][..] {
-            much[k] = [number(field(look, way), "xRange", 90.0), number(field(look, way), "yRange", 10.0)]
+            much[k] = [number(json.get(look, way), "xRange", 90.0), number(json.get(look, way), "yRange", 10.0)]
         }
         // Its z too is the other way about.
-        let at = three(field(look, "firstPersonBoneOffset"), [0.0; 3])
+        let at = three(json.get(look, "firstPersonBoneOffset"), [0.0; 3])
         gaze = Gaze { from: [at.x, at.y, -at.z], joints: said(look, "lookAtTypeName") != "BlendShape", much }
     }
     return Avatar { expressions: old_faces(f, old, nodes), gaze, ahead: [0.0, 0.0, -1.0], right: [1.0, 0.0, 0.0], bones: kept(&bones, f.alloc), ties: kept(&ties, f.alloc), colliders: kept(&colliders, f.alloc), springs: kept(&springs, f.alloc) }

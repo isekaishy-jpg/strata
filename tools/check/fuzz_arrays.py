@@ -213,7 +213,7 @@ class Function:
             # A choice takes a `bool` for each element or one for them all: each side is an array here.
             if not all(p[1] for p in parts):
                 return parts[0]
-            return (f'math.select(math.{NAMED[op]}({parts[0][0]}, {parts[1][0]}), {parts[2][0]}, {parts[3][0]})', True,
+            return (f'math.select(cmp.{NAMED[op]}({parts[0][0]}, {parts[1][0]}), {parts[2][0]}, {parts[3][0]})', True,
                     each(lambda p, q, y, z: y if COMPARE[op](p, q) else z, parts))
         part = self.expression(t, n, depth - 1)
         if not part[1]:
@@ -234,7 +234,7 @@ class Function:
             # A number made of comparisons: a bit for each, any or all of them.
             other, _, beside = self.expression(t, n, r.randint(0, 1))
             op, at, what = r.choice(list(COMPARE)), r.randrange(SIZE), r.choice(['mask', 'mask', 'any', 'all'])
-            asked = f'math.{NAMED[op]}({text}, {other})'
+            asked = f'cmp.{NAMED[op]}({text}, {other})'
             asked = f'bits.mask({asked}) as f64' if what == 'mask' else f'(if math.{what}({asked}) {{ 1.0 }} else {{ 0.0 }})'
             self.lines.append(f'        b[{at}] = {asked}')
 
@@ -247,7 +247,7 @@ class Function:
             # A comparison with a name, and what it chooses.
             other, _, beside = self.expression(t, n, r.randint(0, 1))
             op, v = r.choice(list(COMPARE)), self.name('h')
-            self.lines.append(f'        let {v} = math.{NAMED[op]}({text}, {other})')
+            self.lines.append(f'        let {v} = cmp.{NAMED[op]}({text}, {other})')
             self.steps.append(lambda m, i: m.__setitem__(v, [COMPARE[op](p, q) for p, q in zip(value(m, i), beside(m, i))]))
             for _ in range(r.randint(1, 2)):
                 (yes, there), (no, where), (p, at) = self.view(t, n), self.view(t, n), self.view(t, n)
@@ -347,7 +347,7 @@ def program(r, _):
     arrays += ''.join(f'let {k.upper()}S: [{SIZE}]{k} = [{", ".join(map(str, v))}]\n' for k, v in ints.items())
     show = (f'fn show() {{\n    loop k in 0..{SIZE} {{ io.println_i64(math.f64_to_bits(B[k]) as i64) }}\n'
             f'    loop k in 0..{SIZE} {{ io.println_i64(math.f32_to_bits(C[k]) as i64) }}\n}}\n')
-    src = 'use std.bits\nuse std.io\nuse std.math\n\n' + arrays + '\n' + MIXED + '\n\n' + show + '\n' + '\n\n'.join(fns) + '\n\nfn main() {\n' + '\n'.join(mains) + '\n}\n'
+    src = 'use std.bits\nuse std.cmp\nuse std.io\nuse std.math\n\n' + arrays + '\n' + MIXED + '\n\n' + show + '\n' + '\n\n'.join(fns) + '\n\nfn main() {\n' + '\n'.join(mains) + '\n}\n'
     return src, expect
 
 

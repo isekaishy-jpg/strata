@@ -79,7 +79,7 @@ up fn main() -> i64 {
     assert(sizeof(w.OVERLAPPED) == 32)
     assert(offsetof(w.OVERLAPPED, hEvent) == 24)
     assert(sizeof(w.SECURITY_ATTRIBUTES) == 24)
-    assert(time.now_ticks() > 0)
+    assert(time.now_ns() > 0)
 
     var rect = w.RECT {}
     assert(w.SetRect(&rect, -2, 7, 120, 150) != 0)
@@ -1168,17 +1168,17 @@ up fn main() -> i64 {
     io.println_i64(9223372036854775807)
     var sb = fmt.StringBuilder.new(&mem.heap)
     defer sb.free()
-    sb.push_i64(mn)
-    sb.push_byte(' ')
-    sb.push_i64(-42)
-    sb.push_byte(' ')
-    sb.push_i64(0)
-    sb.push_byte(' ')
-    sb.push_i64_padded(mn, 22, '0')
-    sb.push_byte(' ')
-    sb.push_i64_padded(-7, 5, ' ')
-    sb.push_byte(' ')
-    sb.push_i64_padded(7, 5, '0')
+    fmt.write(&sb, "{}", mn)
+    sb.write_byte(' ')
+    fmt.write(&sb, "{}", -42)
+    sb.write_byte(' ')
+    fmt.write(&sb, "{}", 0)
+    sb.write_byte(' ')
+    fmt.write(&sb, "{:022}", mn)
+    sb.write_byte(' ')
+    fmt.write(&sb, "{:5}", -7)
+    sb.write_byte(' ')
+    fmt.write(&sb, "{:05}", 7)
     io.println(sb.as_str())
     return 0
 }
@@ -3002,7 +3002,8 @@ fn test_rows_are_formatted_as_they_are_written() {
 fn test_a_generic_function_that_does_not_check_is_refused_every_time() {
     // BUG 385. Kept in Rust: each must not build. The first reading of an argument failed unseen, and the
     // second found the function there, with nothing in it.
-    let top = "fn bad[T](x: T) -> T { return nope(x) }\nfn empty[T](x: T) -> T { if x == x { return x } }\nfn first[T](x: T, y: T) -> T { return x }\nfn one[T](x: T) -> T { return x }\n";
+    let bad = "fn bad[T](x: T) -> T { return nope(x) }\n";
+    let top = "fn empty[T](x: T) -> T { if x == x { return x } }\nfn first[T](x: T, y: T) -> T { return x }\nfn one[T](x: T) -> T { return x }\n";
     for (i, (line, wanted)) in [
         ("let x = first(bad(3), bad(4))", "undefined symbol 'nope'"),
         ("let x = one(bad(3))", "undefined symbol 'nope'"),
@@ -3012,7 +3013,7 @@ fn test_a_generic_function_that_does_not_check_is_refused_every_time() {
     .iter()
     .enumerate()
     {
-        let message = check_snippet_error(&format!("bug385_{i}"), &format!("{top}\nup fn main() -> i64 {{\n    {line}\n    return 0\n}}\n"));
+        let message = check_snippet_error(&format!("bug385_{i}"), &format!("{}{top}\nup fn main() -> i64 {{\n    {line}\n    return 0\n}}\n", if line.contains("bad") { bad } else { "" }));
         assert!(message.contains(wanted), "`{line}` gave: {message}");
     }
 }
@@ -5350,7 +5351,7 @@ up fn main() -> i64 {
     }
     var arr: [5]i64 = [3, 1, 5, 2, 4]
     let s = arr[0..5]
-    sort.quicksort(s, fn(a: i64, b: i64) -> i64 {
+    sort.sort(s, fn(a: i64, b: i64) -> i64 {
         return b - a
     })
     io.print_i64(double(s[0]))
@@ -5706,7 +5707,7 @@ up fn main() -> i64 {
     // sum_{k=1}^{10} (k^2 + 0.5) + 0.25 = 385 + 5.0 + 0.25 = 390.25
     var sb = fmt.StringBuilder.new(&mem.heap)
     defer sb.free()
-    sb.push_f64(res, 2)
+    fmt.write(&sb, "{:.2}", res)
     io.println(sb.as_str())
     return 0
 }
@@ -6326,7 +6327,7 @@ up fn main() -> i64 {
     let utf = "A\xc3\xa9\xe2\x82\xac\xf0\x9f\x9a\x80"
     assert(utf.len == 10)
     assert(utf8.is_valid(^utf[..]))
-    let cps = utf8.codepoint_count(utf) catch { -1 }
+    let cps = utf8.code_point_count(utf) catch { -1 }
     assert(cps == 4)
 
     io.print("bin=")
@@ -6379,10 +6380,11 @@ up fn main() -> i64 {
     // All of it: what a program that prints a few numbers carries. 64 bytes of it came with the
     // report of a write to a constant (M399), 13 with the call that asks for `std.trace`'s of a
     // crash (M432), which itself is measured apart. 64 are the flags counted by rows (M446), and 112 the
-    // console's look for a byte past ASCII, four turns to a question (M448), as the report's is.
+    // console's look for a byte past ASCII, four turns to a question (M448), as the report's is. 128 are a number's
+    // digits written eight at a time.
     let report: usize = sieve.obj.fn_symbols.iter().filter(|s| is_report(&sieve.ir, &s.name)).map(|s| s.size.next_multiple_of(16)).sum();
     let rest = sieve.obj.text.len() - report;
-    assert!(rest <= 2690 && report <= 2160, "expected the sieve in 2690 bytes and the report in 2160, got {rest} and {report}");
+    assert!(rest <= 2770 && report <= 2176, "expected the sieve in 2770 bytes and the report in 2176, got {rest} and {report}");
 }
 
 #[test]
@@ -6468,7 +6470,8 @@ fn test_example_self_fn_compiler() {
 fn test_raw_string_literals() {
     // Kept in Rust: it checks the formatter on source text.
     let src = r###"use std.io
-use kit.text.regex
+use std.mem
+use std.regex
 
 up fn main() -> i64 {
     let r = 42
@@ -6480,8 +6483,9 @@ up fn main() -> i64 {
     assert(win_path == "C:\\Windows\\System32")
 
     let pat = r"\d+\.\d+"
-    let m = regex.find_str(pat, "Strata v1.23 ready")
-    assert(m != null && m == "1.23")
+    var x = regex.compile(pat, &mem.heap) catch { panic(pat) }
+    let m = x.find("Strata v1.23 ready")
+    assert(m != null && m.text == "1.23")
 
     let quoted = r#"say "hi" \n"#
     assert(quoted.len == 11)
@@ -8979,18 +8983,17 @@ up fn main() -> i64 {
     var sb = fmt.StringBuilder.new(&mem.heap)
     defer sb.free()
 
-    fmt.write_struct_info[Vertex](&sb)
-    fmt.write_type_info[[]u8](&sb)
-    fmt.write_type_info[str](&sb)
-    fmt.write_type_info[i64](&sb)
+    let v = type_info(Vertex)
+    fmt.write(&sb, "type {} {{ size={}B, align={}B, fields={} }}\n", v.name, v.size, v.align, v.fields.len)
+    loop t in [type_info([]u8), type_info(str), type_info(i64)][..] { fmt.write(&sb, "{} (size={}B, align={}B)\n", t.name, t.size, t.align) }
 
     let out = sb.as_str()
     assert(out == "type Vertex { size=12B, align=4B, fields=3 }\n[]u8 (size=16B, align=8B)\nstr (size=16B, align=8B)\ni64 (size=8B, align=8B)\n")
 
-    var bb = buf.ByteBuf.new(&mem.heap, 64)
+    var bb = buf.ByteBuf.with_capacity(&mem.heap, 64)
     defer bb.free()
-    fmt.write_struct_info_bounded[Vertex, buf.ByteBuf](&bb)
-    assert(bb.peek() as str == "type Vertex { size=12B, align=4B, fields=3 }\n")
+    fmt.write(&bb, "type {} {{ size={}B, align={}B, fields={} }}\n", v.name, v.size, v.align, v.fields.len)
+    assert(bb.as_str() == "type Vertex { size=12B, align=4B, fields=3 }\n")
 
     io.println("reflect_typename_ok")
     return 0
@@ -10413,6 +10416,7 @@ fn test_example_self_full_compiler() {
 fn test_std_dotted_methods_ergonomics() {
     // Kept in Rust: the language and its code generation, checked by running what the compiler builds.
     let src = r#"
+use std.cmp
 use std.io
 use std.fmt
 use std.buf
@@ -10420,28 +10424,27 @@ use std.map
 use std.heap
 use std.vec
 use std.reflect
-use std.math
 use std.mem
 
 up fn main() -> i64 {
     // All 5 core stdlib types imported together, sharing .new/.len/.push/.free with zero stutter!
     var sb = fmt.StringBuilder.new(&mem.heap)
     defer sb.free()
-    sb.push_str("hi=")
-    sb.push_i64(42)
+    sb.write_str("hi=")
+    fmt.write(&sb, "{}", 42)
     if sb.len() != 5 || sb.as_str() != "hi=42" {
         return 1
     }
 
-    var bb = buf.ByteBuf.new(&mem.heap, 16)
+    var bb = buf.ByteBuf.with_capacity(&mem.heap, 16)
     defer bb.free()
     bb.write_byte('A')
     bb.write_byte('B')
-    if bb.len() != 2 || bb.peek_str() != "AB" {
+    if bb.len() != 2 || bb.as_str() != "AB" {
         return 2
     }
     // The dotted `write_str` returns what it wrote, as `write_some`, which makes a ByteBuf an `io.Writer`, does.
-    if bb.write_str("cd") != 2 || fmt.write_bounded(&bb, "ef") != 2 || bb.peek_str() != "ABcdef" {
+    if bb.write_str("cd") != 2 || bb.write_some("ef") != 2 || bb.as_str() != "ABcdef" {
         return 8
     }
 
@@ -10454,7 +10457,7 @@ up fn main() -> i64 {
         return 4
     }
 
-    var h = heap.Heap.new[i64](&mem.heap, math.compare)
+    var h = heap.Heap.new[i64](&mem.heap, cmp.compare)
     defer h.free()
     h.push(30)
     h.push(10)
@@ -13264,7 +13267,7 @@ fn test_a_frame_that_threatens_the_stack_is_warned_about() {
     let _ = fs::remove_dir_all(&dir);
     assert_eq!(code, 0, "{stderr}");
     // A quarter of the 2 MiB a program's threads get is 512 KiB.
-    assert!(stderr.contains("warning: `main` takes 587 KiB of stack each time it runs, a quarter or more"), "{stderr}");
+    assert!(stderr.contains("warning: `main` takes 586 KiB of stack each time it runs, a quarter or more"), "{stderr}");
     assert!(stderr.contains("most of it is `buf` (586 KiB)"), "{stderr}");
 }
 
@@ -14823,7 +14826,7 @@ fn show(out: *fmt.StringBuilder, h: ?*u8, n: i64) {
     var got: u32 = 0
     ReadConsoleOutputCharacterW(h, ^cells[0], n as u32, 0, &got)
     loop c in cells[0..n] {
-        if c >= 32 && c < 127 { out.push_byte(c as u8) } else { fmt.write(out, "<{:x}>", c) }
+        if c >= 32 && c < 127 { out.write_byte(c as u8) } else { fmt.write(out, "<{:x}>", c) }
     }
 }
 "#;
@@ -15095,7 +15098,7 @@ fn test_std_bits_shifts_and_rotations() {
     let out = compile_file(&file, Some(std_dir())).expect("compile");
     let _ = fs::remove_dir_all(&dir);
     let text = strata::codegen::disassemble_object(&out.obj, out.link.text_rva);
-    assert!(text.lines().any(|l| l.contains("rol r") && l.trim_end().ends_with(", 13")), "{text}");
+    assert!(text.lines().any(|l| l.contains("rol r") && l.trim_end().ends_with(", 13") || l.contains("rorx r") && l.trim_end().ends_with(", 51")), "{text}");
     assert!(text.lines().any(|l| l.contains("ror ") && l.trim_end().ends_with("d, cl")), "{text}");
 
     // Mistakes in a call.
@@ -15675,7 +15678,7 @@ fn calls(at: u64) -> i64 {
 
 fn deep(n: i64, p: *i64) -> i64 {
     var a: [64]i64 = [n; 64]
-    let r = deep(n + 1, &a[n & 63])
+    let r = if n < 0 { 0 } else { deep(n + 1, &a[n & 63]) }
     sink += r
     return r + p.*
 }
@@ -15755,8 +15758,8 @@ fn test_a_crash_says_what_happened() {
         ("call", 0xC000_0005, "error 0xc0000005, running address 0x0", &[("", "let v = (at as *u8 as fn")]),
         ("divide", 0xC000_0094, "error 0xc0000094, a division by zero", &[("main.main", "7 / zero")]),
         ("thread", 0xC000_0005, "error 0xc0000005, reading address 0x8", &[("", "let v = (at as *i64).*")]),
-        ("stack", 0xC000_00FD, "error 0xc00000fd, the stack ran out", &[("main.deep", "var a: [64]i64"), ("main.deep", "let r = deep(")]),
-        ("thread_stack", 0xC000_00FD, "error 0xc00000fd, the stack ran out", &[("main.deep", "var a: [64]i64"), ("main.deep", "let r = deep(")]),
+        ("stack", 0xC000_00FD, "error 0xc00000fd, the stack ran out", &[("main.deep", "var a: [64]i64"), ("main.deep", "else { deep(n + 1")]),
+        ("thread_stack", 0xC000_00FD, "error 0xc00000fd, the stack ran out", &[("main.deep", "var a: [64]i64"), ("main.deep", "else { deep(n + 1")]),
     ];
     let run = |how: &str| {
         let out = Command::new(&exe).arg(how).output().unwrap();
@@ -17389,7 +17392,7 @@ fn test_compile_time_errors_name_the_chain_of_calls() {
             "-> Vec.push (line",
         ),
         ("var", "var COUNT: i64 = 3\nfn get() -> i64 { return COUNT }\nlet X: i64 = get()\n", "`X` -> get (line 2): it uses `COUNT`, a `var`, which may change"),
-        ("deep", "fn deep(n: i64) -> i64 {\n    return deep(n + 1) + 1\n}\nlet X: i64 = deep(0)\n", "deep (line 2) x 1000: goes more than 1000 calls deep"),
+        ("deep", "fn deep(n: i64) -> i64 {\n    return if n < 0 { 0 } else { deep(n + 1) + 1 }\n}\nlet X: i64 = deep(0)\n", "deep (line 2) x 1000: goes more than 1000 calls deep"),
         ("self", "fn g() -> i64 {\n    var a: [g()]u8 = [0; 3]\n    return 3\n}\n", "`g`, which is still being checked"),
         ("overflow", "fn add(a: u8, b: u8) -> u8 { return a + b }\nlet X: u8 = add(200, 100)\n", "`X` -> add (line 1): integer overflow"),
     ];
@@ -18373,7 +18376,7 @@ fn test_bug691_what_strata_runs_ends_with_it() {
     // Ctrl+Break is the program's to answer, and strata ends as it does.
     fs::write(
         dir.join("answers.str"),
-        "use std.io\nuse std.sys\nuse std.time\nfn main() -> i64 {\n    sys.watch_interrupts() catch { return 8 }\n    io.println(\"up\")\n    if sys.wait_interrupt(30000) == null { return 9 }\n    time.sleep_ms(300)\n    io.println(\"saved\")\n    return 5\n}\n",
+        "use std.io\nuse std.sys\nuse std.time\nfn main() -> i64 {\n    sys.watch_interrupts() catch { return 8 }\n    io.println(\"up\")\n    if sys.wait_interrupt_within(30000) == null { return 9 }\n    time.sleep_ms(300)\n    io.println(\"saved\")\n    return 5\n}\n",
     )
     .unwrap();
     #[link(name = "kernel32")]
@@ -18452,7 +18455,7 @@ fn test_bug694_a_slip_at_the_command_line_is_told_what_was_meant() {
 fn test_bug695_a_text_no_memory_holds_is_refused_at_once() {
     // It was made byte by byte until the machine had no memory left.
     let since = std::time::Instant::now();
-    let (code, _, err) = build_and_run("bug695", "use std.fmt\nuse std.mem\nfn main() {\n    var sb = fmt.StringBuilder.new(&mem.heap)\n    sb.push_str_padded(\"x\", 1 << 62, 32)\n}\n", false);
+    let (code, _, err) = build_and_run("bug695", "use std.fmt\nuse std.mem\nfn main() {\n    var sb = fmt.StringBuilder.new(&mem.heap)\n    sb.write_repeat(32, 1 << 62)\n}\n", false);
     assert!(code != 0 && err.contains("out of memory"), "{code}: {err}");
     assert!(since.elapsed().as_secs() < 20);
 }
@@ -19803,7 +19806,7 @@ fn test_bug185_disasm_reads_every_atomic_instruction() {
     let text = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
     let main = &text[text.find("<main>:").expect("main")..];
     let main = &main[..main.find("\n\n").unwrap_or(main.len())];
-    for want in ["xchg [rcx], rax", "xchg byte ptr [rcx], al", "lock xadd [rcx], ax", "lock cmpxchg byte ptr [rcx], dl", "lock cmpxchg [rcx], dx", "mfence", "pause"] {
+    for want in ["xchg [rcx], rax", "xchg byte ptr [rcx], al", "lock xadd [rcx], ax", "lock cmpxchg byte ptr [rcx], dl", "lock cmpxchg [rcx], dx", "lock or dword ptr [rsp], 0", "pause"] {
         assert!(main.contains(want), "no `{want}` in:\n{main}");
     }
     // Read in step to its end: nothing the disassembler does not know.
@@ -19946,12 +19949,12 @@ fn test_bug490_pdb_tells_a_pointer_to_a_pointer_and_holds_a_long_name() {
         format!(
             "use std.mem\ntype Pair[A, B] = {{ a: A, b: B }}\ntype Holder = {{ it: {deep} }}\ntype Ends = {{ one: *u8, two: **u8, three: ***u8 }}\n\
              up fn main() -> i64 {{\n\
-             \x20   let far = mem.heap_alloc(16384) as *Holder\n\
+             \x20   let far = mem.create[Holder](&mem.heap)\n\
              \x20   var byte: u8 = 0\n\
              \x20   var at = &byte\n\
              \x20   var twice = &at\n\
              \x20   var ends = Ends {{ one: at, two: twice, three: &twice }}\n\
-             \x20   mem.heap_free(far as ^u8)\n\
+             \x20   mem.destroy(&mem.heap, far)\n\
              \x20   return ends.three.*.*.* as i64\n\
              }}\n"
         ),
@@ -20682,7 +20685,7 @@ fn test_empty_views_free_and_grow_safely() {
     // allocation): freeing it does nothing, and growing it allocates.
     let (code, out) = compile_and_run_snippet(
         "empty_views",
-        "use std.mem\nup fn main() -> i64 {\n    let none: ?^i64 = null\n    let empty = mem.view(none, 0)\n    if empty.len != 0 { return 1 }\n    mem.heap_free(empty.ptr as ^u8)\n    let grown = mem.heap_realloc(empty.ptr as ^u8, 64) as ^i64\n    grown[7] = 7\n    let v = grown[7]\n    mem.heap_free(grown as ^u8)\n    return v\n}\n",
+        "use std.mem\nup fn main() -> i64 {\n    let none: ?^i64 = null\n    let empty = mem.view(none, 0)\n    if empty.len != 0 { return 1 }\n    mem.free_array(&mem.heap, empty.ptr, 0)\n    let grown = mem.realloc_array(&mem.heap, empty.ptr, 0, 8)\n    grown[7] = 7\n    let v = grown[7]\n    mem.free_array(&mem.heap, grown, 8)\n    return v\n}\n",
     );
     assert_eq!(code, 7, "{out}");
 }
@@ -20850,7 +20853,7 @@ type Holder = { view: []i64, total: i64 }
 fn first(s: []i64) -> *i64 { return &s[0] }
 fn tail(s: str) -> str { return s[1..s.len] }
 fn fresh() -> *i64 {
-    let p = mem.heap_alloc(8) as *i64
+    let p = mem.create[i64](&mem.heap)
     p.* = 5
     return p
 }
@@ -21609,7 +21612,7 @@ fn test_bug190_methods_come_from_the_receivers_own_module() {
     // calls the other type's methods on its values, not its own.
     let (code, out) = compile_and_run_snippet(
         "bug190_same_named_types",
-        "use std.bin\nuse std.mem\ntype Writer = { out: bin.Writer, extra: i64 }\nfn Writer.free(self: *Writer) { self.out.free() }\nfn Writer.len(self: *Writer) -> i64 { return self.out.len() + self.extra }\nup fn main() -> i64 {\n    var w = Writer { out: bin.Writer.new(&mem.heap, 8), extra: 40 }\n    w.out.write_u8(7)\n    w.out.write_u8(8)\n    let n = w.len()\n    w.free()\n    return n\n}\n",
+        "use std.bin\nuse std.mem\ntype Writer = { out: bin.Writer, extra: i64 }\nfn Writer.free(self: *Writer) { self.out.free() }\nfn Writer.len(self: *Writer) -> i64 { return self.out.len() + self.extra }\nup fn main() -> i64 {\n    var w = Writer { out: bin.Writer.with_capacity(&mem.heap, 8), extra: 40 }\n    w.out.write_u8(7)\n    w.out.write_u8(8)\n    let n = w.len()\n    w.free()\n    return n\n}\n",
     );
     assert_eq!(code, 42, "{out}");
 }
@@ -21620,6 +21623,7 @@ fn test_free_functions_carry_no_module_prefix() {
     let (code, stdout) = compile_and_run_snippet(
         "no_prefix",
         r#"use std.io
+use std.num
 use std.str
 use std.u128
 use std.fmt
@@ -21637,10 +21641,10 @@ up fn main() -> i64 {
     assert(str.contains("strata", "rat") && !str.contains("strata", "x"))
     let at = str.index_of("strata", "ata")
     if at == null || at != 3 { return 1 }
-    let strict = str.parse_i64("+5") catch { -1 }
-    let loose = str.parse_literal_i64("+1_000") catch { -1 }
+    let strict = num.parse_int_base[i64]("1_000", 10) catch { -1 }
+    let loose = num.parse_int[i64]("+1_000") catch { -1 }
     assert(strict == -1 && loose == 1000)
-    let h = str.parse_hex("0xff") catch { 0 }
+    let h = num.parse_int[i64]("0xff") catch { 0 }
     assert(h == 255)
 
     let big = u128.U128.mul_u64(0xffff_ffff_ffff_ffff, 2)
@@ -22650,14 +22654,14 @@ up fn main() -> i64 {{
     let r = https.HttpsResponse.get("http://127.0.0.1:{port}/café?q=ü", &arena) catch {{ return 1 }}
     if r.status != 200 || r.body.len != 2 {{ return 2 }}
     // A Writer's bulk writes keep every byte in order.
-    var w = bin.Writer.new(&mem.heap, 0)
+    var w = bin.Writer.new(&mem.heap)
     defer w.free()
     w.write_str("ab")
     w.write_zeros(3)
     let tail: [2]u8 = [9, 8]
     w.write_bytes(tail[0..2])
     w.write_u8(7)
-    let b = w.bytes()
+    let b = w.slice()
     if b.len != 8 || b[0] != 'a' || b[1] != 'b' || b[2] != 0 || b[4] != 0 || b[5] != 9 || b[6] != 8 || b[7] != 7 {{ return 3 }}
     io.println("ok")
     return 0
@@ -23166,7 +23170,7 @@ test "deque" {
     defer d.free()
     d.push_back(3)
     d.push_back(8)
-    loop i, x in d.iter() {
+    loop i, x in d.items() {
         assert(i == 0)
     }
 }
@@ -25520,7 +25524,7 @@ fn test_m348_integers_and_collections() {
     let src = "use std.io\nuse std.math\nuse std.mem\nuse std.sort\nuse std.str\nuse std.u128\nuse std.vec\n\
         type Item = { key: i64, seq: i64 }\nfn by_key(a: Item, b: Item) -> i64 { return a.key - b.key }\n\
         up fn main() -> i64 {\n    let p = u128.I128.mul_i64(-4611686018427387904, 4)\n    if !p.is_negative() || p.hi != 0xFFFF_FFFF_FFFF_FFFF { return 1 }\n\
-            let (q, r) = u128.I128.from_i64(-7).divmod(u128.I128.from_i64(2))\n    if !q.eq(u128.I128.from_i64(-3)) || !r.eq(u128.I128.from_i64(-1)) { return 2 }\n\
+            let (q, r) = u128.I128.from_i64(-7).divmod(u128.I128.from_i64(2))\n    if q != u128.I128.from_i64(-3) || r != u128.I128.from_i64(-1) { return 2 }\n\
             let big: i64 = 9223372036854775807\n    if math.checked_add[i64](big, 1) != null { return 3 }\n    let s = math.checked_mul[i16](181, 181)\n    if s == null || s != 32761 { return 4 }\n\
             var v = vec.Vec.new[Item](&mem.heap)\n    defer v.free()\n    v.push(Item { key: 2, seq: 0 })\n    v.push(Item { key: 1, seq: 1 })\n    v.insert(0, Item { key: 2, seq: 2 })\n    v.push(Item { key: 1, seq: 3 })\n\
             sort.stable[Item](v.slice(), by_key, &mem.heap)\n    if v.ptr[0].seq != 1 || v.ptr[1].seq != 3 || v.ptr[2].seq != 2 || v.ptr[3].seq != 0 { return 5 }\n\
@@ -25545,16 +25549,16 @@ fn test_m349_a_files_full_path_its_time_and_utf16() {
 fn test_m350_buffered_output_and_fast_std() {
     let src = "use std.fmt\nuse std.io\nuse std.map\nuse std.mem\nuse std.str\nuse std.utf8\n\
         up fn main() -> i64 {\n    var sb = fmt.StringBuilder.new(&mem.heap)\n    defer sb.free()\n\
-            var space: [16]u8 = [0; 16]\n    var out = io.Buffered.new(&sb, space[0..16])\n\
+            var space: [16]u8 = [0; 16]\n    var out = io.BufferedWriter.new(&sb, space[0..16])\n\
             loop i in 0..5 {\n        io.write_i64(&out, i * 1000)\n        let _ = out.write_str(\",\")\n    }\n\
             if sb.len() != 16 { return 1 }\n    out.flush() catch { return 1 }\n    if sb.as_str() != \"0,1000,2000,3000,4000,\" { return 2 }\n\
-            let a = mem.heap_alloc(203)\n    let b = mem.heap_alloc(203)\n    loop i in 0..203 { a[i] = (i * 31 % 127) as u8 }\n\
+            let a = mem.alloc_bytes(&mem.heap, 203)\n    let b = mem.alloc_bytes(&mem.heap, 203)\n    loop i in 0..203 { a[i] = (i * 31 % 127) as u8 }\n\
             mem.copy_bytes(^b[3], ^a[3], 199)\n    if a[3..202] as str != b[3..202] as str { return 3 }\n\
             b[150] ^= 1\n    if a[3..202] as str == b[3..202] as str || !utf8.is_valid(a[0..203]) { return 4 }\n\
             a[200] = 0xC3\n    if utf8.is_valid(a[0..202]) { return 5 }\n\
             var m = map.StrMap.new[i64](&mem.heap)\n    defer m.free()\n    let _ = m.insert(\"one long key past eight bytes\", 1)\n    let _ = m.insert(\"two\", 2)\n\
             let v = m.get(\"one long key past eight bytes\")\n    if v == null || v != 1 || m.get(\"tw\") != null { return 6 }\n\
-            mem.heap_free(a)\n    mem.heap_free(b)\n    io.println(\"ok\")\n    return 0\n}\n";
+            mem.free_array(&mem.heap, a, 203)\n    mem.free_array(&mem.heap, b, 203)\n    io.println(\"ok\")\n    return 0\n}\n";
     let (code, out) = compile_and_run_snippet("m350", src);
     assert_eq!((code, out.as_str()), (0, "ok\n"));
 }
@@ -25563,7 +25567,7 @@ fn test_m351_processes_and_standard_input_and_output() {
     let echo = "use std.env\nuse std.io\nuse std.mem\nup fn main() {\n    var a = mem.Arena.new(&mem.heap)\n    defer a.destroy()\n\
         let args = env.args(&a)\n    loop i in 1..args.len {\n        io.print(\"[\")\n        io.print(args.ptr[i])\n        io.println(\"]\")\n    }\n}\n";
     let reader = "use std.io\nuse std.mem\nup fn main() -> i64 {\n    var a = mem.Arena.new(&mem.heap)\n    defer a.destroy()\n\
-        var space: [64]u8 = [0; 64]\n    var out = io.Buffered.new(&io.stdout, space[0..64])\n    defer { _ = out.flush() }\n\
+        var space: [64]u8 = [0; 64]\n    var out = io.BufferedWriter.new(&io.stdout, space[0..64])\n    defer { _ = out.flush() }\n\
         let line = io.read_line(&a)\n    if line == null { return 1 }\n    let _ = out.write_str(\"[\")\n    let _ = out.write_str(line)\n    let _ = out.write_str(\"]\")\n\
         let five = io.read_exact(5, &a)\n    if five == null { return 2 }\n    let _ = out.write_some(five)\n\
         let rest = io.read_all(&a)\n    let _ = out.write_str(\"|\")\n    let _ = out.write_some(rest)\n\
@@ -25606,14 +25610,14 @@ fn test_m351_processes_and_standard_input_and_output() {
 }
 #[test]
 fn test_m352_local_time_and_time_zones() {
-    let src = "use std.date\nuse std.io\nuse kit.time.zone\n\
+    let src = "use std.date\nuse std.io\nuse std.zone\n\
         fn at(y: i64, mo: i64, d: i64, h: i64, mi: i64) -> date.DateTime {\n    return date.DateTime { year: y, month: mo, day: d, hour: h, minute: mi, second: 0, millis: 0 }\n}\n\
         up fn main() -> i64 {\n    let tokyo = zone.named(\"Tokyo Standard Time\")\n    if tokyo == null { return 1 }\n    var t = tokyo\n\
-            let l = t.to_local(at(2024, 12, 31, 20, 0)) catch { return 2 }\n    if l.time != at(2025, 1, 1, 5, 0) || l.offset_minutes != 540 || l.daylight { return 3 }\n\
+            let l = t.to_local(at(2024, 12, 31, 20, 0))\n    if l.time != at(2025, 1, 1, 5, 0) || l.offset_minutes != 540 || l.daylight { return 3 }\n\
             let ny = zone.named(\"Eastern Standard Time\")\n    if ny == null { return 4 }\n    var e = ny\n\
-            let r = e.from_local(at(2024, 11, 3, 1, 15)) catch { return 5 }\n\
+            let r = e.from_local(at(2024, 11, 3, 1, 15))\n\
             match r {\n        zone.Reading.Twice(b) => { if b.earlier != at(2024, 11, 3, 5, 15) || b.later != at(2024, 11, 3, 6, 15) { return 6 } }\n        _ => { return 7 }\n    }\n\
-            let gap = e.from_local(at(2024, 3, 10, 2, 15)) catch { return 8 }\n\
+            let gap = e.from_local(at(2024, 3, 10, 2, 15))\n\
             match gap {\n        zone.Reading.Never(_) => {}\n        _ => { return 9 }\n    }\n\
             io.println(\"ok\")\n    return 0\n}\n";
     let (code, out) = compile_and_run_snippet("m352", src);
@@ -26084,7 +26088,7 @@ fn test_bug355_a_stack_names_the_line_of_code_after_a_check() {
         format!(
             "use std.io\nuse std.mem\n\nfn shallow(x: u8) -> i64 {{\n    panic(\"stopped\")\n}}\n\n\
              fn deep(x: u8) -> i64 {{\n    var s: i64 = 0\n    loop i in 0..3 {{ s += i }}\n    if x == 7 {{ panic(\"stopped\") }}\n    return s\n}}\n\n\
-             fn main() {{\n    let p = mem.heap_alloc(8)\n    p[0] = 7\n    io.println(\"a\")\n    let v = {callee}(p[0])\n    io.println(\"b\")\n}}\n"
+             fn main() {{\n    let p = mem.alloc_bytes(&mem.heap, 8)\n    p[0] = 7\n    io.println(\"a\")\n    let v = {callee}(p[0])\n    io.println(\"b\")\n}}\n"
         )
     };
     for (callee, inside) in [("shallow", 5), ("deep", 11)] {
@@ -26591,18 +26595,18 @@ fn main() {
     fmt.println("fill: {} {} {} {} {:x} {:x}", total, wsum, ssum, one[0], three[0], three[2])
 
     let n: i64 = 1000
-    let recs = mem.heap_alloc((n * sizeof(Rec)) as u64) as ^Rec
-    let nests = mem.heap_alloc((n * sizeof(Nest)) as u64) as ^Nest
+    let recs = mem.alloc_array[Rec](&mem.heap, n)
+    let nests = mem.alloc_array[Nest](&mem.heap, n)
     loop i in 0..n {
         recs[i] = Rec { id: i, a: [i; 14], tag: (i % 200) as u8 }
         nests[i] = Nest { head: i, pos: Small { x: 1, y: (i % 50) as i32, z: 3 }, pad: [0; 10], tail: 2 }
     }
     fmt.println("loops: {} {} {} {}", sum_ids(recs[0..n]), sum_whole(recs[0..n]), sum_nested(nests[0..n]), write_part(nests[0..n]))
     let m: i64 = 100000
-    let ua = mem.heap_alloc((m * 8) as u64) as ^u64
-    let ub = mem.heap_alloc((m * 8) as u64) as ^u64
-    let sa = mem.heap_alloc((m * 8) as u64) as ^i64
-    let sb = mem.heap_alloc((m * 8) as u64) as ^i64
+    let ua = mem.alloc_array[u64](&mem.heap, m)
+    let ub = mem.alloc_array[u64](&mem.heap, m)
+    let sa = mem.alloc_array[i64](&mem.heap, m)
+    let sb = mem.alloc_array[i64](&mem.heap, m)
     var seed: u64 = 88172645463325252
     loop i in 0..m {
         seed = seed *% 6364136223846793005 +% 1442695040888963407
@@ -26756,7 +26760,7 @@ fn test_bug344_a_cached_pass_goes_by_the_files_and_variables_the_test_read() {
     fs::write(dir.join("data.txt"), "one").unwrap();
     fs::write(
         dir.join("main.str"),
-        "use std.fs\nuse std.env\nuse std.mem\n\ntest \"reads a file\" {\n    var arena = mem.Arena.pages(4096)\n    defer arena.destroy()\n    let text = fs.read_file(\"data.txt\", &arena) catch { \"\" }\n    assert(text.len > 0)\n}\n\ntest \"reads a variable\" {\n    var arena = mem.Arena.pages(4096)\n    defer arena.destroy()\n    let v = env.get(\"BUG344_SETTING\", &arena) catch { null }\n    assert(v == null || v.len < 100)\n}\n\ntest \"writes a file, reads it and takes it away\" {\n    var arena = mem.Arena.pages(4096)\n    defer arena.destroy()\n    let _ = fs.write_file(\"scratch.txt\", \"x\") catch { 0 }\n    let text = fs.read_file(\"scratch.txt\", &arena) catch { \"\" }\n    assert(text.len == 1)\n    try fs.delete_file(\"scratch.txt\")\n}\n\ntest \"reads nothing\" {\n    assert(1 == 1)\n}\n\nfn main() {}\n",
+        "use std.fs\nuse std.env\nuse std.mem\n\ntest \"reads a file\" {\n    var arena = mem.Arena.pages(4096)\n    defer arena.destroy()\n    let text = fs.read_file(\"data.txt\", &arena) catch { \"\" }\n    assert(text.len > 0)\n}\n\ntest \"reads a variable\" {\n    var arena = mem.Arena.pages(4096)\n    defer arena.destroy()\n    let v = env.get(\"BUG344_SETTING\", &arena) catch { null }\n    assert(v == null || v.len < 100)\n}\n\ntest \"writes a file, reads it and takes it away\" {\n    var arena = mem.Arena.pages(4096)\n    defer arena.destroy()\n    let _ = fs.write_file(\"scratch.txt\", \"x\") catch { 0 }\n    let text = fs.read_file(\"scratch.txt\", &arena) catch { \"\" }\n    assert(text.len == 1)\n    try fs.remove_file(\"scratch.txt\")\n}\n\ntest \"reads nothing\" {\n    assert(1 == 1)\n}\n\nfn main() {}\n",
     )
     .unwrap();
     let run = |setting: Option<&str>| -> String {
@@ -26823,7 +26827,7 @@ test "made and taken away" {
     assert(fs.exists("deep/er"))
     var arena = mem.Arena.pages(4096)
     defer arena.destroy()
-    try fs.remove_dir_all("deep", &arena)
+    try fs.rmdir_all("deep", &arena)
 }
 
 test "gone to another folder" {
@@ -30593,7 +30597,7 @@ fn test_bug618_a_debug_build_checks_the_alignment_a_block_goes_back_with() {
 
 #[test]
 fn test_bug623_what_is_not_there_or_cannot_be_held_stops_the_program_and_says_so() {
-    let source = "use std.cli\nuse std.fmt\nuse std.mem\nuse std.reflect\nuse std.str\n\nfn main() {\n    let none: [1]str = [\"x\"]\n    var p = cli.parse_env(&mem.heap, none[..]) catch { return }\n    match p.positional_count() {\n        0 => { fmt.println(\"{}\", p.positional(0)) }\n        1 => { fmt.println(\"{}\", str.repeat(\"abcd\", 4611686018427387905, &mem.heap).len) }\n        2 => {\n            var n: i64 = 5\n            let one: [1]reflect.Any = [fmt.any(&n)]\n            fmt.println_args(\"{:99999999999999999999}\", one[..])\n        }\n        _ => { fmt.println(\"{} {}\", p.positional(2), str.repeat(\"\", 9223372036854775807, &mem.heap).len) }\n    }\n}\n";
+    let source = "use std.cli\nuse std.fmt\nuse std.mem\nuse std.reflect\nuse std.str\n\nfn main() {\n    let none: [1]str = [\"x\"]\n    var p = cli.parse_env(none[..], &mem.heap) catch { return }\n    match p.positional_count() {\n        0 => { fmt.println(\"{}\", p.positional(0)) }\n        1 => { fmt.println(\"{}\", str.repeat(\"abcd\", 4611686018427387905, &mem.heap).len) }\n        2 => {\n            var n: i64 = 5\n            var one = [fmt.in_told(fmt.of_int(&n))]\n            let f = \"{:99999999999999999999}\"\n            fmt.println(f, one[..])\n        }\n        _ => { fmt.println(\"{} {}\", p.positional(2), str.repeat(\"\", 9223372036854775807, &mem.heap).len) }\n    }\n}\n";
     let dir = std::env::temp_dir().join(format!("strata_bug623_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
@@ -30671,4 +30675,212 @@ fn test_bug629_an_assert_of_two_literals_shows_neither_again() {
     assert!(code != 0 && all.contains("assert(\"é\" == \"b\") failed") && !all.contains("    \"b\":"), "{all}");
     assert!(all.contains("s: \"é\""), "{all}");
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_m458_what_no_place_says_is_an_error() {
+    // Kept in Rust: programs that must not build, and hints.
+    let head = "use std.mem\nuse std.vec\ntype Box[T] = { v: T }\ntype Bag[T] = { v: T }\nfn zero[T]() -> T { return 0 as T }\n";
+    for (body, says) in [
+        ("let v = vec.Vec.new(&mem.heap)\n    let _ = v", "could not infer type parameter 'T' for generic function 'Vec.new'"),
+        ("let x: ?i64 = zero()\n    let _ = x", "could not infer type parameter 'T'"),
+        ("let b = Box { v: 4 }\n    let _ = b", "nothing here says which `Box[T]` this is"),
+        ("let b: Bag[i64] = Box { v: 4 }\n    let _ = b", "nothing here says which `Box[T]` this is"),
+        ("let b: Bag[i64] = vec.Vec.new(&mem.heap)\n    let _ = b", "expected Bag[i64], found Vec[i64]"),
+        ("let b: Box[u8] = Box { v: \"x\" }\n    let _ = b", "field 'v' expects u8, found str"),
+    ] {
+        let err = check_snippet_error("m458", &format!("{head}fn main() {{\n    {body}\n}}\n"));
+        assert!(err.contains(says), "{body}: {err}");
+    }
+    let program = |value: &str| format!("{head}fn main() {{\n    let {value}\n}}\n");
+    for (was, is) in [
+        ("v: vec.Vec[i64] = vec.Vec.new[i64](&mem.heap)", "v: vec.Vec[i64] = vec.Vec.new(&mem.heap)"),
+        ("b: Box[Box[u8]] = Box[Box[u8]] { v: Box { v: 1 } }", "b: Box[Box[u8]] = Box { v: Box { v: 1 } }"),
+        ("x: f32 = zero[f32]()", "x: f32 = zero()"),
+    ] {
+        assert_eq!(with_the_fix(&program(was), "redundant_types", 0), program(is));
+    }
+    for needed in ["v = vec.Vec.new[i64](&mem.heap)", "x: ?f32 = zero[f32]()", "b = Box[u8] { v: 1 }", "y: i64 = zero[u8]() as i64", "v = mem.view(mem.alloc_array[u8](&mem.heap, 4), 4)"] {
+        let hints = strata::lint::lint_source(Path::new("t.str"), &program(needed)).unwrap();
+        assert!(hints.iter().all(|h| h.code != "redundant_types"), "{needed}");
+    }
+}
+
+#[test]
+fn test_m459_a_function_without_a_way_out_and_a_name_in_one_nothing_uses() {
+    // Kept in Rust: programs that must not build.
+    for (source, says) in [
+        ("type P = { a: i64 }\nfn P.size(p: *P) -> i64 { return p.size() }\nfn main() {}\n", "`P.size` never ends: every way through it comes to this call, which is of `P.size` itself"),
+        ("type Sq = { a: f64 }\nfn area[T](a: *T) -> f64 { return a.area() }\nfn main() {\n    let s = Sq { a: 1.0 }\n    let _ = area(&s)\n}\n", "`area` never ends"),
+        ("fn f(n: i64) -> i64 {\n    let a = if n > 1 { f(n - 1) } else { f(n + 1) }\n    return a\n}\nfn main() { let _ = f(3) }\n", "`f` never ends"),
+        ("fn unused[T](a: T) -> T { return nothere(a) }\nfn main() {}\n", "undefined symbol 'nothere'"),
+        ("use std.vec\nfn unused[T, N: i64](a: T) -> i64 {\n    let v: vec.Vecc[T] = a\n    return N\n}\nfn main() {}\n", "'Vecc' not found in module 'std.vec'"),
+        ("fn unused[T](a: T) -> i64 { return later(a) }\nfn later[T](a: T) -> i64 { return 1 }\nfn main() {}\n", "cannot reference 'later' before its declaration"),
+    ] {
+        let err = check_snippet_error("m459", source);
+        assert!(err.contains(says), "{says}: {err}");
+    }
+    // A way out, or what may be one: a test, a loop that may not turn, a failure passed on, the program's end.
+    let source = "extern \"kernel32.dll\" fn ExitProcess(code: u32)\ntype Sq = { a: i64 }\nfn Sq.area(s: *Sq) -> i64 { return s.a }\nfn area[T](a: *T) -> i64 { return a.area() }\nfn down(n: i64) -> i64 { return if n < 1 { 0 } else { down(n - 1) + 1 } }\nfn some(n: i64) -> i64 {\n    loop i in 0..n { return some(i) }\n    return 5\n}\nfn may(n: i64) -> i64 ! i64 {\n    if n == 0 { return err(7) }\n    return ok(try may(n - 1))\n}\nfn unused[T, N: i64](a: []T) -> i64 {\n    loop i, x in a { if i == N { return match N { 0 => i, n => n } } }\n    return may(N) catch |e| { return e }\n}\nfn turn(n: i64) {\n    if n == 0 { ExitProcess(3) }\n    turn(n - 1)\n}\nfn main() {\n    let s = Sq { a: 4 }\n    if area(&s) + down(3) + some(2) + (may(2) catch 1) == 4 + 3 + 5 + 1 { turn(9) }\n}\n";
+    assert_eq!(compile_and_run_snippet("m459", source).0, 3);
+}
+
+#[test]
+fn test_m460_what_is_only_for_a_files_tests_is_left_out_where_it_is_not_tested() {
+    // Kept in Rust: which files are refused, and by which command.
+    let dir = locate_test_dir("m460");
+    let put = |lib: &str| tooling_put(&dir.join("lib.str"), lib);
+    tooling_put(&dir.join("m.str"), "use lib\nfn main() -> i64 { return lib.next() + lib.next() }\n");
+    let run = |args: &[&str]| strata_in(&dir, None, args);
+    // A module that is not there, a test that does not check, one whose text has a brace, and what follows right after.
+    let after = "threadlocal var N = 20\ntest fn helper() -> i64 { return \"\" }\nup fn next() -> i64 {\n    N += 1\n    return N\n}\n";
+    for before in ["test use nowhere\n", "test \"a { b\" {\n    let x: str = 5\n    assert(\"}\" == nope)\n}\n", "test \"one\" { helper() }\nbench \"two\" { loop i in 0..3 { nope() } }\n"] {
+        put(&format!("{before}{after}"));
+        let (code, _, err) = run(&["build", "m.str", "-o", "m.exe"]);
+        assert_eq!(code, 0, "{before}: {err}");
+        assert_eq!(Command::new(dir.join("m.exe")).status().unwrap().code(), Some(43));
+        assert_eq!(run(&["check", "m.str"]).0, 0);
+        assert_ne!(run(&["test", "lib.str"]).0, 0, "{before} is wrong where the file is tested");
+    }
+    // One that does not close is told of wherever the file is read.
+    put(&format!("{after}test \"open\" {{\n    assert(1 == 1\n"));
+    let (code, _, err) = run(&["check", "m.str"]);
+    assert!(code != 0 && err.contains("lib.str"), "{err}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_bug786_an_interface_value_where_another_is_wanted_says_what_to_give() {
+    // Kept in Rust: programs that must not build.
+    let head = "type R = interface { fn read(self) -> i64 }\ntype W = interface { fn write(self) -> i64 }\ntype P = { a: i64 }\nfn P.zero() -> P { return P { a: 0 } }\nfn show(r: R) -> i64 { return r.read() }\nfn zero[T]() -> T { return T.zero() }\nfn all(w: W, r: R) -> i64 {\n    return ";
+    for (line, says) in [
+        ("show(&w)", "type 'W' does not implement interface 'R': missing method 'read'"),
+        ("show(w)", "expected R, found W; an interface is made of an address"),
+        ("zero[P]().a", "through a type parameter only a choice has functions, and `T` is `P` here"),
+    ] {
+        let msg = check_snippet_error("bug786", &format!("{head}{line}\n}}\nfn main() {{}}\n"));
+        assert!(msg.contains(says), "{line}: {msg}");
+    }
+}
+
+#[test]
+fn test_a_choice_or_null_given_back_is_in_registers_and_known_past_its_match() {
+    // What `parse` gives, whether it gave one and which, is settled where it is made: neither is kept in the frame,
+    // and the loop has no question to ask of the kind again, so its letters are weighed side by side.
+    let dir = locate_test_dir("small_choice_or_null");
+    let main = "type Kind = | Red | Green | Blue | Grey\n\nfn parse(c: u8) -> ?Kind {\n    if c == 114 { return Kind.Red }\n    if c == 103 { return Kind.Green }\n    if c == 98 { return Kind.Blue }\n    if c == 121 { return Kind.Grey }\n    return null\n}\n\nfn weigh(k: Kind) -> i64 {\n    return match k {\n        Red => 3,\n        Green => 5,\n        Blue => 7,\n        Grey => 11,\n    }\n}\n\nup fn count(m: []u8) -> i64 {\n    var n = 0\n    loop c in m {\n        let k = parse(c)\n        if k != null { n += weigh(k) }\n    }\n    return n\n}\n\nup fn main() -> i64 {\n    return count(^\"rgbyx rgbyx\"[..])\n}\n";
+    fs::write(dir.join("main.str"), main).unwrap();
+    let (code, ir, stderr) = strata_in(&dir, Some(&repo_root()), &["ir", "main.str"]);
+    assert_eq!(code, 0, "{stderr}");
+    let body = ir.split("fn ").find(|f| f.contains("_count(")).expect("count is there").split("\n}").next().unwrap();
+    assert!(!body.contains("SlotAddr") && body.contains("WideSelect"), "{body}");
+    assert_eq!(compile_and_run_snippet("small_choice_or_null_run", main).0, 52);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_the_fields_of_a_record_nothing_keeps_the_address_of_are_in_registers_in_a_loop() {
+    // `push` writes an item and how many there are, and is given the list where it is full, which not every turn is:
+    // the turn that only adds an item reads nothing from memory. The same of a record of the program's own; but not
+    // of one whose address a function puts by, since anything may write to it from then on.
+    let dir = locate_test_dir("held_fields");
+    let main = "use std.vec\nuse std.mem\n\ntype Tally = { sum: i64, n: i64, top: i64 }\n\ntype Shelf = { at: ?*Tally }\n\nfn Tally.settle(t: *Tally, by: i64) {\n    loop i in 0..by { t.sum -= i }\n    t.top = t.sum\n}\n\nfn Tally.shelve(t: *Tally, s: *Shelf, by: i64) {\n    loop i in 0..by { t.n += 1 }\n    s.at = t\n}\n\nup fn filled(n: i64) -> i64 {\n    var v = vec.Vec.with_capacity[i64](&mem.heap, 4)\n    defer v.free()\n    loop i in 0..n { v.push(i * 3) }\n    var s = 0\n    loop x in v.slice() { s += x }\n    return s + v.len\n}\n\nup fn tallied(n: i64) -> i64 {\n    var t = Tally { sum: 0, n: 0, top: 0 }\n    loop i in 0..n {\n        t.sum += i\n        t.n += 1\n        if t.sum > 100 { t.settle(5) }\n        if t.n == 40 { break }\n    }\n    return t.sum * 10000 + t.n * 100 + t.top\n}\n\nup fn shelved(n: i64) -> i64 {\n    var t = Tally { sum: 0, n: 0, top: 0 }\n    var s = Shelf { at: null }\n    loop i in 0..n {\n        t.sum += i\n        if i == 3 { t.shelve(&s, i) }\n        let k = s.at\n        if k != null { k.sum += 100 }\n        t.top = t.sum\n    }\n    return t.sum + t.n + t.top\n}\n\nup fn main() -> i64 {\n    if filled(1000) != 1499500 { return 1 }\n    if tallied(60) != 5204520 { return 2 }\n    if shelved(10) != 1493 { return 3 }\n    return 0\n}\n";
+    fs::write(dir.join("main.str"), main).unwrap();
+    let (code, ir, stderr) = strata_in(&dir, Some(&repo_root()), &["ir", "main.str"]);
+    assert_eq!(code, 0, "{stderr}");
+    let body = |name: &str| ir.split("fn ").find(|f| f.contains(name)).expect("it is there").split("\n}").next().unwrap().to_string();
+    // The block that writes the item goes back to the head of the loop, and reads nothing.
+    let filled = body("_filled(");
+    let turn = filled.split("  bb").find(|b| b.contains("MulImm") && b.contains("imm: 3") || b.contains("Store") && b.contains("Jump") && !b.contains("Load") && !b.contains("Call"));
+    assert!(turn.is_some(), "{filled}");
+    let turns = |f: &str| f.split("  bb").skip(1).filter(|b| b.contains("Load") && !b.contains("Call")).count();
+    assert!(turns(&body("_tallied(")) < turns(&body("_shelved(")), "{ir}");
+    assert_eq!(compile_and_run_snippet("held_fields_run", main).0, 0);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_a_field_taken_out_of_a_record_points_where_that_field_does() {
+    // What a function gives of a record it was given by value is held to be that field's, not any of the record's
+    // (BUG 791); by way of a `?T` and an `if` too. The one that does lead to the local is refused still.
+    for (name, src) in [("escape_field", "type Info = { n: i64 }\ntype Any = { ptr: *i64, info: *Info }\ntype Wrong = { of: *Info }\nvar one: Info = Info { n: 1 }\nfn value(a: Any) -> Wrong { return Wrong { of: a.info } }\nfn read() -> Wrong {\n    var x: i64 = 3\n    return value(Any { ptr: &x, info: &one })\n}\nup fn main() { let w = read()  assert(w.of.n == 1) }\n"), ("escape_field_optional", "type Any = { ptr: *i64, info: *i64 }\nvar one: i64 = 1\nfn fill(a: Any, on: bool) -> ?Any {\n    if !on { return null }\n    return Any { ptr: a.ptr, info: a.info }\n}\nfn good(on: bool) -> *i64 {\n    var x: i64 = 3\n    let e = fill(Any { ptr: &x, info: &one }, on)\n    if e == null { return &one }\n    let k = if on { e } else { Any { ptr: &x, info: &one } }\n    return k.info\n}\nfn main() { assert(good(true).* == 1) }\n"), ("escape_field_swapped", "type Any = { ptr: *i64, info: *i64 }\ntype Two = { a: Any, n: i64 }\nvar one: i64 = 1\nfn ptr(a: Any) -> *i64 { return a.ptr }\nfn inner(t: Two) -> *i64 { return t.a.ptr }\nfn swap(a: Any) -> Any { return Any { ptr: a.info, info: a.ptr } }\nfn a1() -> *i64 {\n    var x: i64 = 3\n    return swap(Any { ptr: &x, info: &one }).ptr\n}\nfn main() { let w = a1() }\n")] {
+        assert_eq!(compile_and_run_snippet(name, src).0, 0, "{name}");
+    }
+    for (name, src) in [("escape_ptr", "type Any = { ptr: *i64, info: *i64 }\ntype Two = { a: Any, n: i64 }\nvar one: i64 = 1\nfn ptr(a: Any) -> *i64 { return a.ptr }\nfn inner(t: Two) -> *i64 { return t.a.ptr }\nfn swap(a: Any) -> Any { return Any { ptr: a.info, info: a.ptr } }\nfn a1() -> *i64 {\n    var x: i64 = 3\n    return ptr(Any { ptr: &x, info: &one })\n}\nfn main() { let w = a1() }\n"), ("escape_ptr_within", "type Any = { ptr: *i64, info: *i64 }\ntype Two = { a: Any, n: i64 }\nvar one: i64 = 1\nfn ptr(a: Any) -> *i64 { return a.ptr }\nfn inner(t: Two) -> *i64 { return t.a.ptr }\nfn swap(a: Any) -> Any { return Any { ptr: a.info, info: a.ptr } }\nfn a1() -> *i64 {\n    var x: i64 = 3\n    return inner(Two { a: Any { ptr: &x, info: &one }, n: 1 })\n}\nfn main() { let w = a1() }\n"), ("escape_ptr_swapped", "type Any = { ptr: *i64, info: *i64 }\ntype Two = { a: Any, n: i64 }\nvar one: i64 = 1\nfn ptr(a: Any) -> *i64 { return a.ptr }\nfn inner(t: Two) -> *i64 { return t.a.ptr }\nfn swap(a: Any) -> Any { return Any { ptr: a.info, info: a.ptr } }\nfn a1() -> *i64 {\n    var x: i64 = 3\n    return swap(Any { ptr: &x, info: &one }).info\n}\nfn main() { let w = a1() }\n"), ("escape_ptr_optional", "type Any = { ptr: *i64, info: *i64 }\nvar one: i64 = 1\nfn fill(a: Any, on: bool) -> ?Any {\n    if !on { return null }\n    return Any { ptr: a.ptr, info: a.info }\n}\nfn good(on: bool) -> *i64 {\n    var x: i64 = 3\n    let e = fill(Any { ptr: &x, info: &one }, on)\n    if e == null { return &one }\n    let k = if on { e } else { Any { ptr: &x, info: &one } }\n    return k.ptr\n}\nfn main() { assert(good(true).* == 1) }\n")] {
+        let msg = check_snippet_error(name, src);
+        assert!(msg.contains("referencing local variable 'x'"), "{name}: {msg}");
+    }
+}
+
+#[test]
+fn test_empty_brackets_are_a_slice_of_nothing_where_one_is_wanted() {
+    let src = "use std.fmt\ntype A = { items: []i64 = [], n: i64 = 1 }\nlet KEEP: []f32 = []\nfn count(a: []str) -> i64 { return a.len }\nfn main() { var a = A {}  let b: []u8 = []  fmt.println(\"{}\", a.items.len + KEEP.len + count([]) + b.len)  a.items = [] }\n";
+    assert_eq!(compile_and_run_snippet("empty_slice", src).0, 0);
+    let msg = check_snippet_error("empty_of_what", "up fn main() -> i64 {\n    let a = []\n    return 0\n}\n");
+    assert!(msg.contains("no slice is wanted here"), "{msg}");
+}
+
+#[test]
+fn test_only_a_program_that_asks_for_a_records_defaults_holds_them() {
+    // `TypeInfo.start`: 4,000 bytes of a default are in the program that reads them, and in no other.
+    let with = |read: &str| format!("use std.reflect\ntype R = {{ n: i64 = 5, row: [4000]u8 = [7; 4000] }}\nup fn main() -> i64 {{\n    var r = R {{ n: 1 }}\n    let a = reflect.of(&r)\n    {read}\n    return if a.info.fields.len == 2 && r.n == 5 {{ 0 }} else {{ 1 }}\n}}\n");
+    let dir = locate_test_dir("record_defaults");
+    let mut sizes = Vec::new();
+    for (name, read) in [("asks", "a.start()"), ("not", "r.n = 5")] {
+        fs::write(dir.join(format!("{name}.str")), with(read)).unwrap();
+        let (code, _, stderr) = strata_in(&dir, Some(&repo_root()), &["build", &format!("{name}.str"), "-o", &format!("{name}.exe")]);
+        assert_eq!(code, 0, "{stderr}");
+        sizes.push(fs::metadata(dir.join(format!("{name}.exe"))).unwrap().len());
+        assert_eq!(compile_and_run_snippet(&format!("record_defaults_{name}"), &with(read)).0, 0);
+    }
+    assert!(sizes[0] >= sizes[1] + 3584, "{sizes:?}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The listing of one function of a program built as a release is.
+fn listing_of(name: &str, src: &str, function: &str) -> String {
+    let dir = locate_test_dir(name);
+    fs::write(dir.join("main.str"), src).unwrap();
+    let (code, all, stderr) = strata_in(&dir, Some(&repo_root()), &["disasm", "main.str"]);
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(code, 0, "{stderr}");
+    let from = all.find(&format!("{function}>:")).unwrap_or_else(|| panic!("no {function} in\n{all}"));
+    let to = all[from..].find("\n0x").map_or(all.len(), |at| from + at);
+    all[from..to].to_string()
+}
+
+#[test]
+fn test_a_comparison_in_constant_time_leaves_early_for_nothing_it_reads() {
+    let src = "use std.bytes\nuse std.env\nuse std.mem\nup fn main() -> i64 {\n    let a = env.args(&mem.heap)\n    return if bytes.eq_constant_time(^a.ptr[0][..], ^a.ptr[a.len - 1][..]) { 0 } else { 1 }\n}\n";
+    let asm = listing_of("constant_time", src, "eq_constant_time");
+    // What leaves for a byte that differs asks whether two are the same: only the two lengths are asked so. A loop asks which is less.
+    let asks = asm.lines().filter(|l| [" je ", " jne ", " jz ", " jnz "].iter().any(|j| l.contains(j))).count();
+    assert_eq!(asks, 1, "{asm}");
+    assert!(!asm.contains("vpcmpeqb") && !asm.contains("call "), "{asm}");
+}
+
+#[test]
+fn test_narrow_numbers_are_cut_only_where_the_cut_is_read() {
+    let src = "use std.bits\nuse std.env\nuse std.mem\nup fn mixed(x: ^u32, n: i64) -> u32 {\n    var (a, b) = (x[0], x[1])\n    loop i in 0..n {\n        let t = (a ^ b) +% x[i] +% 0x5A827999\n        a = b +% bits.rotr(t, 7)\n        b = t +% (a & b)\n    }\n    return a ^ b\n}\nup fn main() -> i64 {\n    let a = env.args(&mem.heap)\n    var x: [4]u32 = [1, 2, 3, a.len as u32]\n    return if mixed(^x[0], 4) == 0x57AC7F7B { 0 } else { 1 }\n}\n";
+    let asm = listing_of("cuts", src, "mixed");
+    let cuts = asm.lines().filter(|l| { let w: Vec<&str> = l.split_whitespace().collect(); w.iter().position(|w| *w == "mov").is_some_and(|i| w.len() == i + 3 && w[i + 1].trim_end_matches(',') == w[i + 2]) }).count();
+    assert_eq!(cuts, 0, "{asm}");
+    assert!(asm.contains("rorx"), "{asm}");
+}
+
+#[test]
+fn test_numbers_are_made_narrower_a_row_at_a_time() {
+    let mut src = String::from("use std.env\nuse std.mem\n");
+    let mut main = String::new();
+    for (i, (from, to)) in [("u16", "u8"), ("i32", "i8"), ("u32", "u16"), ("u64", "u8"), ("i64", "i16"), ("u64", "u32")].iter().enumerate() {
+        src += &format!("up fn cut{i}(x: *[16]{from}, y: *[16]{to}) {{ y.* = (x.* +% 3) as [16]{to} }}\n");
+        main += &format!("    var x{i}: [16]{from} = [0; 16]\n    var y{i}: [16]{to} = [0; 16]\n    loop k in 0..16 {{ x{i}[k] = ((n +% k) *% 7919 -% 1000) as {from} }}\n    cut{i}(&x{i}, &y{i})\n    loop k in 0..16 {{ assert(y{i}[k] == (x{i}[k] +% 3) as {to}) }}\n");
+    }
+    src += &format!("up fn main() -> i64 {{\n    let n = env.args(&mem.heap).len\n{main}    return 0\n}}\n");
+    assert_eq!(compile_and_run_snippet("narrowed_run", &src).0, 0);
+    for i in 0..6 {
+        let asm = listing_of(&format!("narrowed{i}"), &src, &format!("cut{i}"));
+        assert!(asm.contains("vpack") || asm.contains("vshufps"), "{asm}");
+        assert!(asm.lines().count() < 60, "{asm}");
+    }
 }

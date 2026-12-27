@@ -1,89 +1,78 @@
-//! Native Windows Console & ANSI/VT100 TUI helpers built on kernel32.dll.
+//! The console: its size and title, text in colour, the cursor, and keys as they are pressed.
+//!
+//! What changes how a console looks is written as text (escape sequences), to any `io.Writer`, so it goes where the
+//! program's output goes, in its order, through a buffer too. A console takes them once `enable_escapes` was called;
+//! a file or another program gets them as they are, so a program asks `wants_color` first:
+//!
+//! ```
+//! let plain = !term.wants_color()
+//! term.write_styled(&io.stdout, if plain { term.Style {} } else { term.Style { fg: term.Color.Green } }, "ok")
+//! ```
 
 use std.io
 use std.mem
 use std.utf8
+use std.win32
+test use std.fmt
+test use std.testing
 
-extern "kernel32.dll" fn GetStdHandle(n_std_handle: i32) -> ?*u8
-extern "kernel32.dll" fn SetConsoleTextAttribute(h: ?*u8, attrs: u16) -> i32
-extern "kernel32.dll" fn SetConsoleCursorPosition(h: ?*u8, coord_packed: u32) -> i32
 extern "kernel32.dll" fn GetConsoleScreenBufferInfo(h: ?*u8, info: ?*u8) -> i32
-extern "kernel32.dll" fn GetConsoleMode(h: ?*u8, mode: ?*u32) -> i32
 extern "kernel32.dll" fn SetConsoleMode(h: ?*u8, mode: u32) -> i32
 extern "kernel32.dll" fn SetConsoleTitleW(title: ?^u16) -> i32
+extern "kernel32.dll" fn ReadConsoleInputW(h: ?*u8, records: *InputRecord, count: u32, got: *u32) -> i32
 
+let STD_INPUT_HANDLE: i32 = -10
 let STD_OUTPUT_HANDLE: i32 = -11
 let ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004
+let INFINITE: u32 = 0xFFFF_FFFF
+
+// ---- The console itself ----
 
 // Exact 22-byte Windows CONSOLE_SCREEN_BUFFER_INFO layout
 type ConsoleScreenBufferInfo = packed {
-    size_x: i16,
-    size_y: i16,
-    cursor_x: i16,
-    cursor_y: i16,
-    attrs: u16,
-    win_left: i16,
-    win_top: i16,
-    win_right: i16,
-    win_bottom: i16,
-    max_x: i16,
-    max_y: i16,
+    size_x: i16 = 0,
+    size_y: i16 = 0,
+    cursor_x: i16 = 0,
+    cursor_y: i16 = 0,
+    attrs: u16 = 0,
+    win_left: i16 = 0,
+    win_top: i16 = 0,
+    win_right: i16 = 0,
+    win_bottom: i16 = 0,
+    max_x: i16 = 0,
+    max_y: i16 = 0,
 }
 
-up type Color =
-    | Reset = "\x1b[0m"
-    | Red = "\x1b[31m"
-    | Green = "\x1b[32m"
-    | Yellow = "\x1b[33m"
-    | Blue = "\x1b[34m"
-    | Cyan = "\x1b[36m"
-    | White = "\x1b[37m"
-
+/// How many characters the window shows.
 up type Size = {
     cols: i64,
     rows: i64,
 }
 
+/// Whether standard output is a console, and not a file or another program.
 up fn is_tty() -> bool {
-    let h = GetStdHandle(STD_OUTPUT_HANDLE)
     var mode: u32 = 0
-    return GetConsoleMode(h, &mode) != 0
+    return win32.GetConsoleMode(win32.GetStdHandle(STD_OUTPUT_HANDLE), &mode) != 0
 }
 
-up fn enable_vt_mode() -> bool {
-    let h = GetStdHandle(STD_OUTPUT_HANDLE)
+/// Have the console on standard output take escape sequences, which it then does until the program ends: false where
+/// there is none, or it cannot (before Windows 10).
+up fn enable_escapes() -> bool {
+    let h = win32.GetStdHandle(STD_OUTPUT_HANDLE)
     var mode: u32 = 0
-    if GetConsoleMode(h, &mode) == 0 {
-        return false
-    }
-    mode |= ENABLE_VIRTUAL_TERMINAL_PROCESSING
-    return SetConsoleMode(h, mode) != 0
+    if win32.GetConsoleMode(h, &mode) == 0 { return false }
+    return (mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0 || SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0
 }
 
-up fn set_color(c: Color) -> bool {
-    let h = GetStdHandle(STD_OUTPUT_HANDLE)
-    let attr: u16 = match c {
-        Color.Reset => 7
-        Color.Red => 12
-        Color.Green => 10
-        Color.Yellow => 14
-        Color.Blue => 9
-        Color.Cyan => 11
-        Color.White => 15
-    }
-    return SetConsoleTextAttribute(h, attr) != 0
+/// Whether to write colours to standard output: `enable_escapes`, and no variable `NO_COLOR` in the environment, by
+/// which people ask every program for none (no-color.org).
+up fn wants_color() -> bool {
+    let name = ['N' as u16, 'O', '_', 'C', 'O', 'L', 'O', 'R', 0]
+    // The room its text needs, with a 0: 1 for one that is empty, which asks for nothing.
+    return win32.GetEnvironmentVariableW(^name[0], null, 0) <= 1 && enable_escapes()
 }
 
-up fn reset_color() {
-    set_color(Color.Reset)
-}
-
-up fn move_cursor(x: i16, y: i16) -> bool {
-    let h = GetStdHandle(STD_OUTPUT_HANDLE)
-    let packed = ((x as u32) & 0xFFFF) | (((y as u32) & 0xFFFF) << 16)
-    return SetConsoleCursorPosition(h, packed) != 0
-}
-
+/// Give the console's window a title: false if there is none.
 up fn set_title(title: str) -> bool {
     // The title as NUL-terminated UTF-16: a `str` carries no terminator, and is UTF-8.
     let ctitle = utf8.wide_temp(title)
@@ -94,44 +83,347 @@ up fn set_title(title: str) -> bool {
     return SetConsoleTitleW(ctitle) != 0
 }
 
+/// How much text the console shows; 80 by 25 where standard output is none.
 up fn screen_size() -> Size {
-    let h = GetStdHandle(STD_OUTPUT_HANDLE)
-    var info = ConsoleScreenBufferInfo {
-        size_x: 80,
-        size_y: 25,
-        cursor_x: 0,
-        cursor_y: 0,
-        attrs: 7,
-        win_left: 0,
-        win_top: 0,
-        win_right: 79,
-        win_bottom: 24,
-        max_x: 80,
-        max_y: 25,
-    }
-    if GetConsoleScreenBufferInfo(h, (&info) as *u8) == 0 {
+    var info = ConsoleScreenBufferInfo {}
+    if GetConsoleScreenBufferInfo(win32.GetStdHandle(STD_OUTPUT_HANDLE), (&info) as *u8) == 0 {
         return Size { cols: 80, rows: 25 }
     }
-    let cols = ((info.win_right - info.win_left) + 1) as i64
-    let rows = ((info.win_bottom - info.win_top) + 1) as i64
-    return Size { cols: cols, rows: rows }
+    return Size { cols: (info.win_right - info.win_left) as i64 + 1, rows: (info.win_bottom - info.win_top) as i64 + 1 }
 }
 
-up fn print_colored(c: Color, text: str) {
-    set_color(c)
-    io.print(text)
-    reset_color()
+// ---- Text in colour ----
+
+/// The first sixteen are as the console's own settings show them. `Default` is what its text or background has.
+up type Color =
+    | Default
+    | Black
+    | Red
+    | Green
+    | Yellow
+    | Blue
+    | Magenta
+    | Cyan
+    | White
+    | BrightBlack
+    | BrightRed
+    | BrightGreen
+    | BrightYellow
+    | BrightBlue
+    | BrightMagenta
+    | BrightCyan
+    | BrightWhite
+    /// One of the 256: the sixteen, a cube of 6 by 6 by 6 from 16 on, and greys from 232 on.
+    | Index(u8)
+    | Rgb(u8, u8, u8)
+
+/// How text looks. `Style {}` is plain text.
+up type Style = {
+    fg: Color = Color.Default,
+    bg: Color = Color.Default,
+    bold: bool = false,
+    dim: bool = false,
+    italic: bool = false,
+    underline: bool = false,
+    reverse: bool = false,
+}
+
+fn part(w: io.Writer, n: i64) {
+    let _ = w.write_str(";")
+    io.write_i64(w, n)
+}
+
+// `from` is 30 for the text and 40 for what is behind it.
+fn write_color(w: io.Writer, c: Color, from: i64) {
+    match c {
+        Color.Default => {}
+        Color.Index(i) => {
+            part(w, from + 8)
+            part(w, 5)
+            part(w, i as i64)
+        }
+        Color.Rgb(r, g, b) => {
+            part(w, from + 8)
+            part(w, 2)
+            part(w, r as i64)
+            part(w, g as i64)
+            part(w, b as i64)
+        }
+        Color.Black => part(w, from)
+        Color.Red => part(w, from + 1)
+        Color.Green => part(w, from + 2)
+        Color.Yellow => part(w, from + 3)
+        Color.Blue => part(w, from + 4)
+        Color.Magenta => part(w, from + 5)
+        Color.Cyan => part(w, from + 6)
+        Color.White => part(w, from + 7)
+        Color.BrightBlack => part(w, from + 60)
+        Color.BrightRed => part(w, from + 61)
+        Color.BrightGreen => part(w, from + 62)
+        Color.BrightYellow => part(w, from + 63)
+        Color.BrightBlue => part(w, from + 64)
+        Color.BrightMagenta => part(w, from + 65)
+        Color.BrightCyan => part(w, from + 66)
+        Color.BrightWhite => part(w, from + 67)
+    }
+}
+
+/// What is written to `w` after this looks so, whatever it looked like before; `Style {}` ends it.
+up fn write_style(w: io.Writer, s: Style) {
+    let _ = w.write_str("\x1b[0")
+    let marks = [(s.bold, 1), (s.dim, 2), (s.italic, 3), (s.underline, 4), (s.reverse, 7)]
+    loop m in marks[..] { if m.0 { part(w, m.1) } }
+    write_color(w, s.fg, 30)
+    write_color(w, s.bg, 40)
+    let _ = w.write_str("m")
+}
+
+/// `text` in the style `s`, and what comes after plain. In a plain style nothing but the text is written.
+up fn write_styled(w: io.Writer, s: Style, text: str) {
+    let plain = Style {}
+    if s == plain {
+        let _ = w.write_str(text)
+        return
+    }
+    write_style(w, s)
+    let _ = w.write_str(text)
+    let _ = w.write_str("\x1b[0m")
+}
+
+// ---- The cursor and the screen ----
+
+/// The next text goes to column `x` of row `y`, both from 0, the top left.
+up fn move_cursor(w: io.Writer, x: i64, y: i64) {
+    let _ = w.write_str("\x1b[")
+    io.write_i64(w, y + 1)
+    part(w, x + 1)
+    let _ = w.write_str("H")
+}
+
+/// Show the cursor, or hide it. It stays hidden after the program ends if it is not shown again.
+up fn show_cursor(w: io.Writer, shown: bool) {
+    let _ = w.write_str(if shown { "\x1b[?25h" } else { "\x1b[?25l" })
+}
+
+/// An empty screen, with the cursor at its top left.
+up fn clear(w: io.Writer) {
+    let _ = w.write_str("\x1b[2J\x1b[H")
+}
+
+/// An empty row, with the cursor at its start: for a line that says how far something is.
+up fn clear_line(w: io.Writer) {
+    let _ = w.write_str("\r\x1b[2K")
+}
+
+/// Another screen for a program that fills it; with false the one before is back, as it was.
+up fn use_own_screen(w: io.Writer, own: bool) {
+    let _ = w.write_str(if own { "\x1b[?1049h" } else { "\x1b[?1049l" })
+}
+
+// ---- Keys ----
+
+/// Which key it was.
+up type KeyCode =
+    /// A key that writes something, as its code point: what it writes, but the small letter where `ctrl` is held.
+    | Char(u32)
+    | Enter
+    | Tab
+    | Backspace
+    | Escape
+    | Insert
+    | Delete
+    | Home
+    | End
+    | PageUp
+    | PageDown
+    | Up
+    | Down
+    | Left
+    | Right
+    /// F1 is `F(1)`.
+    | F(i64)
+
+/// A key pressed, and what was held. AltGr is no `ctrl` and no `alt`: the character it makes says it.
+up type Key = {
+    code: KeyCode,
+    ctrl: bool = false,
+    alt: bool = false,
+    shift: bool = false,
+}
+
+// Windows' INPUT_RECORD of a key.
+type InputRecord = {
+    kind: u16 = 0,
+    down: i32 = 0,
+    repeat: u16 = 0,
+    vk: u16 = 0,
+    scan: u16 = 0,
+    unit: u16 = 0,
+    held: u32 = 0,
+}
+
+let KEY_EVENT: u16 = 1
+let RIGHT_ALT: u32 = 1
+let LEFT_ALT: u32 = 2
+let RIGHT_CTRL: u32 = 4
+let LEFT_CTRL: u32 = 8
+let SHIFT: u32 = 16
+
+// The first half of a character that comes as two records.
+var high: u32 = 0
+// A key held down may come as one record that counts how often: the rest of those.
+var again: Key = Key { code: KeyCode.Enter }
+var times: i64 = 0
+
+// The key a record is about, or null for a key let go, one that is only held with others, and half a character.
+fn key_of(r: *InputRecord) -> ?Key {
+    let ALT: u16 = 0x12
+    // A character typed as Alt and its number comes as Alt is let go.
+    if r.kind != KEY_EVENT || (r.down == 0 && !(r.vk == ALT && r.unit != 0)) { return null }
+    let held = r.held
+    let alt_gr = (held & RIGHT_ALT) != 0 && (held & LEFT_CTRL) != 0 && r.unit >= 32
+    var key = Key {
+        code: KeyCode.Enter,
+        ctrl: (held & (LEFT_CTRL | RIGHT_CTRL)) != 0 && !alt_gr,
+        alt: (held & (LEFT_ALT | RIGHT_ALT)) != 0 && !alt_gr && r.down != 0,
+        shift: (held & SHIFT) != 0,
+    }
+    let vk = r.vk as i64
+    let named = match vk {
+        0x0D => KeyCode.Enter
+        0x09 => KeyCode.Tab
+        0x08 => KeyCode.Backspace
+        0x1B => KeyCode.Escape
+        0x2D => KeyCode.Insert
+        0x2E => KeyCode.Delete
+        0x24 => KeyCode.Home
+        0x23 => KeyCode.End
+        0x21 => KeyCode.PageUp
+        0x22 => KeyCode.PageDown
+        0x26 => KeyCode.Up
+        0x28 => KeyCode.Down
+        0x25 => KeyCode.Left
+        0x27 => KeyCode.Right
+        _ => if vk >= 0x70 && vk <= 0x87 { KeyCode.F(vk - 0x6F) } else { KeyCode.Char(0) }
+    }
+    key.code = named
+    if named != KeyCode.Char(0) { return key }
+    var c = r.unit as u32
+    if key.ctrl && c < 32 {
+        // Ctrl and a letter write a control character, or nothing with Alt: the key says which letter.
+        if vk >= 'A' && vk <= 'Z' { c = (vk + 32) as u32 } else if vk >= '0' && vk <= '9' { c = vk as u32 }
+    }
+    if c >= 0xD800 && c < 0xDC00 {
+        high = c
+        return null
+    }
+    if c >= 0xDC00 && c < 0xE000 {
+        if high == 0 { return null }
+        c = 0x10000 + ((high - 0xD800) << 10) + (c - 0xDC00)
+    }
+    high = 0
+    if c == 0 { return null }
+    key.code = KeyCode.Char(c)
+    return key
+}
+
+fn next_key(ms: u32) -> ?Key {
+    if times > 0 {
+        times -= 1
+        return again
+    }
+    let h = win32.GetStdHandle(STD_INPUT_HANDLE)
+    var mode: u32 = 0
+    if win32.GetConsoleMode(h, &mode) == 0 { return null }
+    let start = win32.GetTickCount64()
+    loop {
+        // Moves of the mouse and keys let go come too, and are no reason to wait anew.
+        var left = ms
+        if ms != INFINITE {
+            let gone = win32.GetTickCount64() - start
+            left = if gone < ms as u64 { ms - gone as u32 } else { 0 }
+        }
+        if win32.WaitForSingleObject(h, left) != 0 { return null }
+        var r = InputRecord {}
+        var got: u32 = 0
+        if ReadConsoleInputW(h, &r, 1, &got) == 0 { return null }
+        let key = key_of(&r)
+        if key != null {
+            again = key
+            times = r.repeat as i64 - 1
+            return key
+        }
+    }
+}
+
+/// The next key pressed, waited for at most `limit_ms` milliseconds, and 0 only looks: null where none came, and where
+/// standard input is no console. It is not shown, and needs no Enter after it. Ctrl+C still ends the program. For one
+/// thread at a time.
+up fn read_key_within(limit_ms: i64) -> ?Key {
+    return next_key(if limit_ms < 0 { 0 } else if limit_ms >= INFINITE as i64 { INFINITE - 1 } else { limit_ms as u32 })
+}
+
+/// `read_key_within`, for as long as it takes: null only where standard input is no console.
+up fn read_key() -> ?Key {
+    return next_key(INFINITE)
 }
 
 // =================================================================================
 // Tests
 // =================================================================================
 
-test "term console and ansi" {
-    // Run by `strata test`, the output is a pipe: not a console, with the width a pipe is given.
+test "with no console" {
+    // Run by `strata test`, the output is a pipe.
     let sz = screen_size()
-    assert(sz.cols == 80 && !is_tty())
-    // Written to the console, which is not compared.
-    print_colored(Color.Green, "OK")
-    assert(Color.Cyan.text() == "\x1b[36m")
+    assert(sz.cols == 80 && !is_tty() && !wants_color())
+}
+
+test "styles, colours and the cursor are text" {
+    var sb = fmt.StringBuilder.new(&testing.alloc)
+    defer sb.free()
+    write_styled(&sb, Style { fg: Color.Green, bold: true }, "ok")
+    assert(sb.as_str() == "\x1b[0;1;32mok\x1b[0m")
+    sb.clear()
+    write_styled(&sb, Style {}, "plain")
+    write_style(&sb, Style { fg: Color.BrightBlack, bg: Color.BrightWhite, reverse: true })
+    write_style(&sb, Style { fg: Color.Rgb(1, 20, 255), bg: Color.Index(200) })
+    write_style(&sb, Style {})
+    assert(sb.as_str() == "plain\x1b[0;7;90;107m\x1b[0;38;2;1;20;255;48;5;200m\x1b[0m")
+    sb.clear()
+    move_cursor(&sb, 0, 9)
+    assert(sb.as_str() == "\x1b[10;1H")
+}
+
+test fn pressed(vk: i64, unit: i64, held: u32) -> ?Key {
+    var r = InputRecord { kind: KEY_EVENT, down: 1, repeat: 1, vk: vk as u16, scan: 0, unit: unit as u16, held: held }
+    return key_of(&r)
+}
+
+test fn is_key(k: ?Key, want: Key) -> bool {
+    return k != null && k == want
+}
+
+test "a key from what Windows says of it" {
+    assert(sizeof(InputRecord) == 20)
+    assert(is_key(pressed('A', 'a', 0), Key { code: KeyCode.Char('a') }))
+    assert(is_key(pressed('A', 'A', SHIFT), Key { code: KeyCode.Char('A'), shift: true }))
+    assert(is_key(pressed('A', 1, LEFT_CTRL), Key { code: KeyCode.Char('a'), ctrl: true }))
+    assert(is_key(pressed('A', 0, LEFT_CTRL | LEFT_ALT), Key { code: KeyCode.Char('a'), ctrl: true, alt: true }))
+    // The euro sign of a German keyboard, by AltGr.
+    assert(is_key(pressed('E', 0x20AC, LEFT_CTRL | RIGHT_ALT), Key { code: KeyCode.Char(0x20AC) }))
+    assert(is_key(pressed(0x7B, 0, 0), Key { code: KeyCode.F(12) }))
+    assert(is_key(pressed(0x25, 0, RIGHT_CTRL), Key { code: KeyCode.Left, ctrl: true }))
+    assert(is_key(pressed(0x0D, 13, 0), Key { code: KeyCode.Enter }))
+    // Shift alone; and a character beyond 16 bits, in halves.
+    assert(pressed(0x10, 0, SHIFT) == null)
+    assert(pressed(0, 0xD83D, 0) == null)
+    assert(is_key(pressed(0, 0xDE00, 0), Key { code: KeyCode.Char(0x1F600) }))
+    assert(pressed(0, 0xDE00, 0) == null)
+    var up_again = InputRecord { kind: KEY_EVENT, down: 0, repeat: 1, vk: 'A', scan: 0, unit: 'a', held: 0 }
+    assert(key_of(&up_again) == null)
+    up_again.vk = 0x12
+    up_again.unit = 0xE9
+    assert(is_key(key_of(&up_again), Key { code: KeyCode.Char(0xE9) }))
+    // Standard input is no console here, or one where nothing is pressed.
+    assert(read_key_within(0) == null)
 }

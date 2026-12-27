@@ -1,0 +1,139 @@
+//! UUIDs (RFC 9562): a random one, one whose order is that of the time it was made, and the text of 36 characters.
+//!
+//!     let id = uuid.v4()
+//!     let text = id.format(alloc)              // "550e8400-e29b-41d4-a716-446655440000"
+//!     let same = try uuid.parse(text)          // `same == id`
+
+use std.date
+use std.hex
+use std.mem
+use std.rand
+test use std.time
+
+/// Why a text is not read.
+up type UuidErr =
+    /// Not 32 hexadecimal digits in groups of 8, 4, 4, 4 and 12 with a `-` between them.
+    | BadUuid
+
+/// Sixteen bytes; two are the same where `==` says so. `Uuid {}` is the one of all zeros, which stands for none.
+up type Uuid = { bytes: [16]u8 = [0; 16] }
+
+fn marked(bytes: [16]u8, version: u8) -> Uuid {
+    var b = bytes
+    b[6] = (b[6] & 15) | (version << 4)
+    b[8] = (b[8] & 63) | 128
+    return Uuid { bytes: b }
+}
+
+/// A random one, from the system: no two are the same, and nobody can guess the next. 54 ns.
+up fn v4() -> Uuid {
+    var b: [16]u8 = [0; 16]
+    rand.fill_secure(b[..])
+    return marked(b, 4)
+}
+
+/// A random one from `rng`: the same ones on every run, for a test or a game's world made from a seed.
+up fn v4_from(rng: *rand.Rng) -> Uuid {
+    let two = [rng.next_u64(), rng.next_u64()]
+    return marked((&two as *[16]u8).*, 4)
+}
+
+/// One that begins with the time, in thousandths of a second, and is random after it. Later ones are greater, as bytes and as
+/// text, so that a database's index grows at its end; of two made in the same thousandth either may be.
+up fn v7() -> Uuid {
+    var b: [16]u8 = [0; 16]
+    rand.fill_secure(b[6..])
+    let ms = date.now_utc().to_unix_millis()
+    loop i in 0..6 { b[i] = (ms >> (40 - 8 * i)) as u8 }
+    return marked(b, 7)
+}
+
+/// Which kind it says it is: 4 for a random one, 7 for one with the time in it.
+up fn Uuid.version(u: Uuid) -> i64 { return (u.bytes[6] >> 4) as i64 }
+
+/// The text everyone writes, 36 characters in lowercase, in memory of `alloc`. 15 ns.
+up fn Uuid.format(u: Uuid, alloc: mem.Allocator) -> str {
+    var digits: [32]u8 = [0; 32]
+    hex.encode_into(u.bytes[..], digits[..])
+    let (d, out) = (^digits[0], mem.alloc_array[u8](alloc, 36))
+    (^out[0] as *[8]u8).* = (^d[0] as *[8]u8).*
+    (^out[9] as *[4]u8).* = (^d[8] as *[4]u8).*
+    (^out[14] as *[4]u8).* = (^d[12] as *[4]u8).*
+    (^out[19] as *[4]u8).* = (^d[16] as *[4]u8).*
+    (^out[24] as *[4]u8).* = (^d[20] as *[4]u8).*
+    (^out[28] as *[8]u8).* = (^d[24] as *[8]u8).*
+    out[8] = '-'
+    out[13] = '-'
+    out[18] = '-'
+    out[23] = '-'
+    return out[0..36] as str
+}
+
+/// The one that `text` is, its digits in either case. 19 ns.
+up fn parse(text: str) -> Uuid ! UuidErr {
+    if text.len != 36 || text[8] != '-' || text[13] != '-' || text[18] != '-' || text[23] != '-' { return err(UuidErr.BadUuid) }
+    var digits: [32]u8 = [0; 32]
+    let (d, s) = (^digits[0], text.ptr)
+    (^d[0] as *[8]u8).* = (^s[0] as *[8]u8).*
+    (^d[8] as *[4]u8).* = (^s[9] as *[4]u8).*
+    (^d[12] as *[4]u8).* = (^s[14] as *[4]u8).*
+    (^d[16] as *[4]u8).* = (^s[19] as *[4]u8).*
+    (^d[20] as *[4]u8).* = (^s[24] as *[4]u8).*
+    (^d[24] as *[8]u8).* = (^s[28] as *[8]u8).*
+    var u = Uuid {}
+    _ = hex.decode_into(digits[..] as str, u.bytes[..]) catch { return err(UuidErr.BadUuid) }
+    return ok(u)
+}
+
+// ---------------------------------------------------------------------------
+
+test fn refused(s: str) {
+    _ = parse(s) catch { return }
+    panic("it was taken")
+}
+
+test "text and back" {
+    var room: [4096]u8 = [0; 4096]
+    var a = mem.FixedArena.new(room[..])
+    var rng = rand.Rng.new(123456789)
+    loop _ in 0..1000 {
+        a.reset()
+        let u = v4_from(&rng)
+        let s = u.format(&a)
+        assert(u.version() == 4 && s[14] == '4' && (s[19] == '8' || s[19] == '9' || s[19] == 'a' || s[19] == 'b'))
+        assert((parse(s) catch { panic("it is right") }) == u)
+    }
+    let known = parse("550E8400-E29B-41D4-A716-446655440000") catch { panic("it is right") }
+    assert(known.format(&a) == "550e8400-e29b-41d4-a716-446655440000" && known.version() == 4)
+    assert((Uuid {}).format(&a) == "00000000-0000-0000-0000-000000000000")
+}
+
+test "what is none" {
+    refused("")
+    refused("550e8400e29b41d4a716446655440000")
+    refused("550e8400-e29b-41d4-a716-44665544000")
+    refused("550e8400-e29b-41d4-a716-4466554400000")
+    refused("550e8400-e29b-41d4-a716-44665544000g")
+    refused("550e8400-e29b-41d4-a716-4466554-0000")
+    refused("550e8400ee29b-41d4-a716-446655440000")
+}
+
+test "those with the time in them come in its order" {
+    var room: [4096]u8 = [0; 4096]
+    var a = mem.FixedArena.new(room[..])
+    assert(v4() != v4())
+    var last = v7()
+    loop _ in 0..3 {
+        time.sleep_ms(2)
+        let u = v7()
+        assert(u.version() == 7 && (u.bytes[8] >> 6) == 2)
+        loop i in 0..6 {
+            if u.bytes[i] != last.bytes[i] {
+                assert(u.bytes[i] > last.bytes[i])
+                break
+            }
+            assert(i < 5)
+        }
+        last = u
+    }
+}

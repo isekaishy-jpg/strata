@@ -1,0 +1,252 @@
+//! Bytes as text of 64 letters, four letters for three bytes, and back (RFC 4648).
+//!
+//!     let text = base64.encode(data, alloc)
+//!     let back = try base64.decode(text, alloc)
+//!
+//! `encode` fills the last four up with `=`, and `decode` wants them filled up. For a URL or a file's name there are
+//! `encode_url`, whose last two letters are `-` and `_` and which writes no `=`, and `decode_url`, which takes it with or
+//! without. A text is refused that no `encode` would have written: a letter of the other alphabet, a line's end, bits set
+//! after the last byte.
+
+use std.bits
+use std.cmp
+use std.math
+use std.mem
+test use std.testing
+
+/// Why a text is not read, or room is refused.
+up type Base64Err =
+    /// Not a whole number of fours, or a letter by itself at the end.
+    | BadLength
+    /// Something that is not of the alphabet, an `=` in the wrong place among them.
+    | NotALetter
+    /// Bits set after the last byte, which no text of whole bytes has.
+    | ExtraBits
+
+let LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+let URL_LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+fn values(letters: str) -> [256]u8 {
+    var v: [256]u8 = [255; 256]
+    loop i in 0..64 { v[letters[i] as i64] = i as u8 }
+    return v
+}
+
+// What each byte counts as in either alphabet, or 255.
+let VALUES: [256]u8 = values(LETTERS)
+let URL_VALUES: [256]u8 = values(URL_LETTERS)
+
+type Row = [32]u8
+type Eights = [4]u64
+
+// Bytes `at` to `at + 6` as a number, the first the highest, with two after them that are cut away.
+fn six(data: ^u8, at: i64) -> u64 { return bits.swap_bytes((^data[at] as *u64).*) >> 16 }
+
+// Six bytes of each number as eight sixes, a byte each, the first the lowest.
+fn spread(x: Eights) -> Eights {
+    let a = (x >> 24) | ((x & 0xFF_FFFF) << 32)
+    let b = ((a >> 12) & 0xFFF_0000_0FFF) | ((a & 0xFFF_0000_0FFF) << 16)
+    return ((b >> 6) & 0x3F_003F_003F_003F) | ((b & 0x3F_003F_003F_003F) << 8)
+}
+
+// The other way.
+fn gather(x: Eights) -> Eights {
+    let b = ((x & 0x3F_003F_003F_003F) << 6) | ((x >> 8) & 0x3F_003F_003F_003F)
+    let a = ((b & 0xFFF_0000_0FFF) << 12) | ((b >> 16) & 0xFFF_0000_0FFF)
+    return ((a & 0xFF_FFFF) << 24) | (a >> 32)
+}
+
+fn write(data: []u8, out: []u8, url: bool) {
+    let letters = if url { URL_LETTERS } else { LETTERS }
+    let (last, last_but_one) = (letters[63], letters[62])
+    var i: i64 = 0
+    var o: i64 = 0
+    loop i + 26 <= data.len {
+        let d = ^data.ptr[i]
+        let sixes = spread([six(d, 0), six(d, 6), six(d, 12), six(d, 18)])
+        let v = (&sixes as *Row).*
+        let add = math.select(cmp.lt(v, 26), 'A' as u8, math.select(cmp.lt(v, 52), 'a' - 26, 252 as u8))
+        let ends = math.select(cmp.eq(v, 62), last_but_one, last)
+        (^out.ptr[o] as *Row).* = math.select(cmp.lt(v, 62), v +% add, ends)
+        i += 24
+        o += 32
+    }
+    loop i + 3 <= data.len {
+        let x = ((data[i] as i64) << 16) | ((data[i + 1] as i64) << 8) | (data[i + 2] as i64)
+        out[o] = letters[x >> 18]
+        out[o + 1] = letters[(x >> 12) & 63]
+        out[o + 2] = letters[(x >> 6) & 63]
+        out[o + 3] = letters[x & 63]
+        i += 3
+        o += 4
+    }
+    let left = data.len - i
+    if left == 0 { return }
+    let x = ((data[i] as i64) << 16) | (if left == 2 { (data[i + 1] as i64) << 8 } else { 0 })
+    out[o] = letters[x >> 18]
+    out[o + 1] = letters[(x >> 12) & 63]
+    if left == 2 { out[o + 2] = letters[(x >> 6) & 63] }
+    if url { return }
+    if left == 1 { out[o + 2] = '=' }
+    out[o + 3] = '='
+}
+
+/// `data` as text, in memory of `alloc`. 2.6 GB/s.
+up fn encode(data: []u8, alloc: mem.Allocator) -> str {
+    let n = (data.len + 2) / 3 * 4
+    let out = mem.alloc_array[u8](alloc, n)[0..n]
+    write(data, out, false)
+    return out as str
+}
+
+/// `data` as text that may stand in a URL, in memory of `alloc`.
+up fn encode_url(data: []u8, alloc: mem.Allocator) -> str {
+    let n = (data.len * 4 + 2) / 3
+    let out = mem.alloc_array[u8](alloc, n)[0..n]
+    write(data, out, true)
+    return out as str
+}
+
+// Read `from`, which has no `=`, to `out`, which has just room for it.
+fn read(from: []u8, out: []u8, url: bool) -> ?Base64Err {
+    let values = if url { URL_VALUES } else { VALUES }
+    let (last, last_but_one) = if url { ('_', '-') } else { ('/', '+') }
+    var i: i64 = 0
+    var o: i64 = 0
+    var wrong: Row = [0; 32]
+    // Eight bytes are written for six, so that the last are left to the loop after.
+    loop i + 32 <= from.len && o + 26 <= out.len {
+        let c = (^from.ptr[i] as *Row).*
+        let (upper, lower, number) = (c -% 'A', c -% 'a', c -% '0')
+        let ends = math.select(cmp.eq(c, last_but_one), 62 as u8, math.select(cmp.eq(c, last), 63 as u8, 255 as u8))
+        let numbers = math.select(cmp.lt(number, 10), number +% 52, ends)
+        let v = math.select(cmp.lt(upper, 26), upper, math.select(cmp.lt(lower, 26), lower +% 26, numbers))
+        wrong = wrong | v
+        let sixes = gather((&v as *Eights).*)
+        loop k in 0..4 { (^out.ptr[o + 6 * k] as *u64).* = bits.swap_bytes(sixes[k] << 16) }
+        i += 32
+        o += 24
+    }
+    var bad: u8 = 0
+    loop w in wrong[..] { bad = bad | w }
+    loop i + 4 <= from.len {
+        let (a, b, c, d) = (values[from[i] as i64], values[from[i + 1] as i64], values[from[i + 2] as i64], values[from[i + 3] as i64])
+        bad = bad | a | b | c | d
+        let x = ((a as u64) << 18) | ((b as u64) << 12) | ((c as u64) << 6) | (d as u64)
+        out[o] = (x >> 16) as u8
+        out[o + 1] = (x >> 8) as u8
+        out[o + 2] = x as u8
+        i += 4
+        o += 3
+    }
+    let left = from.len - i
+    var extra: u8 = 0
+    if left != 0 {
+        let (a, b) = (values[from[i] as i64], values[from[i + 1] as i64])
+        let c = if left == 3 { values[from[i + 2] as i64] } else { 0 }
+        bad = bad | a | b | c
+        out[o] = (a << 2) | (b >> 4)
+        if left == 3 { out[o + 1] = (b << 4) | (c >> 2) }
+        extra = if left == 3 { c & 3 } else { b & 15 }
+    }
+    if bad > 63 { return Base64Err.NotALetter }
+    return if extra != 0 { Base64Err.ExtraBits } else { null }
+}
+
+fn read_new(from: []u8, alloc: mem.Allocator, url: bool) -> []u8 ! Base64Err {
+    if (from.len & 3) == 1 { return err(Base64Err.BadLength) }
+    let n = (from.len >> 2) * 3 + math.max((from.len & 3) - 1, 0)
+    let out = mem.alloc_array[u8](alloc, n)[0..n]
+    let e = read(from, out, url)
+    if e != null {
+        mem.free_array(alloc, out.ptr, n)
+        return err(e)
+    }
+    return ok(out)
+}
+
+fn without_filling(text: str) -> []u8 {
+    let from = ^text[..]
+    if from.len == 0 || from[from.len - 1] != '=' { return from }
+    return from[0..from.len - if from[from.len - 2] == '=' { 2 } else { 1 }]
+}
+
+/// The bytes `text` stands for, in memory of `alloc`. 4.1 GB/s.
+up fn decode(text: str, alloc: mem.Allocator) -> []u8 ! Base64Err {
+    if (text.len & 3) != 0 { return err(Base64Err.BadLength) }
+    return read_new(without_filling(text), alloc, false)
+}
+
+/// The bytes `text` stands for, written with `-` and `_`, in memory of `alloc`.
+up fn decode_url(text: str, alloc: mem.Allocator) -> []u8 ! Base64Err {
+    return read_new(if (text.len & 3) == 0 { without_filling(text) } else { ^text[..] }, alloc, true)
+}
+
+// ---------------------------------------------------------------------------
+
+test fn fails(text: str, why: Base64Err) {
+    _ = decode(text, &testing.alloc) catch |e| {
+        assert(e == why)
+        return
+    }
+    panic("it was taken")
+}
+
+test "as RFC 4648 has it" {
+    var a = mem.Arena.new(&testing.alloc)
+    defer a.destroy()
+    let pairs = [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foob", "Zm9vYg=="), ("fooba", "Zm9vYmE="), ("foobar", "Zm9vYmFy")]
+    loop p in pairs[..] {
+        assert(encode(^p.0[..], &a) == p.1)
+        assert((decode(p.1, &a) catch { panic("it is right") }) as str == p.0)
+    }
+    assert(encode_url("\xfb\xff\xfe", &a) == "-__-" && encode_url("\xfb\xff", &a) == "-_8" && encode_url("a", &a) == "YQ")
+    assert((decode_url("YQ", &a) catch { panic("") }) as str == "a" && (decode_url("YQ==", &a) catch { panic("") }) as str == "a")
+}
+
+test "every length, there and back, and every wrong letter in every place" {
+    var a = mem.Arena.new(&testing.alloc)
+    defer a.destroy()
+    var all: [400]u8 = [0; 400]
+    loop i in 0..400 { all[i] = ((i * i * 7 + i * 167 + 13) & 255) as u8 }
+    loop n in 0..200 {
+        let data = all[n..2 * n]
+        var plain = mem.alloc_array[u8](&a, 300)[0..300]
+        // By the letter, one six at a time.
+        loop i in 0..(n * 8 + 5) / 6 {
+            var v: i64 = 0
+            loop b in i * 6..i * 6 + 6 { v = v * 2 + if b < n * 8 { ((data[b >> 3] >> (7 - (b & 7) as u8)) & 1) as i64 } else { 0 } }
+            plain[i] = URL_LETTERS[v]
+        }
+        assert(encode_url(data, &a) == plain[0..(n * 8 + 5) / 6] as str)
+        assert((decode_url(encode_url(data, &a), &a) catch { panic("it is right") }) as str == data as str)
+        assert((decode(encode(data, &a), &a) catch { panic("it is right") }) as str == data as str)
+    }
+    var text: [104]u8 = ['A'; 104]
+    loop at in 0..104 {
+        loop c in 0..256 {
+            text[at] = c as u8
+            let fine = VALUES[c] != 255
+            let back = decode(text[..] as str, &a) catch |e| {
+                assert(!fine && e == Base64Err.NotALetter || at == 103 && c == '=')
+                continue
+            }
+            assert(fine && encode(back, &a) == text[..] as str || at == 103 && c == '=' && back.len == 77)
+        }
+        text[at] = 'A'
+        a.reset()
+    }
+}
+
+test "what no encoder writes is refused" {
+    fails("Zg", Base64Err.BadLength)
+    fails("Zg=", Base64Err.BadLength)
+    fails("Z===", Base64Err.NotALetter)
+    fails("=", Base64Err.BadLength)
+    fails("====", Base64Err.NotALetter)
+    fails("Zh==", Base64Err.ExtraBits)
+    fails("Zm9=", Base64Err.ExtraBits)
+    fails("Zg==Zg==", Base64Err.NotALetter)
+    fails("Zm9v\r\nZm", Base64Err.NotALetter)
+    fails("-__-", Base64Err.NotALetter)
+}

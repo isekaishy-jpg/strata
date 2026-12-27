@@ -17,6 +17,8 @@ What is measured (`tests/measure/`):
             processor's wide instructions written by hand and the same loops in the other languages
             (`layouts_plain.*`, x86-64-v3; `_arr` and `_mask` where a language has arithmetic on
             whole arrays). Nanoseconds a particle or a sphere.
+  std       What a program asks of `std` most, sorting, maps, numbers and text, a channel (`library.str`),
+            beside Rust's own library asked for the same. Nanoseconds an item, a KB or a call.
   math      Every function of `std.math` beside the C runtime's (`ucrtbase.dll`), and the other
             languages' own, x86-64-v3. Nanoseconds a call.
   size      The bytes of code in a fixed set of programs, and the milliseconds each takes to build.
@@ -271,6 +273,10 @@ def measure_kernels(strata, runs):
 def measure_layouts(strata, runs):
     return twins(strata, runs, "layouts", [("by hand", "rs", ["-C", "no-vectorize-loops", "-C", "no-vectorize-slp"], "layouts"), ("rust v3", "rs", V3["rs"], "layouts_plain"),
                                            ("c v3", "c", V3["c"], "layouts_plain"), ("zig v3", "zig", V3["zig"], "layouts_plain"), ("python", "py", [], "layouts_plain")])
+
+
+def measure_std(strata, runs):
+    return twins(strata, runs, "library", [("rust", "rs", []), ("rust v3", "rs", V3["rs"])])
 
 
 # std.math: what to call it, the expression over x (and y), C's function, and where the
@@ -723,7 +729,7 @@ def measure_build(strata, runs):
     return table
 
 
-GROUPS = {"kernels": (measure_kernels, 5), "layouts": (measure_layouts, 5), "math": (measure_math, 3), "size": (measure_size, 3), "programs": (measure_programs, 5),
+GROUPS = {"kernels": (measure_kernels, 5), "layouts": (measure_layouts, 5), "std": (measure_std, 5), "math": (measure_math, 3), "size": (measure_size, 3), "programs": (measure_programs, 5),
           "build": (measure_build, 2)}
 
 
@@ -774,6 +780,7 @@ def show(group, table, last):
 TABLE = os.path.join(ROOT, "docs", "benchmarks.md")
 UNITS = {"kernels": "Milliseconds; nanoseconds a call or an item for `call_*`, `*_equal` and `find_1024`.",
          "layouts": "Nanoseconds a particle or a sphere. `by hand` is the processor's wide instructions; the other languages run the same loops, x86-64-v3.",
+         "std": "Nanoseconds: an item for sorts, collections, numbers and lines, a KB of text for `utf8_*`, `split`, `words`, `replace` and `find_text`, a call or a value sent for the rest. Rust's maps are by its default hash, which a stranger cannot foresee.",
          "math": "Nanoseconds a call, the other languages' own functions beside them, x86-64-v3. `ucrtbase` is the C runtime's function of the same name. ~0: written in place as instructions, too small to measure.",
          "size": "Bytes of code (`.text`), and milliseconds to build. The other languages' are optimized builds with nothing kept from the last one but, for Zig, its library's own parts.",
          "programs": "Milliseconds to run, best of five, and bytes of code (`.text`). `camera_bench` and `anim_bench` are other programs after 1.10.0, whose kits were made anew: their rows do not go on from there.",

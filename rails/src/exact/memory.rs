@@ -44,6 +44,7 @@ pub enum Source {
     Global,
     CoTask,
     Virtual,
+    Environment,
 }
 
 impl Source {
@@ -54,6 +55,7 @@ impl Source {
             Source::Global => "GlobalAlloc",
             Source::CoTask => "CoTaskMemAlloc",
             Source::Virtual => "VirtualAlloc",
+            Source::Environment => "GetEnvironmentStringsW",
         }
     }
 
@@ -64,6 +66,7 @@ impl Source {
             Source::Global => "GlobalFree",
             Source::CoTask => "CoTaskMemFree",
             Source::Virtual => "VirtualFree",
+            Source::Environment => "FreeEnvironmentStringsW",
         }
     }
 }

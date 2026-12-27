@@ -143,6 +143,7 @@ pub struct Lexer<'a> {
     /// The number being read follows a `.`: it is a tuple's field, whole digits and no more,
     /// so that `t.0.1` is field 1 of field 0 and not `t.` and the float `0.1`.
     field_index: bool,
+    no_comments: bool,
 }
 
 impl<'a> Lexer<'a> {
@@ -158,6 +159,7 @@ impl<'a> Lexer<'a> {
             file_id,
             file_name: file_name.into(),
             field_index: false,
+            no_comments: false,
         }
     }
 
@@ -182,6 +184,7 @@ impl<'a> Lexer<'a> {
     }
 
     pub fn tokenize(mut self) -> Result<Vec<Token>, Diagnostic> {
+        self.no_comments = true;
         self.tokenize_inner()
     }
 
@@ -218,6 +221,12 @@ impl<'a> Lexer<'a> {
                 }
                 b'/' if self.peek_at(1) == Some(b'/') => {
                     let start = self.pos;
+                    if self.no_comments {
+                        let n = self.src[start..].iter().position(|&c| c == b'\n').unwrap_or(self.src.len() - start);
+                        self.pos += n;
+                        self.col += n;
+                        continue;
+                    }
                     while let Some(c) = self.peek() {
                         if c == b'\n' {
                             break;

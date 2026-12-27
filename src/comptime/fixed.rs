@@ -152,12 +152,12 @@ impl<'a> Workshop<'a> {
 }
 
 /// Work out every value of `program`, in the order they are declared.
-pub fn all(program: &mut TypedProgram) -> Result<(), Diagnostic> {
+pub fn all(program: &mut TypedProgram, but_of: &crate::quick::HashSet<String>) -> Result<(), Diagnostic> {
     let mut inits = Vec::new();
     {
         let worked = RefCell::new(std::mem::take(&mut program.worked));
         let mut shop = Workshop { program, worked: &worked, machine: None };
-        for g in program.globals.iter().filter(|g| g.pending.is_some()) {
+        for g in program.globals.iter().filter(|g| g.pending.as_ref().is_some_and(|p| !but_of.contains(&p.file))) {
             inits.push((g.id, shop.init(g.id)?));
         }
     }

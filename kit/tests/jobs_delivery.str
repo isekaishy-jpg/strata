@@ -155,7 +155,7 @@ test "owner affinity: delivery and owner cleanup only on the owner, never implic
     // suppressed before claim: the owner still runs the cleanup, the body never runs
     var g = Gate {}
     let park = must(r.try_spawn(rtm.Class.Mid, rtm.Desc { run: gate_body, ctx: (&g) as *u8 }))
-    assert(g.entered.wait_ms(3000))
+    assert(g.entered.wait_within(3000))
     var t2 = Track {}
     let task2 = must(r.try_spawn(rtm.Class.Mid, owner_desc(&t2)))
     assert(r.cancel(task2) == rtm.CancelResult.Suppressed)
@@ -237,7 +237,7 @@ type Payload = { drops: *i64, bytes: i64 }
 fn drop_payload(p: ^u8, n: i64) {
     let pl = p as *Payload
     _ = atomic.fetch_add[i64](pl.drops, 1, atomic.Order.AcqRel)
-    mem.destroy[Payload](&testing.alloc, pl)
+    mem.destroy(&testing.alloc, pl)
 }
 
 type Producer = { drops: *i64, track: Track = Track {} }
@@ -254,6 +254,9 @@ fn deliver_count(ctx: *u8, d: *rtm.Delivery) {
     let t = ctx as *Track
     t.delivered += 1
     t.deliver_thread = sync.thread_id()
+    // The clock moves in steps, so that a budget of 1 ns is seen to be spent.
+    let t0 = time.now_ns()
+    loop time.now_ns() == t0 { }
 }
 
 test "pressure on delivery: a full owner queue rejects with ownership kept; pumping frees slots; item and time budgets hold" {
@@ -314,7 +317,7 @@ fn take_latest(ctx: *u8, d: *rtm.Delivery) {
     l.delivered += 1
     let o = d.take() catch { panic("delivery take refused") }
     let p = o.payload
-    if p != null { mem.destroy[Payload](&testing.alloc, p as *Payload); l.taken += 1 }
+    if p != null { mem.destroy(&testing.alloc, p as *Payload); l.taken += 1 }
     _ = d.take() catch |e| { assert(e == rtm.HandleError.Taken); return }
     panic("a second take succeeded")
 }
@@ -329,7 +332,7 @@ test "revision churn: only the newest revision is delivered; stale payloads are 
         // reverse completion order: later revisions are not held, earlier ones wait on a gate
         var g = Gate {}
         let park = must(r.try_spawn(rtm.Class.Low, rtm.Desc { run: gate_body, ctx: (&g) as *u8 }))
-        assert(g.entered.wait_ms(3000))
+        assert(g.entered.wait_within(3000))
         loop k in 0..8 {
             cell += 1
             let cls = if k < 4 { rtm.Class.Low } else { rtm.Class.High }
@@ -358,7 +361,7 @@ test "shutdown with a blocked input: deadline returns unresolved ids and keeps e
     let r = rt_with(&testing.alloc, small())
     var g = Gate {}
     let blocker = must(r.try_spawn(rtm.Class.Mid, rtm.Desc { run: gate_body, ctx: (&g) as *u8 }))
-    assert(g.entered.wait_ms(3000))
+    assert(g.entered.wait_within(3000))
     var t = Track {}
     let dep = [rtm.Dep.OnTask(blocker)]
     var waiters = [rtm.Task {}; 3]
@@ -398,7 +401,7 @@ test "shutdown(CancelPending): queued work is suppressed with one cleanup each, 
     let r = rt_with(&testing.alloc, small())
     var g = Gate {}
     let poller = must(r.try_spawn(rtm.Class.Low, rtm.Desc { run: poll_cancel, ctx: (&g) as *u8 }))
-    assert(g.entered.wait_ms(3000))
+    assert(g.entered.wait_within(3000))
     var t = Track {}
     var q = [rtm.Task {}; 10]
     loop k in 0..10 { q[k] = must(r.try_spawn(rtm.Class.Low, rtm.Desc { run: body, ctx: (&t) as *u8, cleanup: clean })) }
@@ -525,7 +528,7 @@ test "wait_owner_work blocks until a result is published for the owner, and time
     var g = Gate {}
     var t = Track {}
     let park = must(r.try_spawn(rtm.Class.Mid, rtm.Desc { run: gate_body, ctx: (&g) as *u8 }))
-    assert(g.entered.wait_ms(3000))
+    assert(g.entered.wait_within(3000))
     let task = must(r.try_spawn(rtm.Class.Mid, owner_desc(&t)))
     g.open.set()
     assert(r.wait_owner_work(5000) == 1)       // woken by the publication, not the timeout
@@ -541,7 +544,7 @@ test "bug442 wait_owner_work waits under the longest limit there is" {
     var g = Gate {}
     var t = Track {}
     let park = must(r.try_spawn(rtm.Class.Mid, rtm.Desc { run: gate_body, ctx: (&g) as *u8 }))
-    assert(g.entered.wait_ms(3000))
+    assert(g.entered.wait_within(3000))
     let task = must(r.try_spawn(rtm.Class.Mid, owner_desc(&t)))
     g.open.set()
     assert(r.wait_owner_work(0x7FFFFFFFFFFFFFFF) == 1)
@@ -583,14 +586,17 @@ test "50 create/run/drain/destroy cycles with owner delivery, graphs, groups and
 // Two bytes a body hands over, one after the other, and what dropping one adds up.
 var DROPPED: i64 = 0
 
+// The size of every block a body here hands over, however much of it is said to be the payload.
+let BLOCK: i64 = 16
+
 fn note_drop(p: ^u8, bytes: i64) {
     DROPPED += bytes
-    mem.heap_free(p)
+    mem.free_array(&mem.heap, p, BLOCK)
 }
 
 fn hands_two(ctx: *u8, x: *rtm.Exec) -> i64 {
-    x.set_payload(mem.heap_alloc(8), 8, note_drop)
-    let kept = mem.heap_alloc(16)
+    x.set_payload(mem.alloc_bytes(&mem.heap, BLOCK), 8, note_drop)
+    let kept = mem.alloc_bytes(&mem.heap, BLOCK)
     x.set_payload(kept, 16, note_drop)
     // The same one again, of another size: nothing to drop.
     x.set_payload(kept, 1, note_drop)
@@ -610,7 +616,7 @@ test "bug453 a payload another takes the place of is dropped" {
 fn takes_it(ctx: *u8, d: *rtm.Delivery) {
     let o = d.take() catch { return }
     let p = o.payload
-    if p != null { mem.heap_free(p) }
+    if p != null { mem.free_array(&mem.heap, p, BLOCK) }
 }
 
 test "bug454 a payload taken in its delivery is no longer counted against the budget" {

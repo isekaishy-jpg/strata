@@ -1,53 +1,43 @@
 //! A clock that only goes forward, in nanoseconds, a stopwatch, and sleeping to a deadline.
 
+use std.atomic
 use std.win32
 test use std.sync
 test use std.testing
 
-up fn now_ticks() -> i64 {
+fn now_ticks() -> i64 {
     var t: i64 = 0
     win32.QueryPerformanceCounter(&t)
     return t
 }
 
-up fn ticks_per_sec() -> i64 {
+// What Windows says once and for all while it runs; 0 until it is asked.
+var frequency: i64 = 0
+
+fn ask_frequency() -> i64 {
     var f: i64 = 1
     win32.QueryPerformanceFrequency(&f)
+    atomic.store(&frequency, f, atomic.Order.Relaxed)
     return f
 }
 
-// `ticks * unit / freq`, with whole seconds and the remainder scaled separately:
-// multiplying first overflows once the ticks span more than a few days
-// (10.7 days for microseconds at the usual 10 MHz counter).
-fn scale_ticks(ticks: i64, freq: i64, unit: i64) -> i64 {
-    let secs = ticks / freq
-    let rem = ticks % freq
-    return secs * unit + (rem * unit) / freq
-}
-
-up fn elapsed_us(start_ticks: i64, end_ticks: i64) -> i64 {
-    return scale_ticks(end_ticks - start_ticks, ticks_per_sec(), 1000000)
-}
-
-up fn elapsed_ms(start_ticks: i64, end_ticks: i64) -> i64 {
-    return scale_ticks(end_ticks - start_ticks, ticks_per_sec(), 1000)
+fn ticks_per_sec() -> i64 {
+    let f = atomic.load(&frequency, atomic.Order.Relaxed)
+    return if f != 0 { f } else { ask_frequency() }
 }
 
 /// Overflow-safe conversion of QPC ticks to nanoseconds.
-up fn ticks_to_ns(ticks: i64, freq: i64) -> i64 {
+fn ticks_to_ns(ticks: i64, freq: i64) -> i64 {
+    // The counter of nearly every machine, which needs no division.
+    if freq == 10_000_000 { return ticks * 100 }
     let secs = ticks / freq
     let rem = ticks % freq
     return secs * 1000000000 + (rem * 1000000000) / freq
 }
 
-/// Monotonic nanosecond timestamp from Win32 `QueryPerformanceCounter`.
+/// Monotonic nanosecond timestamp from Win32 `QueryPerformanceCounter`. 13 ns.
 up fn now_ns() -> i64 {
     return ticks_to_ns(now_ticks(), ticks_per_sec())
-}
-
-/// Elapsed nanoseconds between two QPC tick readings.
-up fn elapsed_ns(start_ticks: i64, end_ticks: i64) -> i64 {
-    return ticks_to_ns(end_ticks - start_ticks, ticks_per_sec())
 }
 
 /// High-resolution QPC stopwatch caching the counter frequency.
@@ -56,6 +46,7 @@ up type Stopwatch = {
     freq: i64,
 }
 
+/// One that starts now.
 up fn Stopwatch.start() -> Stopwatch {
     return Stopwatch {
         start_ticks: now_ticks(),
@@ -63,22 +54,27 @@ up fn Stopwatch.start() -> Stopwatch {
     }
 }
 
+/// Start again from now.
 up fn Stopwatch.reset(sw: *Stopwatch) {
     sw.start_ticks = now_ticks()
 }
 
+/// How long it has run, in nanoseconds. The clock moves in steps of 100 on most machines.
 up fn Stopwatch.elapsed_ns(sw: *Stopwatch) -> i64 {
     return ticks_to_ns(now_ticks() - sw.start_ticks, sw.freq)
 }
 
+/// How long it has run, in whole microseconds.
 up fn Stopwatch.elapsed_us(sw: *Stopwatch) -> i64 {
     return sw.elapsed_ns() / 1000
 }
 
+/// How long it has run, in whole milliseconds.
 up fn Stopwatch.elapsed_ms(sw: *Stopwatch) -> i64 {
     return sw.elapsed_ns() / 1000000
 }
 
+/// How long it has run, in seconds.
 up fn Stopwatch.elapsed_sec_f64(sw: *Stopwatch) -> f64 {
     let delta = (now_ticks() - sw.start_ticks) as f64
     return delta / (sw.freq as f64)
@@ -94,8 +90,6 @@ up fn Stopwatch.lap_ns(sw: *Stopwatch) -> i64 {
 
 extern "kernel32.dll" fn CreateWaitableTimerExW(attrs: ?*u8, name: ?^u16, flags: u32, access: u32) -> ?*u8
 extern "kernel32.dll" fn SetWaitableTimer(timer: ?*u8, due: ?*i64, period: i32, done: ?*u8, arg: ?*u8, wake: i32) -> i32
-extern "kernel32.dll" fn WaitForSingleObject(handle: ?*u8, ms: u32) -> u32
-extern "kernel32.dll" fn CloseHandle(handle: ?*u8) -> i32
 
 let HIGH_RESOLUTION: u32 = 2
 let TIMER_ACCESS: u32 = 0x1F_0003
@@ -111,7 +105,7 @@ up fn sleep_until(deadline_ns: i64) {
     // 746). `timeBeginPeriod` would make `Sleep` as fine, but for every program on the computer, at a
     // cost in power. It is null where Windows has none so fine (before version 1803).
     let t = CreateWaitableTimerExW(null, null, HIGH_RESOLUTION, TIMER_ACCESS)
-    defer if t != null { let _ = CloseHandle(t) }
+    defer if t != null { let _ = win32.CloseHandle(t) }
     loop {
         let now = now_ns()
         if now >= deadline_ns { return }
@@ -119,7 +113,7 @@ up fn sleep_until(deadline_ns: i64) {
         // In steps of 100 ns, rounded up; below 0 is from now.
         var due: i64 = -(left / 100 + 1)
         if t != null && SetWaitableTimer(t, &due, 0, null, null, 0) != 0 {
-            let _ = WaitForSingleObject(t, FOREVER)
+            let _ = win32.WaitForSingleObject(t, FOREVER)
         } else {
             let ms = left / 1000000 + 1
             win32.Sleep(if ms > 0x7FFF_FFFF { 0x7FFF_FFFF } else { ms as u32 })
@@ -139,13 +133,10 @@ up fn sleep_ns(ns: i64) {
     sleep_until(if ns > most - now { most } else { now + ns })
 }
 
-/// `sleep_ns` in milliseconds. The largest `u32` is for ever.
-up fn sleep_ms(ms: u32) {
-    if ms == FOREVER {
-        win32.Sleep(ms)
-        return
-    }
-    sleep_ns(ms as i64 * 1000000)
+/// `sleep_ns` in milliseconds.
+up fn sleep_ms(ms: i64) {
+    let most: i64 = 0x7FFF_FFFF_FFFF_FFFF
+    sleep_ns(if ms > most / 1_000_000 { most } else { ms * 1_000_000 })
 }
 
 // =================================================================================
@@ -185,26 +176,12 @@ test "time qpc stopwatch" {
     assert(testing.printed() == "time_ok\n")
 }
 
-test "bug74 elapsed us and ms do not overflow" {
-    // Whole seconds of ticks, so the answers do not depend on the counter's frequency.
+test "bug74 a long time in ticks is told right" {
     let f = ticks_per_sec()
     let day = f * 86400
-    testing.outln_i64(elapsed_us(0, day * 11))
-    testing.outln_i64(elapsed_us(day * 3, day * 400))
-    testing.outln_i64(elapsed_us(day * 11, 0))
-    testing.outln_i64(elapsed_ms(5, 5 + day * 3650))
-    testing.outln_i64(elapsed_ms(day * 3650, 0))
-    testing.outln_i64(elapsed_ns(0, day * 11))
-    testing.outln_i64(elapsed_us(7, 7 + f * 2))
-    testing.outln_i64(elapsed_ms(7, 7 + f * 2))
-    testing.outln_i64(elapsed_us(0, 0))
-    // Less than a second is still measured, and a real interval is not negative.
-    let part = elapsed_us(0, f - 1)
-    testing.outln(if part > 990000 && part < 1000000 { "part ok" } else { "part wrong" })
-    let t0 = now_ticks()
-    let t1 = now_ticks()
-    testing.outln(if elapsed_us(t0, t1) >= 0 && elapsed_ms(t0, t1) >= 0 { "now ok" } else { "now wrong" })
-    assert(testing.printed() == "950400000000\n34300800000000\n-950400000000\n315360000000\n-315360000000\n950400000000000\n2000000\n2000\n0\npart ok\nnow ok\n")
+    assert(ticks_to_ns(day * 11, f) == 950400000000000 && ticks_to_ns(day * -11, f) == -950400000000000)
+    // A counter whose second is no round number of nanoseconds.
+    assert(ticks_to_ns(3579545 * 86400 * 400, 3579545) == 34560000000000000 && ticks_to_ns(3579544, 3579545) == 999999720)
 }
 
 test "sleeping to a deadline, never less and not a tick more" {

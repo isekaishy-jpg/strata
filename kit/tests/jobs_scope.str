@@ -1,7 +1,7 @@
 //! kit.jobs.runtime, gate 3: borrowed work (parallel_for, parallel_ranges, join_with_owner),
 //! helping only one's own scope, eligibility, nesting under tiny quotas, scratch safety, late
 //! helpers and allocation per call.
-use kit.jobs.pool as jp
+use std.jobs as jp
 use kit.jobs.runtime as rtm
 use std.atomic
 use std.mem
@@ -57,7 +57,7 @@ test "parallel_for and parallel_ranges cover every index exactly once, for budge
             assert(r.parallel_ranges(rtm.Class.Mid, n, hit_range, (&h) as *u8, rtm.ScopeOpts { grain: 3 }) == rtm.ScopeStatus.Done)
             assert(r.parallel_ranges(rtm.Class.Mid, n, hit_range, (&h) as *u8, rtm.ScopeOpts {}) == rtm.ScopeStatus.Done)
             loop i in 0..n { assert(hits[i] == 3) }
-            mem.free_array[i64](&testing.alloc, hits, n)
+            mem.free_array(&testing.alloc, hits, n)
         }
         assert(r.destroy())
     }
@@ -79,8 +79,8 @@ test "ranges are disjoint, cover 0..n, and match range_plan exactly" {
         covered += his[k] - los[k]
     }
     assert(covered == n)
-    mem.free_array[i64](&testing.alloc, los, ranges)
-    mem.free_array[i64](&testing.alloc, his, ranges)
+    mem.free_array(&testing.alloc, los, ranges)
+    mem.free_array(&testing.alloc, his, ranges)
     assert(r.destroy())
 }
 
@@ -170,7 +170,7 @@ test "join_with_owner: the caller branch runs once on the caller; serial order i
     quiesce(r)
     var g = Gate {}
     let parked = try r.try_spawn(rtm.Class.Mid, rtm.Desc { run: gate_body, ctx: (&g) as *u8 })
-    assert(g.entered.wait_ms(3000))
+    assert(g.entered.wait_within(3000))
     var g2 = Gate {}
     g2.open.set()
     let filler = try r.try_spawn(rtm.Class.Mid, rtm.Desc { run: gate_body, ctx: (&g2) as *u8 })
@@ -226,7 +226,7 @@ test "WorkerOnly scopes: never run on an outside caller, refuse cross-class bloc
     var held = [rtm.Task {}; 4]
     held[0] = try r.try_spawn(rtm.Class.Mid, rtm.Desc { run: gate_body, ctx: (&gs[0]) as *u8 })
     held[1] = try r.try_spawn(rtm.Class.Mid, rtm.Desc { run: gate_body, ctx: (&gs[1]) as *u8 })
-    assert(gs[0].entered.wait_ms(3000) && gs[1].entered.wait_ms(3000))
+    assert(gs[0].entered.wait_within(3000) && gs[1].entered.wait_within(3000))
     var g3 = Gate {}
     g3.open.set()
     held[2] = try r.try_spawn(rtm.Class.Mid, rtm.Desc { run: gate_body, ctx: (&g3) as *u8 })
@@ -254,10 +254,10 @@ test "bug441 a shutdown that cancels what has not started lets a scoped call's h
     let r = rt_with(&testing.alloc, exact(1, 0, 0, 4))
     var gate = Gate {}
     let held = try r.try_spawn(rtm.Class.High, rtm.Desc { run: gate_body, ctx: (&gate) as *u8 })
-    assert(gate.entered.wait_ms(3000))
+    assert(gate.entered.wait_within(3000))
     var o = FromOutside { rt: r, attached: sync.Event {} }
     var th = sync.spawn(scope_from_outside, (&o) as *u8)
-    assert(o.attached.wait_ms(3000))
+    assert(o.attached.wait_within(3000))
     loop r.counts().ready[0] == 0 { time.sleep_ms(1) }
     let early = try r.shutdown(20, rtm.ShutdownMode.CancelPending)
     assert(!early.complete)
@@ -275,7 +275,7 @@ test "bug441 a shutdown that cancels what has not started lets a scoped call's h
 type ScratchCheck = { bad: i64 = 0 }
 
 fn scratch_body(i: i64, ctx: *u8) {
-    var sc = jp.scratch_begin()
+    var sc = jp.Scratch.begin()
     let b = mem.alloc_array[i64](&sc, 256)
     loop k in 0..256 { b[k] = i }
     var ok_ = true
@@ -286,7 +286,7 @@ fn scratch_body(i: i64, ctx: *u8) {
 
 test "the caller's outer scratch survives nested scopes in every item, on every thread" {
     let r = rt_with(&testing.alloc, rtm.Config { budget: 5 })
-    var outer = jp.scratch_begin()
+    var outer = jp.Scratch.begin()
     let mine = mem.alloc_array[i64](&outer, 4096)
     loop k in 0..4096 { mine[k] = k * 3 }
     var chk = ScratchCheck {}
@@ -298,7 +298,7 @@ test "the caller's outer scratch survives nested scopes in every item, on every 
 }
 
 fn leaky_body(i: i64, ctx: *u8) {
-    var sc = jp.scratch_begin()
+    var sc = jp.Scratch.begin()
     _ = mem.alloc_array[u8](&sc, 16)
     // forgets sc.end(): the runtime's per-invocation scope must catch it
 }
@@ -377,8 +377,8 @@ test "outputs equal a serial loop's, bit for bit" {
     loop i in 0..n { square(i, (&sa) as *u8) }
     _ = r.parallel_for(rtm.Class.Mid, n, square, (&sb) as *u8, rtm.ScopeOpts {})
     loop i in 0..n { assert(a[i] == b[i]) }
-    mem.free_array[u64](&testing.alloc, a, n)
-    mem.free_array[u64](&testing.alloc, b, n)
+    mem.free_array(&testing.alloc, a, n)
+    mem.free_array(&testing.alloc, b, n)
     assert(r.destroy())
 }
 
@@ -386,7 +386,7 @@ test "helpers nobody claimed are reclaimed when the call returns: records free a
     let r = rt_with(&testing.alloc, exact(1, 1, 1, 8))
     var g = Gate {}
     let parked = try r.try_spawn(rtm.Class.Mid, rtm.Desc { run: gate_body, ctx: (&g) as *u8 })
-    assert(g.entered.wait_ms(3000))
+    assert(g.entered.wait_within(3000))
     let before = r.counts().records_in_use[1]
     var t = Tiny { v: [0; 4] }
     loop k in 0..200 {

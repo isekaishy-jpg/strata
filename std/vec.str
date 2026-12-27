@@ -4,6 +4,9 @@ use std.atomic
 use std.mem
 test use std.testing
 
+// A question that needs nothing but the item.
+fn says[T](f: fn(T) -> bool, x: T) -> bool { return f(x) }
+
 /// A growing array of `T`. It takes its allocator once, in `Vec.new`, and makes every
 /// allocation and free through it for the rest of its life. Making one
 /// allocates nothing; the first `push` does. Growing, shrinking or freeing it ends every view
@@ -83,13 +86,8 @@ fn vec_grow[T](v: *Vec[T], min_cap: i64) -> bool {
     return vec_hold[T](v, new_cap)
 }
 
-/// Room for at least `more` items past those it holds; `try_reserve` is the form that reports
-/// running out. Stops the program if the memory cannot be had. May move the items, ending every
-/// view.
-up fn Vec.reserve[T](v: *Vec[T], more: i64) {
-    if more <= v.cap - v.len {
-        return
-    }
+// `reserve` when there is not room: kept apart, so that asking is a test in the loop that asks.
+fn vec_make_room[T](v: *Vec[T], more: i64) {
     if v.len > 0x7FFFFFFFFFFFFFFF - more {
         panic("out of memory: a Vec could not grow")
     }
@@ -98,6 +96,13 @@ up fn Vec.reserve[T](v: *Vec[T], more: i64) {
         panic("out of memory: a Vec could not grow")
     }
     if debug_build() { leave[T](v) }
+}
+
+/// Room for at least `more` items past those it holds; `try_reserve` is the form that reports
+/// running out. Stops the program if the memory cannot be had. May move the items, ending every
+/// view.
+up fn Vec.reserve[T](v: *Vec[T], more: i64) {
+    if more > v.cap - v.len { vec_make_room[T](v, more) }
 }
 
 /// Room for `more` items past those it holds, or `AllocError.OutOfMemory` with the Vec
@@ -132,7 +137,8 @@ fn vec_push_slow[T](v: *Vec[T], item: T) {
     if debug_build() { leave[T](v) }
 }
 
-/// Add `item` at the end, growing (and moving the items, ending every view) when full.
+/// Add `item` at the end, growing (and moving the items, ending every view) when full. In a loop, with room: 0.5
+/// ns.
 up fn Vec.push[T](v: *Vec[T], item: T) {
     if v.len >= v.cap || debug_build() {
         vec_push_slow[T](v, item)
@@ -293,13 +299,13 @@ up fn Vec.resize[T](v: *Vec[T], n: i64, fill: T) {
     finish[T](v)
 }
 
-/// Keep the items `keep` says to, in their order, and drop the others.
-up fn Vec.retain[T](v: *Vec[T], keep: fn(T) -> bool) {
+/// Keep the items `keep` says to, in their order, and drop the others. It is handed `d` with each: what it goes by besides.
+up fn Vec.retain_with[T, D](v: *Vec[T], d: D, keep: fn(D, T) -> bool) {
     begin[T](v)
     var n: i64 = 0
     loop i in 0..v.len {
         let item = v.ptr[i]
-        if keep(item) {
+        if keep(d, item) {
             v.ptr[n] = item
             n += 1
         }
@@ -307,6 +313,9 @@ up fn Vec.retain[T](v: *Vec[T], keep: fn(T) -> bool) {
     v.len = n
     finish[T](v)
 }
+
+/// Keep the items `keep` says to, in their order, and drop the others.
+up fn Vec.retain[T](v: *Vec[T], keep: fn(T) -> bool) { v.retain_with(keep, says[T]) }
 
 /// The last item, or null when the Vec is empty.
 up fn Vec.last[T](v: *Vec[T]) -> ?T {
@@ -323,6 +332,38 @@ up fn Vec.with_capacity[T](alloc: mem.Allocator, n: i64) -> Vec[T] {
         v.reserve(n)
     }
     return v
+}
+
+/// The first item, or null when the Vec is empty.
+up fn Vec.first[T](v: *Vec[T]) -> ?T {
+    return if v.len == 0 { null } else { v.ptr[0] }
+}
+
+/// Where the item at `at` is, to change it there, or null when there is none: until the Vec next grows.
+up fn Vec.get_ptr[T](v: *Vec[T], at: i64) -> ?*T {
+    return if at < 0 || at >= v.len { null } else { &v.ptr[at] }
+}
+
+/// Put copies of `items`, which are not the Vec's own, at `at` (0 to `len`), moving the items from there on.
+up fn Vec.insert_slice[T](v: *Vec[T], at: i64, items: []T) {
+    assert(at >= 0 && at <= v.len)
+    if items.len == 0 { return }
+    v.reserve(items.len)
+    begin[T](v)
+    if at < v.len { mem.move_bytes(^v.ptr[at + items.len] as ^u8, ^v.ptr[at] as ^u8, (v.len - at) * sizeof(T)) }
+    mem.copy_bytes(^v.ptr[at] as ^u8, items.ptr as ^u8, items.len * sizeof(T))
+    v.len += items.len
+    finish[T](v)
+}
+
+/// Take out the items from `start` up to `end`, moving those after them back.
+up fn Vec.remove_range[T](v: *Vec[T], start: i64, end: i64) {
+    assert(start >= 0 && start <= end && end <= v.len)
+    if start == end { return }
+    begin[T](v)
+    if end < v.len { mem.move_bytes(^v.ptr[start] as ^u8, ^v.ptr[end] as ^u8, (v.len - end) * sizeof(T)) }
+    v.len -= end - start
+    finish[T](v)
 }
 
 /// The item at `at`, or null when there is none there: the read by index that every build
@@ -342,6 +383,122 @@ up fn Vec.is_empty[T](v: *Vec[T]) -> bool {
 /// How many items the Vec has room for before it must grow.
 up fn Vec.capacity[T](v: *Vec[T]) -> i64 {
     return v.cap
+}
+
+// ---------------------------------------------------------------- a list that never grows
+
+/// A list of at most `N` items that holds them itself: no allocator, nothing to free, and a copy of it is a copy of
+/// its items. It is made with `FixedVec.new[Hit, 16]()`; what would be one item too many is refused.
+up type FixedVec[T, N: i64] = {
+    len: i64,
+    items: [N]T,
+}
+
+/// An empty one. It is a value: copying it copies all `N` places.
+up fn FixedVec.new[T, N: i64]() -> FixedVec[T, N] {
+    return FixedVec[T, N] { len: 0, items: mem.unfilled[[N]T]() }
+}
+
+/// Put `item` at the end: false when there is no room, and nothing is changed.
+up fn FixedVec.push[T, N: i64](v: *FixedVec[T, N], item: T) -> bool {
+    if v.len >= N { return false }
+    v.items[v.len] = item
+    v.len += 1
+    return true
+}
+
+/// Take the last item, or null when there is none.
+up fn FixedVec.pop[T, N: i64](v: *FixedVec[T, N]) -> ?T {
+    if v.len == 0 { return null }
+    v.len -= 1
+    return v.items[v.len]
+}
+
+/// The items there are.
+up fn FixedVec.slice[T, N: i64](v: *FixedVec[T, N]) -> []T {
+    return v.items[0..v.len]
+}
+
+/// Put copies of `items` at the end: all of them, or false when they do not all fit.
+up fn FixedVec.extend[T, N: i64](v: *FixedVec[T, N], items: []T) -> bool {
+    if items.len > N - v.len { return false }
+    if items.len > 0 { mem.move_bytes(^v.items[v.len] as ^u8, items.ptr as ^u8, items.len * sizeof(T)) }
+    v.len += items.len
+    return true
+}
+
+/// Put `item` at `at` (0 to `len`), moving the items from there one place on: false when there is no room.
+up fn FixedVec.insert[T, N: i64](v: *FixedVec[T, N], at: i64, item: T) -> bool {
+    assert(at >= 0 && at <= v.len)
+    if v.len >= N { return false }
+    if at < v.len { mem.move_bytes(^v.items[at + 1] as ^u8, ^v.items[at] as ^u8, (v.len - at) * sizeof(T)) }
+    v.items[at] = item
+    v.len += 1
+    return true
+}
+
+/// Take out the item at `at` and give it, moving the items after it one place back.
+up fn FixedVec.remove[T, N: i64](v: *FixedVec[T, N], at: i64) -> T {
+    assert(at >= 0 && at < v.len)
+    let item = v.items[at]
+    if at + 1 < v.len { mem.move_bytes(^v.items[at] as ^u8, ^v.items[at + 1] as ^u8, (v.len - at - 1) * sizeof(T)) }
+    v.len -= 1
+    return item
+}
+
+/// Take out the item at `at` and give it, the last item taking its place.
+up fn FixedVec.swap_remove[T, N: i64](v: *FixedVec[T, N], at: i64) -> T {
+    assert(at >= 0 && at < v.len)
+    let item = v.items[at]
+    v.len -= 1
+    v.items[at] = v.items[v.len]
+    return item
+}
+
+/// Keep the first `n` items and drop the rest.
+up fn FixedVec.truncate[T, N: i64](v: *FixedVec[T, N], n: i64) {
+    assert(n >= 0)
+    if n < v.len { v.len = n }
+}
+
+/// Take all items out.
+up fn FixedVec.clear[T, N: i64](v: *FixedVec[T, N]) {
+    v.len = 0
+}
+
+/// The item at `at`, or null when there is none there.
+up fn FixedVec.get[T, N: i64](v: *FixedVec[T, N], at: i64) -> ?T {
+    return if at < 0 || at >= v.len { null } else { v.items[at] }
+}
+
+/// Where the item at `at` is, to change it there, or null when there is none.
+up fn FixedVec.get_ptr[T, N: i64](v: *FixedVec[T, N], at: i64) -> ?*T {
+    return if at < 0 || at >= v.len { null } else { &v.items[at] }
+}
+
+/// The first item, null if there is none.
+up fn FixedVec.first[T, N: i64](v: *FixedVec[T, N]) -> ?T {
+    return v.get(0)
+}
+
+/// The last item, null if there is none.
+up fn FixedVec.last[T, N: i64](v: *FixedVec[T, N]) -> ?T {
+    return v.get(v.len - 1)
+}
+
+/// Whether there are none.
+up fn FixedVec.is_empty[T, N: i64](v: *FixedVec[T, N]) -> bool {
+    return v.len == 0
+}
+
+/// Whether there is no room for another.
+up fn FixedVec.is_full[T, N: i64](v: *FixedVec[T, N]) -> bool {
+    return v.len == N
+}
+
+/// `N`.
+up fn FixedVec.capacity[T, N: i64](v: *FixedVec[T, N]) -> i64 {
+    return N
 }
 
 // =================================================================================
@@ -462,4 +619,46 @@ test "bug288 a vec is made with room, read by index, and asked whether it is emp
     var none = Vec.with_capacity[i64](&testing.alloc, 0)
     assert(none.capacity() == 0 && none.is_empty())
     none.free()
+}
+
+test fn is(x: ?i64, y: i64) -> bool {
+    return x != null && x == y
+}
+
+test "first, a place, several put in and taken out" {
+    var v = Vec.new[i64](&testing.alloc)
+    defer v.free()
+    assert(v.first() == null && v.get_ptr(0) == null)
+    v.extend([1, 2, 6, 7][..])
+    v.insert_slice(2, [3, 4, 5][..])
+    v.insert_slice(7, [8][..])
+    v.insert_slice(0, [0][..])
+    loop i, x in v.slice() { assert(x == i) }
+    assert(v.len == 9)
+    v.remove_range(1, 4)
+    v.remove_range(4, 6)
+    v.remove_range(2, 2)
+    assert(v.len == 4 && v.slice()[0] == 0 && v.slice()[1] == 4 && v.slice()[3] == 6)
+    let p = v.get_ptr(3)
+    if p != null { p.* = 60 }
+    assert(is(v.last(), 60) && is(v.first(), 0) && v.get_ptr(4) == null && v.get_ptr(-1) == null)
+}
+
+test "a list that never grows" {
+    var v = FixedVec.new[i64, 4]()
+    assert(v.is_empty() && v.capacity() == 4 && v.pop() == null && v.first() == null && v.last() == null)
+    assert(v.push(1) && v.push(3) && v.insert(1, 2) && v.insert(0, 0))
+    assert(v.is_full() && !v.push(9) && !v.insert(2, 9) && !v.extend([9][..]) && v.len == 4)
+    loop i, x in v.slice() { assert(x == i) }
+    assert(v.remove(1) == 1 && v.swap_remove(0) == 0 && v.len == 2 && is(v.first(), 3) && is(v.last(), 2))
+    assert(v.extend([5, 6][..]) && !v.extend([7][..]) && v.extend(([0; 1])[0..0]) && is(v.get(3), 6) && v.get(4) == null)
+    var w = v
+    w.truncate(1)
+    let p = w.get_ptr(0)
+    if p != null { p.* = 8 }
+    assert(v.len == 4 && is(v.first(), 3) && is(w.last(), 8))
+    w.clear()
+    assert(w.is_empty())
+    var texts = FixedVec.new[str, 2]()
+    assert(texts.push("a") && texts.push("b") && !texts.push("c") && texts.slice()[0] == "a" && texts.slice()[1] == "b")
 }

@@ -38,6 +38,8 @@ pub struct TypedProgram {
     pub test_error: Option<(FnId, FnId)>,
     /// `std.reflect`'s types, when `type_info` is used: what its descriptions are made of.
     pub reflect: Option<ReflectTypes>,
+    /// What each record's fields are when they are left out, for the descriptions of a program that asks.
+    pub defaults: crate::quick::HashMap<(StructId, String), TypedExpr>,
     /// The value of `debug_build()`: whether the build is a `--debug` one, but for rails
     /// (`BuildRequest::denies_debug`).
     pub debug_build: bool,

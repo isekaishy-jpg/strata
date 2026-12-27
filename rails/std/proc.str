@@ -10,13 +10,13 @@
 // and rails' tests check that every `up` declaration here is `std.proc`'s.
 
 use std.trace
-use std.win32
 use std.mem
 use std.sort
 use std.str
 use std.sync
 use std.utf8
 use std.vec
+use std.win32
 
 // The command line goes to Windows as UTF-16, as paths do in std.fs: Strata text is UTF-8.
 // STARTUPINFOW has the same 104-byte layout as STARTUPINFOA.
@@ -32,10 +32,7 @@ extern "kernel32.dll" fn CreateProcessW(
     startup_info: ?*u8,
     proc_info: ?*u8,
 ) -> i32
-extern "kernel32.dll" fn GetFullPathNameW(name: ?^u16, length: u32, buffer: ?^u16, file_part: ?*u8) -> u32
-extern "kernel32.dll" fn WaitForSingleObject(handle: ?*u8, ms: u32) -> u32
 extern "kernel32.dll" fn GetExitCodeProcess(handle: ?*u8, exit_code: ?*u32) -> i32
-extern "kernel32.dll" fn CloseHandle(handle: ?*u8) -> i32
 extern "kernel32.dll" fn CreatePipe(
     read_pipe: ?*?*u8,
     write_pipe: ?*?*u8,
@@ -55,31 +52,11 @@ extern "kernel32.dll" fn UpdateProcThreadAttribute(
     returned: ?*u64,
 ) -> i32
 extern "kernel32.dll" fn DeleteProcThreadAttributeList(list: ?*u8)
-extern "kernel32.dll" fn GetStdHandle(n_std_handle: i32) -> ?*u8
-extern "kernel32.dll" fn ReadFile(
-    handle: ?*u8,
-    buf: ?^u8,
-    len: u32,
-    read: ?*u32,
-    overlapped: ?*u8,
-) -> i32
-extern "kernel32.dll" fn WriteFile(handle: ?*u8, buf: ?^u8, len: u32, written: ?*u32, overlapped: ?*u8) -> i32
-extern "kernel32.dll" fn CreateFileW(
-    name: ?^u16,
-    access: u32,
-    share: u32,
-    attrs: ?*u8,
-    disposition: u32,
-    flags: u32,
-    template: ?*u8,
-) -> ?*u8
 extern "kernel32.dll" fn ResumeThread(thread: ?*u8) -> u32
 extern "kernel32.dll" fn TerminateProcess(process: ?*u8, exit_code: u32) -> i32
 extern "kernel32.dll" fn CreateJobObjectW(attrs: ?*u8, name: ?^u16) -> ?*u8
 extern "kernel32.dll" fn AssignProcessToJobObject(job: ?*u8, process: ?*u8) -> i32
 extern "kernel32.dll" fn TerminateJobObject(job: ?*u8, exit_code: u32) -> i32
-extern "kernel32.dll" fn GetEnvironmentStringsW() -> ?^u16
-extern "kernel32.dll" fn FreeEnvironmentStringsW(block: ?^u16) -> i32
 
 let INFINITE: u32 = 0xFFFFFFFF
 let WAIT_TIMEOUT: u32 = 0x102
@@ -99,6 +76,7 @@ type ProcessInfo = {
     tid: u32 = 0,
 }
 
+/// What failed.
 up type ProcErr =
     | SpawnFailed
     | WaitFailed
@@ -109,6 +87,7 @@ up type ProcErr =
     | BadCommand
     | KillFailed
 
+/// What a child that has ended leaves.
 up type Output = {
     exit_code: i64,
     stdout: []u8,
@@ -118,6 +97,7 @@ up type Output = {
     timed_out: bool = false,
 }
 
+/// A process started here. `wait` for it, or give it up.
 up type Child = {
     h_process: ?*u8,
     h_thread: ?*u8,
@@ -160,7 +140,7 @@ fn opened(n: i64) {
 }
 
 fn shut(h: ?*u8) -> i32 {
-    let r = CloseHandle(h)
+    let r = win32.CloseHandle(h)
     if r != 0 {
         mem.rails_shut()
     }
@@ -249,10 +229,10 @@ fn is_batch(name: str) -> bool {
         len -= 1
         w[len] = 0
     }
-    let need = GetFullPathNameW(w, 0, null, null) as i64
+    let need = win32.GetFullPathNameW(w, 0, null, null) as i64
     let full = mem.alloc_temp((need + 1) * 2) as ^u16
     defer mem.free_temp(full as ?^u8)
-    let got = GetFullPathNameW(w, need as u32, full, null) as i64
+    let got = win32.GetFullPathNameW(w, need as u32, full, null) as i64
     return got < need && ends_as_batch(full, got)
 }
 
@@ -420,7 +400,7 @@ fn wide(t: str, a: mem.Allocator) -> ?^u16 {
 // the later wins.
 fn env_block(changes: []str, a: mem.Allocator) -> ?^u16 {
     var all = vec.Vec.new[str](a)
-    let parent = GetEnvironmentStringsW()
+    let parent = win32.GetEnvironmentStringsW()
     if parent != null {
         var p = parent as ^u16
         loop p[0] != 0 {
@@ -434,7 +414,7 @@ fn env_block(changes: []str, a: mem.Allocator) -> ?^u16 {
             }
             p = ^p[n + 1]
         }
-        let _ = FreeEnvironmentStringsW(parent)
+        let _ = win32.FreeEnvironmentStringsW(parent)
     }
     loop k in 0..changes.len {
         let e = changes[k]
@@ -446,7 +426,7 @@ fn env_block(changes: []str, a: mem.Allocator) -> ?^u16 {
             all.push(e)
         }
     }
-    sort.stable[str](all.slice(), env_order, a)
+    sort.stable(all.slice(), env_order, a)
     var units: i64 = 1
     loop k in 0..all.len {
         let n = utf8.utf16_len(all.ptr[k]) catch { return null }
@@ -509,12 +489,12 @@ fn make_stream(how: Stdio, i: i64, e: *Ends, mine: *?*u8) -> bool {
     var sa: [3]u64 = [24, 0, 1]
     match how {
         Stdio.Inherit => {
-            e.theirs[i] = GetStdHandle((-10 - i) as i32)
+            e.theirs[i] = win32.GetStdHandle((-10 - i) as i32)
         }
         Stdio.Discard => {
             var name: [4]u16 = ['N', 'U', 'L', 0]
             // GENERIC_READ | GENERIC_WRITE, shared both ways, OPEN_EXISTING.
-            let h = CreateFileW(^name[0], 0xC0000000, 3, (&sa[0]) as *u8, 3, 0, null)
+            let h = win32.CreateFileW(^name[0], 0xC0000000, 3, (&sa[0]) as *u8, 3, 0, null)
             if h == null || (h as i64) == -1 {
                 return false
             }
@@ -645,7 +625,7 @@ fn program_of(cmd: str) -> str {
 }
 
 /// Start `c`, its streams as it says: a `Pipe` is written with `write_input` and read with
-/// `read_output` and `read_errors`. Wait for it with `wait` or `wait_for`, which give its handles
+/// `read_output` and `read_errors`. Wait for it with `wait` or `wait_within`, which give its handles
 /// back.
 up fn Command.spawn(c: *Command) -> Child ! ProcErr {
     var scratch = mem.Arena.new(&mem.heap)
@@ -708,7 +688,7 @@ up fn Child.write_input(c: *Child, b: []u8) -> i64 {
     loop done < b.len {
         var wrote: u32 = 0
         let part = if b.len - done > 0x40000000 { 0x40000000 } else { b.len - done }
-        if WriteFile(c.stdin, ^b[done], part as u32, &wrote, null) == 0 || wrote == 0 {
+        if win32.WriteFile(c.stdin, ^b[done], part as u32, &wrote, null) == 0 || wrote == 0 {
             break
         }
         done += wrote as i64
@@ -732,7 +712,7 @@ fn read_pipe(h: *?*u8, buf: []u8) -> i64 {
     }
     var got: u32 = 0
     let want = if buf.len > 0x40000000 { 0x40000000 } else { buf.len }
-    if ReadFile(h.*, buf.ptr, want as u32, &got, null) == 0 || got == 0 {
+    if win32.ReadFile(h.*, buf.ptr, want as u32, &got, null) == 0 || got == 0 {
         let _ = shut(h.*)
         h.* = null
         return 0
@@ -787,11 +767,11 @@ fn exit_code(c: *Child) -> i64 {
     return code as i64
 }
 
-/// Wait up to `ms` milliseconds for the child to end: its exit code, its handles given back as
+/// Wait up to `limit_ms` milliseconds for the child to end: its exit code, its handles given back as
 /// `wait` gives them, or null when it is still running, its handles kept, to wait again or kill.
-up fn Child.wait_for(c: *Child, ms: i64) -> ?i64 ! ProcErr {
-    let limit = if ms < 0 { 0 } else if ms >= 0xFFFFFFFE { 0xFFFFFFFE } else { ms }
-    let w = WaitForSingleObject(c.h_process, limit as u32)
+up fn Child.wait_within(c: *Child, limit_ms: i64) -> ?i64 ! ProcErr {
+    let limit = if limit_ms < 0 { 0 } else if limit_ms >= 0xFFFFFFFE { 0xFFFFFFFE } else { limit_ms }
+    let w = win32.WaitForSingleObject(c.h_process, limit as u32)
     if w == WAIT_TIMEOUT {
         return ok(null)
     }
@@ -807,7 +787,7 @@ up fn Child.wait_for(c: *Child, ms: i64) -> ?i64 ! ProcErr {
 /// from it are left to be read to their end.
 up fn Child.wait(c: Child) -> i64 ! ProcErr {
     var k = c
-    let w = WaitForSingleObject(k.h_process, INFINITE)
+    let w = win32.WaitForSingleObject(k.h_process, INFINITE)
     if w != 0 {
         release(&k)
         return err(ProcErr.WaitFailed)
@@ -825,6 +805,7 @@ up fn Command.run(c: *Command) -> i64 ! ProcErr {
     return child.wait()
 }
 
+/// Start the program of command line `cmd` as `spawn` does and wait for it; gives its exit code.
 up fn run(cmd: str) -> i64 ! ProcErr {
     let child = try spawn(cmd)
     return child.wait()
@@ -852,7 +833,7 @@ fn read_into(h: *?*u8, a: mem.Allocator) -> []u8 {
             cap = bigger
         }
         // One byte kept for the NUL.
-        let got = read_pipe(h, mem.view[u8](^buf[len], cap - len - 1))
+        let got = read_pipe(h, mem.view(^buf[len], cap - len - 1))
         if got == 0 {
             break
         }
@@ -898,8 +879,7 @@ type Watch = {
 }
 
 fn watch(w: *Watch) -> u32 {
-    let limit = if w.ms >= 0xFFFFFFFE { 0xFFFFFFFE } else { w.ms }
-    if !w.over.wait_ms(limit as u32) {
+    if !w.over.wait_within(w.ms) {
         w.child.kill() catch { return 1 }
         w.killed = true
     }
@@ -922,19 +902,19 @@ up fn Command.capture(c: *Command, input: []u8, limit_ms: i64, arena: mem.Alloca
     var errors = Drain { h: child.stderr, space: mem.Arena.new(&mem.heap) }
     defer errors.space.destroy()
     child.stderr = null
-    let te = sync.spawn[Drain](drain, &errors)
+    let te = sync.spawn(drain, &errors)
     var f = Feed { child: &child, input: input }
-    let tf = sync.spawn[Feed](feed, &f)
+    let tf = sync.spawn(feed, &f)
     var w = Watch { child: &child, ms: limit_ms }
     var tw = sync.Thread { handle: null }
     if limit_ms > 0 {
-        tw = sync.spawn[Watch](watch, &w)
+        tw = sync.spawn(watch, &w)
     }
     let out = read_into(&child.stdout, arena)
     te.join()
     tf.join()
     if limit_ms > 0 {
-        let _ = WaitForSingleObject(child.h_process, INFINITE)
+        let _ = win32.WaitForSingleObject(child.h_process, INFINITE)
         w.over.set()
         tw.join()
     }

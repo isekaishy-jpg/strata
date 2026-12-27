@@ -210,7 +210,7 @@ fn the_compiled_engine_says_what_was_never_freed_and_deny_findings_ends_with_3()
     let dir = std::env::temp_dir().join(format!("strata_rails_compiled_leak_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("leak.str"), "use std.mem\nuse std.io\n\nfn main() {\n    let p = mem.heap_alloc(100)\n    p[0] = 1\n    let q = mem.heap_alloc(24)\n    q[0] = 2\n    mem.heap_free(q)\n    io.println(\"done\")\n}\n").unwrap();
+    fs::write(dir.join("leak.str"), "use std.mem\nuse std.io\n\nfn main() {\n    let p = mem.alloc_bytes(&mem.heap, 100)\n    p[0] = 1\n    let q = mem.alloc_bytes(&mem.heap, 24)\n    q[0] = 2\n    mem.free_array(&mem.heap, q, 24)\n    io.println(\"done\")\n}\n").unwrap();
     fs::write(
         dir.join("t.str"),
         "use std.mem\nuse std.vec\n\ntest \"leaks a vec\" {\n    var v = vec.Vec.new[i64](&mem.heap)\n    v.push(1)\n    assert(v.len == 1)\n}\n\ntest \"frees it\" {\n    var v = vec.Vec.new[i64](&mem.heap)\n    defer v.free()\n    v.push(1)\n}\n\nfn main() {}\n",
@@ -619,16 +619,16 @@ fn copies(b: *Both) -> u32 {
 }
 
 up fn main() {
-    let p = mem.heap_alloc(64)
-    let q = mem.heap_alloc(64)
+    let p = mem.alloc_bytes(&mem.heap, 64)
+    let q = mem.alloc_bytes(&mem.heap, 64)
     mem.zero_bytes(q, 64)
     var b = Both { p: p, q: q, ready: 0 }
     let t = sync.spawn(copies, &b)
     let u = sync.spawn(copies, &b)
     t.join()
     u.join()
-    mem.heap_free(p)
-    mem.heap_free(q)
+    mem.free_array(&mem.heap, p, 64)
+    mem.free_array(&mem.heap, q, 64)
 }
 "#;
 
@@ -878,8 +878,8 @@ fn all(n: i64) -> i64 {
 
 up fn main() {
     assert(all(0) == 102)
-    let p = mem.heap_alloc(16)
-    mem.heap_free(p)
+    let p = mem.alloc_bytes(&mem.heap, 16)
+    mem.free_array(&mem.heap, p, 16)
     if p[3] == 9 { return }
 }
 
@@ -903,18 +903,18 @@ test "all" {
 fn both_engines_check_what_windows_is_given() {
     let head = "use std.mem\nuse std.fs\nextern \"kernel32.dll\" fn GetStdHandle(n: u32) -> ?*u8\nextern \"kernel32.dll\" fn WriteFile(h: ?*u8, from: ^u8, n: u32, wrote: *u32, o: ?*u8) -> i32\nextern \"bcryptprimitives.dll\" fn ProcessPrng(to: ^u8, n: u64) -> i32\nextern \"kernel32.dll\" fn ReadFile(h: ?*u8, to: ^u8, n: u32, got: *u32, o: ?*u8) -> i32\nextern \"kernel32.dll\" fn IsBadReadPtr(p: ^u8, n: u64) -> i32\nextern \"kernel32.dll\" fn MultiByteToWideChar(cp: u32, flags: u32, from: ^u8, n: i32, to: ?^u16, room: i32) -> i32\n";
     for (body, want) in [
-        ("mem.zero_bytes(b, 16)\n    _ = WriteFile(GetStdHandle(0xFFFF_FFF5), b, 24, &w, null)\n    mem.heap_free(b)", "finding"),
-        ("mem.zero_bytes(b, 16)\n    mem.heap_free(b)\n    _ = WriteFile(GetStdHandle(0xFFFF_FFF5), b, 16, &w, null)", "after it was freed"),
-        ("mem.heap_free(b)\n    _ = ProcessPrng(b, 16)", "after it was freed"),
-        ("_ = ProcessPrng(b, 17)\n    mem.heap_free(b)", "finding"),
-        ("mem.heap_free(b)\n    _ = IsBadReadPtr(b, 1)", "after it was freed"),
-        ("mem.zero_bytes(b, 16)\n    mem.heap_free(b)\n    fs.write_file(\"o.bin\", b[0..16]) catch return 3", "after it was freed"),
-        ("_ = ReadFile(GetStdHandle(0xFFFF_FFF6), b, 24, &w, null)\n    mem.heap_free(b)", "finding"),
-        ("let c = mem.heap_alloc(16)\n    mem.copy_bytes(c, b, 3_000_000)", "finding"),
+        ("mem.zero_bytes(b, 16)\n    _ = WriteFile(GetStdHandle(0xFFFF_FFF5), b, 24, &w, null)\n    mem.free_array(&mem.heap, b, 16)", "finding"),
+        ("mem.zero_bytes(b, 16)\n    mem.free_array(&mem.heap, b, 16)\n    _ = WriteFile(GetStdHandle(0xFFFF_FFF5), b, 16, &w, null)", "after it was freed"),
+        ("mem.free_array(&mem.heap, b, 16)\n    _ = ProcessPrng(b, 16)", "after it was freed"),
+        ("_ = ProcessPrng(b, 17)\n    mem.free_array(&mem.heap, b, 16)", "finding"),
+        ("mem.free_array(&mem.heap, b, 16)\n    _ = IsBadReadPtr(b, 1)", "after it was freed"),
+        ("mem.zero_bytes(b, 16)\n    mem.free_array(&mem.heap, b, 16)\n    fs.write_file(\"o.bin\", b[0..16]) catch return 3", "after it was freed"),
+        ("_ = ReadFile(GetStdHandle(0xFFFF_FFF6), b, 24, &w, null)\n    mem.free_array(&mem.heap, b, 16)", "finding"),
+        ("let c = mem.alloc_bytes(&mem.heap, 16)\n    mem.copy_bytes(c, b, 3_000_000)", "finding"),
         // Nothing wrong: none of it, a copy of less than none, and a text up to its 0.
-        ("_ = ProcessPrng(b, 16)\n    mem.copy_bytes(b, b, -5)\n    b[15] = 0\n    b[3] = 0\n    _ = MultiByteToWideChar(65001, 0, b, -1, null, 0)\n    mem.heap_free(b)\n    _ = WriteFile(GetStdHandle(0xFFFF_FFF5), b, 0, &w, null)", ""),
+        ("_ = ProcessPrng(b, 16)\n    mem.copy_bytes(b, b, -5)\n    b[15] = 0\n    b[3] = 0\n    _ = MultiByteToWideChar(65001, 0, b, -1, null, 0)\n    mem.free_array(&mem.heap, b, 16)\n    _ = WriteFile(GetStdHandle(0xFFFF_FFF5), b, 0, &w, null)", ""),
     ] {
-        let text = format!("{head}up fn main() -> i64 {{\n    let b = mem.heap_alloc(16)\n    var w: u32 = 0\n    {body}\n    return w as i64 * 0\n}}\n");
+        let text = format!("{head}up fn main() -> i64 {{\n    let b = mem.alloc_bytes(&mem.heap, 16)\n    var w: u32 = 0\n    {body}\n    return w as i64 * 0\n}}\n");
         for how in [&["--memory"][..], &["--memory", "--exact"]] {
             let (_, err) = program("given", &text, how, "");
             assert!(if want.is_empty() { !err.contains("finding") && err.contains("exit code 0") } else { err.contains("finding: the program ") && err.contains(want) }, "{how:?} {body}: {err}");
@@ -1103,18 +1103,19 @@ fn every_order_of_threads_reads_the_same_input() {
     assert!(err.contains("the program ended with exit code 7") && err.contains("all clean"), "{err}");
 }
 
-/// BUG 534: more blocks than wait in quarantine, each written, each to come zeroed.
+/// BUG 534: more blocks than wait in quarantine, each written, each cleared as it comes.
 const ZEROED: &str = r#"use std.mem
 
 fn main() -> i64 {
     var bad: i64 = 0
     loop i in 0..70000 {
-        let p = mem.heap_alloc(64)
+        let p = mem.alloc_bytes(&mem.heap, 64)
+        mem.zero_bytes(p, 64)
         loop k in 0..64 {
             if p[k] != 0 { bad += 1 }
             p[k] = 7
         }
-        mem.heap_free(p)
+        mem.free_array(&mem.heap, p, 64)
     }
     return if bad == 0 { 5 as i64 } else { 6 as i64 }
 }

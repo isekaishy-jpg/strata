@@ -139,6 +139,12 @@ impl<'a> Sema<'a> {
         self.snode_lint.filter(|l| type_subst.is_empty() && l.reads(mod_id, span))
     }
 
+    /// Whether it is to be noted that a list of type arguments, read now, says what is told without it: not
+    /// in a generic function, and not where the reading may be dropped for another.
+    pub(super) fn listing(&self, mod_id: ModuleId, type_subst: &HashMap<String, Ty>) -> Option<&'a crate::lint::GroupUses> {
+        self.snode_lint.filter(|l| self.trying == 0 && self.asked_back == 0 && type_subst.is_empty() && l.is_of(mod_id))
+    }
+
     /// Whether a value of `ty` can be tested against one it is written equal to: a number, a `bool`, a
     /// text or a choice, and no float.
     fn matched_by_value(ty: &Ty) -> bool {

@@ -68,6 +68,22 @@ impl Source<'_> {
         self.within(&(at..self.src.len())).iter().take_while(|t| t.kind == TokenKind::RParen).last().map_or(at, |t| t.span.end())
     }
 
+    /// The list in square brackets whose first item begins at `first`, unless a comment would go with it.
+    pub fn list_from(&self, first: usize) -> Option<Range<usize>> {
+        let open = self.within(&(0..first)).last().filter(|t| t.kind == TokenKind::LBracket)?.span.start();
+        let mut depth = 0usize;
+        let close = self.within(&(open..self.src.len())).iter().find(|t| {
+            match t.kind {
+                TokenKind::LBracket => depth += 1,
+                TokenKind::RBracket => depth -= 1,
+                _ => {}
+            }
+            depth == 0
+        })?;
+        let list = open..close.span.end();
+        (self.comments(&list) == 0).then_some(list)
+    }
+
     fn text(&self, span: Span) -> &str {
         &self.src[self.balanced(span.start()..span.end())]
     }
@@ -487,6 +503,6 @@ pub(super) fn hints(source: &Source, found: &super::Found) -> Vec<Hint> {
         Found::Chain { span, on, links, last } => source.chain(*span, *on, links, *last).into_iter().collect(),
         Found::Arms(facts) => source.same_arms(facts),
         Found::Tested { arm, test, parts, tests, inner } => source.tested(*arm, *test, *parts, tests, *inner).into_iter().collect(),
-        Found::Cast { .. } | Found::Catch { .. } => Vec::new(),
+        Found::Cast { .. } | Found::Catch { .. } | Found::List { .. } => Vec::new(),
     }
 }

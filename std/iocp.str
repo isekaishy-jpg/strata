@@ -1,5 +1,7 @@
 //! Native Windows I/O Completion Ports (IOCP) async event loop.
 
+use std.win32
+
 test use std.sync
 test use std.testing
 
@@ -22,13 +24,12 @@ extern "kernel32.dll" fn GetQueuedCompletionStatus(
     overlapped: ?*u64,
     timeout_ms: u32,
 ) -> i32
-extern "kernel32.dll" fn CloseHandle(handle: i64) -> i32
-extern "kernel32.dll" fn GetLastError() -> u32
 
 let INVALID_HANDLE_VALUE: i64 = -1
 let WAIT_TIMEOUT_ERR: u32 = 258
-up let INFINITE_MS: u32 = 4294967295
+let INFINITE: u32 = 4294967295
 
+/// `Timeout`: nothing was done in the time given; the others say which of Windows' calls failed.
 up type IocpErr =
     | CreateFailed
     | AssociateFailed
@@ -36,10 +37,12 @@ up type IocpErr =
     | Timeout
     | DequeueFailed
 
+/// A line of finished operations, which any number of threads may wait at.
 up type Iocp = {
     handle: i64,
 }
 
+/// One operation that is done.
 up type Completion = {
     bytes: u32,
     key: u64,
@@ -79,17 +82,13 @@ up fn Iocp.post(p: *Iocp, bytes: u32, key: u64, overlapped: u64) -> void ! IocpE
     return ok()
 }
 
-/// Block up to `timeout_ms` milliseconds waiting for the next completion packet.
-/// Use `INFINITE_MS` to wait indefinitely, or `0` for a non-blocking poll. The completion of
-/// an operation that failed is given too, its `error` saying how; `IocpErr.Timeout` and
-/// `DequeueFailed` are for when nothing was taken from the queue.
-up fn Iocp.wait(p: *Iocp, timeout_ms: u32) -> Completion ! IocpErr {
+fn take(p: *Iocp, timeout_ms: u32) -> Completion ! IocpErr {
     var bytes: u32 = 0
     var key: u64 = 0
     var ov: u64 = 0
     let ok_flag = GetQueuedCompletionStatus(p.handle, &bytes, &key, &ov, timeout_ms)
     if ok_flag == 0 {
-        let gle = GetLastError()
+        let gle = win32.GetLastError()
         // Windows answers false both when nothing was taken from the queue and when what was
         // taken is the completion of an operation that failed. The second has its
         // `OVERLAPPED`: it is given, with the error, so that the caller can tell which
@@ -114,15 +113,26 @@ up fn Iocp.wait(p: *Iocp, timeout_ms: u32) -> Completion ! IocpErr {
     })
 }
 
+/// The next completion, waited for as long as it takes. That of an operation that failed is given too, its `error`
+/// saying how; an error is for when nothing was taken from the queue.
+up fn Iocp.wait(p: *Iocp) -> Completion ! IocpErr {
+    return take(p, INFINITE)
+}
+
+/// `wait`, for at most `limit_ms` milliseconds: `IocpErr.Timeout` where none came.
+up fn Iocp.wait_within(p: *Iocp, limit_ms: i64) -> Completion ! IocpErr {
+    return take(p, if limit_ms < 0 { 0 } else if limit_ms >= INFINITE as i64 { INFINITE - 1 } else { limit_ms as u32 })
+}
+
 /// Non-blocking poll for a ready completion packet.
 up fn Iocp.try_poll(p: *Iocp) -> Completion ! IocpErr {
-    return p.wait(0)
+    return take(p, 0)
 }
 
 /// Close the underlying Windows IOCP kernel handle.
 up fn Iocp.close(p: *Iocp) {
     if p.handle != 0 {
-        let _ = CloseHandle(p.handle)
+        let _ = win32.CloseHandle(p.handle as *u8)
         p.handle = 0
     }
 }
@@ -161,7 +171,7 @@ test "iocp" {
 
     // 2. Single-thread post + wait round-trip
     let _ = try port.post(64, 999, 0xCAFE)
-    let c0 = try port.wait(1000)
+    let c0 = try port.wait_within(1000)
     assert(c0.bytes == 64 && c0.key == 999 && c0.overlapped == 0xCAFE)
 
     // 3. Multi-threaded completion fan-in from 2 OS worker threads (100 packets total)
@@ -174,7 +184,7 @@ test "iocp" {
     var sum_bytes: u64 = 0
     var sum_keys: u64 = 0
     loop received < 100 {
-        let ev = try port.wait(5000)
+        let ev = try port.wait_within(5000)
         assert(ev.overlapped == ev.key * 10)
         sum_bytes += ev.bytes as u64
         sum_keys += ev.key

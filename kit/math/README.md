@@ -208,7 +208,7 @@ A module has the main thing of its name, and the folder beside it the detail: `u
 | `kit.math.number.rational` | `Rational` of two `i64`s, null where one does not fit; `near`, the best fraction for a float |
 | `kit.math.number.decimal` | `Decimal`, 34 digits: `parse`, `add`, `mul`, `div`, `round` by a `Round`, `share` (parts that add up) |
 | `kit.math.number.fixed` | `Fixed[F]`, an `i64` with `F` bits of fraction |
-| `kit.math.number.complex` | `Complex[T]` and its functions |
+| `std.complex` | `Complex[T]` and its functions |
 | `kit.math.number.dual` | `Dual[N]`, a value with its slopes: `slope`, `gradient` |
 | `kit.math.number.interval` | `Interval`, a range that holds the answer |
 | `kit.math.number.pair` | `Pair`, about 32 digits; `sum` of a list; `two_sum`, `two_mul` |
@@ -266,7 +266,8 @@ Sizes up to some hundreds a side are meant to be quick. Past what fits the proce
 
 | Module | What it holds |
 |---|---|
-| `kit.math.special` | `erf`, `gamma`, `lgamma`, `beta`, `digamma`, `normal_cdf`, `normal_quantile`; and what goes wrong written down plainly: `logistic`, `log1p_exp`, `log_sum_exp`, `sin_pi`, `sinc` |
+| `kit.math.special.gamma` | `ln_gamma` of a complex number; the real ones, `erf` and the normal distribution are in `std.special` |
+| `kit.math.special.owen` | `owen_t` |
 | `kit.math.special.partial` | `gamma_shares`, `beta_shares`, both sides at once, and back: `gamma_place`, `beta_place` |
 | `kit.math.special.exponential` | `e1`, `ei`, `li`, `si_ci`, `dawson`, `fresnel`, `lambert` |
 | `kit.math.special.zeta` | `zeta`, `hurwitz`, `polygamma`, `polylog`, `debye`, `clausen` |

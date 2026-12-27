@@ -113,37 +113,37 @@ fn write_note(out: *fmt.StringBuilder, note: str, before: str) {
         from = i + 1
     }
 }
-fn write_value(out: *fmt.StringBuilder, t: lines.Token) { if t.quoted { lines.write_name(out, t.text, [t.text][..]) } else { out.push_str(t.text) } }
+fn write_value(out: *fmt.StringBuilder, t: lines.Token) { if t.quoted { lines.write_name(out, t.text, [t.text][..]) } else { out.write_str(t.text) } }
 fn write_word(out: *fmt.StringBuilder, name: str) { lines.write_name(out, name, ["setup"][..]) }
 
 /// Writes it as `read` reads it.
 up fn write(s: *Setup, out: *fmt.StringBuilder) {
     write_note(out, s.note, "")
-    out.push_str("setup ")
+    out.write_str("setup ")
     write_word(out, s.name)
-    out.push_byte('\n')
+    out.write_byte('\n')
     loop x in s.sections {
-        out.push_byte('\n')
+        out.write_byte('\n')
         write_note(out, x.note, "")
         write_word(out, x.kind)
         if x.name.len > 0 {
-            out.push_byte(' ')
+            out.write_byte(' ')
             write_word(out, x.name)
         }
-        out.push_byte('\n')
+        out.write_byte('\n')
         loop r in x.rows {
             write_note(out, r.note, "    ")
-            out.push_str("    ")
+            out.write_str("    ")
             write_value(out, r.key)
             loop v in r.values {
-                out.push_byte(' ')
+                out.write_byte(' ')
                 write_value(out, v)
             }
-            out.push_byte('\n')
+            out.write_byte('\n')
         }
     }
     if s.end.len > 0 {
-        out.push_byte('\n')
+        out.write_byte('\n')
         write_note(out, s.end, "")
     }
 }
@@ -193,15 +193,12 @@ fn Reader.joint(r: *Reader, t: lines.Token) -> rig.Joint {
 
 // One value of a type, from as many pieces as it has.
 snode values {
-    fn Reader.one(r: *Reader, at: ^u8, info: *reflect.TypeInfo, t: lines.Token) {
-        if info.name == "str" {
-            (at as *str).* = t.text
-            return
-        }
-        match info.kind {
+    fn Reader.one(r: *Reader, to: reflect.Any, t: lines.Token) {
+        if to.set_text(t.text) { return }
+        match to.info.kind {
             Float | Int | Uint => {
-                if info.name == "Joint" {
-                    (at as *i32).* = r.joint(t) as i32
+                if to.info.name == "Joint" {
+                    _ = to.set_int(r.joint(t) as i64)
                     return
                 }
                 let x = number(t)
@@ -209,65 +206,56 @@ snode values {
                     r.wrong(t, "a number belongs here")
                     return
                 }
-                if info.kind == reflect.Kind.Float { if info.size == 8 { (at as *f64).* = x } else { (at as *f32).* = x as f32 } } else {
-                    let whole = math.round(x)
-                    if whole != x || math.abs(x) > 1e9 || info.kind == reflect.Kind.Uint && x < 0.0 {
-                        r.wrong(t, "a whole number belongs here")
-                        return
-                    }
-                    let n = whole as i64
-                    // The lowest bytes come first.
-                    mem.copy_bytes(at, &n as ^u8, info.size)
+                if to.set_float(x) { return }
+                if math.round(x) != x || math.abs(x) > 1e15 {
+                    r.wrong(t, "a whole number belongs here")
+                } else if !to.set_int(x as i64) {
+                    r.wrong(t, "it does not fit here")
                 }
             }
             Bool => {
-                if t.text == "yes" { at[0] = 1 } else if t.text == "no" { at[0] = 0 } else { r.wrong(t, "yes or no belongs here") }
+                if t.text == "yes" || t.text == "no" { _ = to.set_bool(t.text == "yes") } else { r.wrong(t, "yes or no belongs here") }
             }
             Choice => {
-                loop v in info.variants {
-                    if v.name != t.text || v.fields.len > 0 { continue }
-                    let n = v.tag
-                    mem.copy_bytes(at, &n as ^u8, info.tag_size)
-                    return
-                }
-                r.wrong(t, "there is no such case")
+                let v = to.info.variant_named(t.text)
+                if v != null && v.fields.len == 0 { _ = to.set_variant(v) } else { r.wrong(t, "there is no such case") }
             }
             _ => { r.wrong(t, "nothing of its kind can be written") }
         }
     }
-    fn Reader.value(r: *Reader, at: ^u8, info: *reflect.TypeInfo, row: *Row) {
+    fn Reader.value(r: *Reader, to: reflect.Any, row: *Row) {
         let v = row.values
-        let elem = info.elem
-        if info.kind == reflect.Kind.Optional && elem != null && info.flag_at >= 0 {
-            at[info.flag_at] = 1
-            r.value(at, elem, row)
+        let some = to.fill()
+        if some != null {
+            r.value(some, row)
             return
         }
-        if info.kind == reflect.Kind.Array && elem != null {
-            if v.len != info.len {
+        let elem = to.info.elem
+        if to.info.kind == reflect.Kind.Array {
+            if v.len != to.info.len {
                 r.wrong(row.key, "it does not have as many values as it should")
                 return
             }
-            loop i, t in v { r.one(^at[i * elem.size], elem, t) }
+            loop i, t in v {
+                let item = to.element(i)
+                if item != null { r.one(item, t) }
+            }
             return
         }
-        if info.kind == reflect.Kind.Slice && elem != null && info.name != "str" {
+        if to.info.kind == reflect.Kind.Slice && elem != null && !to.is_text() {
             let room = mem.alloc_array[u8](r.b.memory, math.max(v.len, 1) * elem.size + 16)
             // The memory of an arena is not aligned for every type.
             let base = ^room[(16 - (room as u64 % 16) as i64) % 16]
-            loop i, t in v { r.one(^base[i * elem.size], elem, t) }
-            (at as *[]u8).* = mem.view(base, v.len)
+            loop i, t in v { r.one(reflect.Any { ptr: ^base[i * elem.size] as *u8, info: elem }, t) }
+            _ = to.set_slice(base as *u8, v.len)
             return
         }
-        if v.len == 0 && info.kind == reflect.Kind.Bool {
-            at[0] = 1
-            return
-        }
+        if v.len == 0 && to.set_bool(true) { return }
         if v.len != 1 {
             r.wrong(row.key, "one value belongs after it")
             return
         }
-        r.one(at, info, v[0])
+        r.one(to, v[0])
     }
 }
 
@@ -275,15 +263,16 @@ snode values {
 /// The rows whose keys it does not have are for others to read.
 up fn Bound.read[T](b: *Bound, kind: str, name: str, first: T, bad: *lines.Faults) -> T {
     var out = first
+    let to = reflect.of(&out)
     loop i in 0..b.setup.sections.len {
         let s = &b.setup.sections[i]
         if s.kind != kind || s.name != name { continue }
         loop k in 0..s.rows.len {
-            loop f in type_info(T).fields {
+            loop f in to.info.fields {
                 if f.name != s.rows[k].key.text { continue }
                 b.used[i][k] = true
                 var r = Reader { b, bad, line: s.rows[k].line }
-                r.value(^(&out as ^u8)[f.offset], f.info, &s.rows[k])
+                r.value(to.field(&f), &s.rows[k])
             }
         }
     }
@@ -406,7 +395,7 @@ up fn Bound.mask(b: *Bound, name: str) -> ?*mask.Mask {
 // ---------------------------------------------------------------------------
 
 fn put_joint(out: *fmt.StringBuilder, r: *rig.Rig, j: rig.Joint) {
-    out.push_byte(' ')
+    out.write_byte(' ')
     lines.write_name(out, r.names[j as i64], [""][0..0])
 }
 
@@ -418,31 +407,31 @@ up fn of_roles(r: *rig.Rig, h: *humanoid.Humanoid, alloc: mem.Allocator) -> Setu
     defer rig.disown(scratch)
     var out = fmt.StringBuilder.new(scratch)
     let row = fn(out: *fmt.StringBuilder, key: str) { fmt.write(out, "    {}", key) }
-    out.push_str("setup guess\n\nroles\n")
+    out.write_str("setup guess\n\nroles\n")
     loop v in type_info(humanoid.Role).variants {
         let j = h.joints[v.tag]
         if (j as i64) < 0 { continue }
         row(&out, v.name)
         put_joint(&out, r, j)
-        out.push_byte('\n')
+        out.write_byte('\n')
     }
     let (spine, hips) = (h.of(humanoid.Role.Spine), h.of(humanoid.Role.Hips))
     if spine != null {
-        out.push_str("\nmask upper\n   ")
+        out.write_str("\nmask upper\n   ")
         put_joint(&out, r, spine)
-        out.push_str(" 1 over 3\n\nmask lower\n    all 1\n   ")
+        out.write_str(" 1 over 3\n\nmask lower\n    all 1\n   ")
         put_joint(&out, r, spine)
-        out.push_str(" 0\n")
+        out.write_str(" 0\n")
     }
     // A limb that is straight at rest has to be told which way it bends: a knee ahead, an elbow behind.
     let limb = fn(out: *fmt.StringBuilder, r: *rig.Rig, a: rig.Joint, m: rig.Joint, e: rig.Joint, ahead: f32) {
-        out.push_str("    root")
+        out.write_str("    root")
         put_joint(out, r, a)
-        out.push_str("\n    middle")
+        out.write_str("\n    middle")
         put_joint(out, r, m)
-        out.push_str("\n    end")
+        out.write_str("\n    end")
         put_joint(out, r, e)
-        out.push_byte('\n')
+        out.write_byte('\n')
         let ((at, _), (mid, _), (end, _)) = (solve.at_rest(r, a), solve.at_rest(r, m), solve.at_rest(r, e))
         let line = solve.way(end - at)
         if line != null && math.norm(solve.square(mid - at, line)) < 5e-3 * math.distance(at, end) {
@@ -461,7 +450,7 @@ up fn of_roles(r: *rig.Rig, h: *humanoid.Humanoid, alloc: mem.Allocator) -> Setu
             if t != null {
                 row(&out, "toe")
                 put_joint(&out, r, t)
-                out.push_byte('\n')
+                out.write_byte('\n')
             }
             legs += 1
         }
@@ -473,12 +462,12 @@ up fn of_roles(r: *rig.Rig, h: *humanoid.Humanoid, alloc: mem.Allocator) -> Setu
             if goal != null {
                 row(&out, "goal")
                 put_joint(&out, r, goal)
-                out.push_byte('\n')
+                out.write_byte('\n')
             }
             if hint != null {
                 row(&out, "toward")
                 put_joint(&out, r, hint)
-                out.push_byte('\n')
+                out.write_byte('\n')
             }
             // What lies along the forearm beside its joints has a share of the hand's twist, by how far along it is.
             let bone = rig.one(r.rest, hand).at
@@ -487,24 +476,24 @@ up fn of_roles(r: *rig.Rig, h: *humanoid.Humanoid, alloc: mem.Allocator) -> Setu
                 let k = math.dot(at, bone) / math.max(math.dot(bone, bone), 1e-12)
                 if r.parent[j] != la || j as rig.Joint == hand || !(k > 0.05 && k < 1.0) || math.distance(at, bone * k) > 0.05 * math.norm(bone) { continue }
                 let axis = math.normalize(rig.turn_of(r.rest, j as rig.Joint).conj().rotate(bone))
-                out.push_str("\nconstraint")
+                out.write_str("\nconstraint")
                 put_joint(&out, r, j as rig.Joint)
-                out.push_str("\n    joint")
+                out.write_str("\n    joint")
                 put_joint(&out, r, j as rig.Joint)
                 fmt.write(&out, "\n    does Twist\n    axis {:.4} {:.4} {:.4}\n    share {:.2}\n    to", axis.x, axis.y, axis.z, k)
                 put_joint(&out, r, hand)
-                out.push_byte('\n')
+                out.write_byte('\n')
             }
         }
     }
     if legs > 0 && hips != null {
-        out.push_str("\nfeet\n    hips")
+        out.write_str("\nfeet\n    hips")
         put_joint(&out, r, hips)
-        out.push_byte('\n')
+        out.write_byte('\n')
     }
     let (chest, neck, head) = (h.of(humanoid.Role.Chest), h.of(humanoid.Role.Neck), h.of(humanoid.Role.Head))
     if head != null {
-        out.push_str("\naim look\n    joints")
+        out.write_str("\naim look\n    joints")
         if chest != null { put_joint(&out, r, chest) }
         if neck != null { put_joint(&out, r, neck) }
         put_joint(&out, r, head)
@@ -580,4 +569,22 @@ test "each name that is not there is told, with its line and column" {
         return
     }
     panic("much is wrong with it")
+}
+
+test type Small = { n: u8 = 0, m: i8 = 0, big: i64 = 0 }
+
+test "a number that does not fit is told" {
+    let m = rig.own(&testing.alloc)
+    defer rig.disown(m)
+    var s = stage.Stage.person(&testing.alloc, 0, 1.0, 1.0, axes.HOME)
+    defer s.free()
+    var bad = lines.Faults.new(m)
+    defer bad.free()
+    let own = read("setup x\nthing one\n    n 300\n    m -128\n    big 5000000000\n", m, &bad) catch { panic("it can be read") }
+    var b = bind(&own, &s.rig, m, &bad) catch { panic("all is there") }
+    defer b.free()
+    let t = b.read("thing", "one", Small {}, &bad)
+    var out = fmt.StringBuilder.new(m)
+    bad.write(&out)
+    assert(t.n == 0 && t.m == -128 && t.big == 5000000000 && out.as_str() == "3:7: it does not fit here: 300\n")
 }

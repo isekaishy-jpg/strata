@@ -6,6 +6,7 @@ use std.time
 use std.mem
 test use std.testing
 
+/// How much a line matters, the least first.
 up type Level =
     | Debug = "DEBUG"
     | Info = "INFO"
@@ -17,7 +18,8 @@ up type Level =
 /// `Logger.to`.
 up type Logger = {
     min_level: Level,
-    start_ticks: i64,
+    // When it was made: an entry says how long after that it is.
+    start_ns: i64,
     use_color: bool = false,
     show_time: bool = true,
     out: io.Writer,
@@ -47,7 +49,7 @@ fn level_ansi(lvl: Level) -> str {
 up fn Logger.to(out: io.Writer, min_level: Level, use_color: bool) -> Logger {
     return Logger {
         min_level: min_level,
-        start_ticks: time.now_ticks(),
+        start_ns: time.now_ns(),
         use_color: use_color,
         show_time: true,
         out: out,
@@ -59,60 +61,74 @@ up fn Logger.new(min_level: Level, use_color: bool) -> Logger {
     return Logger.to(&io.stdout, min_level, use_color)
 }
 
+/// Whether a line of level `lvl` would be written.
 up fn Logger.should_log(l: *Logger, lvl: Level) -> bool {
     return level_rank(lvl) >= level_rank(l.min_level)
 }
 
-up fn Logger.format_entry(l: *Logger, lvl: Level, tag: str, msg: str, sb: *fmt.StringBuilder) {
-    if l.show_time {
-        let ms = time.elapsed_ms(l.start_ticks, time.now_ticks())
-        sb.push_str("[+")
-        sb.push_i64(ms)
-        sb.push_str("ms] ")
-    }
-    if l.use_color {
-        sb.push_str(level_ansi(lvl))
-    }
-    sb.push_str("[")
-    sb.push_str(lvl.text())
-    sb.push_str("]")
-    if l.use_color {
-        sb.push_str("\x1b[0m")
-    }
-    if tag.len > 0 {
-        sb.push_str(" ")
-        sb.push_str(tag)
-        sb.push_str(":")
-    }
-    sb.push_str(" ")
-    sb.push_str(msg)
+// The whole of an entry, its line end too.
+fn Logger.entry(l: *Logger, lvl: Level, tag: str, f: str, args: []fmt.Arg, w: io.Writer) {
+    if l.show_time { fmt.write(w, "[+{}ms] ", (time.now_ns() - l.start_ns) / 1_000_000) }
+    let (on, off) = if l.use_color { (level_ansi(lvl), "\x1b[0m") } else { ("", "") }
+    fmt.write(w, "{}[{}]{} ", on, lvl.text(), off)
+    if tag.len > 0 { fmt.write(w, "{}: ", tag) }
+    fmt.write(w, f, args)
+    let _ = w.write_str("\n")
 }
 
-up fn Logger.log(l: *Logger, lvl: Level, tag: str, msg: str) {
-    if !l.should_log(lvl) {
+// An entry's text in place, while it fits.
+type Line = {
+    bytes: [1024]u8,
+    len: i64,
+    over: bool,
+}
+
+fn Line.write_some(self: *Line, b: []u8) -> i64 {
+    if self.len + b.len > 1024 {
+        self.over = true
+    } else {
+        mem.copy_bytes(^self.bytes[self.len], b.ptr, b.len)
+        self.len += b.len
+    }
+    return b.len
+}
+
+/// An entry: `l.info("net", "{} bytes in {} ms", n, ms)`, its format and values as `fmt.print` takes them. Where
+/// `min_level` keeps it out only the values are worked out. `tag` may be empty. A line written takes 200 ns and
+/// what the writer takes, one kept out 12.
+up fn Logger.log(l: *Logger, lvl: Level, tag: str, f: str, args: []fmt.Arg) {
+    if !l.should_log(lvl) { return }
+    var line = Line { bytes: mem.unfilled(), len: 0, over: false }
+    l.entry(lvl, tag, f, args, &line)
+    if line.over {
+        var sb = fmt.StringBuilder.new(&mem.heap)
+        defer sb.free()
+        l.entry(lvl, tag, f, args, &sb)
+        let _ = l.out.write_str(sb.as_str())
         return
     }
-    var sb = fmt.StringBuilder.new(&mem.heap)
-    defer sb.free()
-    l.format_entry(lvl, tag, msg, &sb)
-    sb.push_byte('\n')
-    let _ = l.out.write_str(sb.as_str())
+    let _ = l.out.write_str(line.bytes[..line.len] as str)
 }
 
-up fn Logger.debug(l: *Logger, tag: str, msg: str) {
-    l.log(Level.Debug, tag, msg)
+/// A line of level `Debug`. Its values are worked out by the caller, but nothing is written or put together where
+/// the level is off; so with the three below.
+up fn Logger.debug(l: *Logger, tag: str, f: str, args: []fmt.Arg) {
+    l.log(Level.Debug, tag, f, args)
 }
 
-up fn Logger.info(l: *Logger, tag: str, msg: str) {
-    l.log(Level.Info, tag, msg)
+/// A line of level `Info`.
+up fn Logger.info(l: *Logger, tag: str, f: str, args: []fmt.Arg) {
+    l.log(Level.Info, tag, f, args)
 }
 
-up fn Logger.warn(l: *Logger, tag: str, msg: str) {
-    l.log(Level.Warn, tag, msg)
+/// A line of level `Warn`.
+up fn Logger.warn(l: *Logger, tag: str, f: str, args: []fmt.Arg) {
+    l.log(Level.Warn, tag, f, args)
 }
 
-up fn Logger.error(l: *Logger, tag: str, msg: str) {
-    l.log(Level.Error, tag, msg)
+/// A line of level `Error`.
+up fn Logger.error(l: *Logger, tag: str, f: str, args: []fmt.Arg) {
+    l.log(Level.Error, tag, f, args)
 }
 
 // =================================================================================
@@ -125,21 +141,6 @@ test "log structured leveled logger" {
     // Below the level asked for, an entry is not written.
     assert(!logger.should_log(Level.Debug))
     assert(logger.should_log(Level.Info) && logger.should_log(Level.Error))
-    // Each entry as `log` writes it, a line each.
-    var sb = fmt.StringBuilder.new(&testing.alloc)
-    defer sb.free()
-    logger.format_entry(Level.Info, "net", "listening", &sb)
-    testing.out(sb.as_str())
-    testing.out("\n")
-    sb.clear()
-    logger.format_entry(Level.Warn, "fs", "slow disk", &sb)
-    testing.out(sb.as_str())
-    testing.out("\n")
-    sb.clear()
-    logger.format_entry(Level.Error, "auth", "denied", &sb)
-    testing.out(sb.as_str())
-    testing.out("\n")
-    assert(testing.printed() == "[INFO] net: listening\n[WARN] fs: slow disk\n[ERROR] auth: denied\n")
 }
 
 test "bug304 a logger writes to any writer" {
@@ -151,4 +152,25 @@ test "bug304 a logger writes to any writer" {
     logger.warn("fs", "slow disk")
     logger.error("auth", "denied")
     assert(held.as_str() == "[WARN] fs: slow disk\n[ERROR] auth: denied\n")
+}
+
+test "an entry takes a format, and one longer than a line has room for" {
+    var held = fmt.StringBuilder.new(&testing.alloc)
+    defer held.free()
+    var logger = Logger.to(&held, Level.Info, false)
+    logger.show_time = false
+    let l = &logger
+    l.info("net", "{} of {:.1} in {{}}", 3, 2.5)
+    l.debug("net", "{}", 1)
+    l.error("", "{:+}", 4)
+    assert(held.as_str() == "[INFO] net: 3 of 2.5 in {}\n[ERROR] +4\n")
+    held.clear()
+    var a = [120 as u8; 3000]
+    l.warn("long", "<{}>", a[..] as str)
+    assert(held.len() == 16 + 3000 && held.as_str()[..15] == "[WARN] long: <x" && held.as_str()[3013..] == "x>\n")
+    held.clear()
+    logger.show_time = true
+    logger.use_color = true
+    logger.info("t", "")
+    assert(held.as_str()[..2] == "[+")
 }

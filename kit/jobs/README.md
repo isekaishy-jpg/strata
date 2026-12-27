@@ -6,7 +6,6 @@ Reference for Strata `v1.10.5`: what the kit holds and what it expects of its ca
 |---|---|
 | `kit.jobs.runtime` | The runtime: three execution classes (High, Mid, Low), each with its own workers and queue; owned tasks, dependencies, groups, cancellation, owner-thread delivery, bounded admission, shutdown, metrics, trace, and borrowed scoped work. |
 | `kit.jobs.parallel` | Typed `map`, `reduce`, `reduce_ranges`, `scan` and `filter` on a runtime class, reproducible across worker counts. |
-| `kit.jobs.pool` | A standalone `Pool` that needs no runtime, and the per-thread `Scratch` arenas both use. |
 
 A short tour is `examples/jobs_basic.str`; a whole pipeline is `examples/jobs_image_baker.str`.
 
@@ -227,19 +226,19 @@ The seeded trials (`kit/tests/jobs_soak.str`) check the first eight rows on ever
 - **Typed throughout.** Each algorithm passes a generic kernel instantiated for its element types to a runtime scope as a function value; no casts are involved.
 - **Reproducible results.** Reduce, scan and filter use fixed partitions (default 4,096 elements) that never depend on the worker count, and combine partials in index order. Results are bit-identical across runs, budgets and classes. Associative operations equal the serial fold; floats may differ from it in the last bits unless `partition >= n`.
 
-## The standalone `Pool` (`kit.jobs.pool`)
+## The simple `Pool` of `std.jobs`
 
 ```
-use kit.jobs.pool as jobs
+use std.jobs
 
 let pool = jobs.Pool.new(&mem.heap, jobs.default_workers()) // one per core, minus one
 defer pool.destroy()
-jobs.parallel_for(pool, n, body, (&ctx) as *u8)             // body(i, ctx) for every i in 0..n
-pool.each(n, body, (&ctx) as *u8)                           // the same, for kits that take an interface
+pool.each(n, body, &ctx)                                    // body(i, &ctx) for every i in 0..n
+pool.each_range(n, part, &ctx)                              // part(from, to, &ctx), for items that cost next to nothing
 ```
 
-- **Pools stay put.** `Pool.new` / `Pool.new_with_queue(alloc, workers, queue_cap)` place the pool on the heap and return a pointer. `destroy` runs queued jobs, joins and frees. A pool with 0 workers runs everything on the calling thread.
-- **`parallel_for` never blocks on the queue.** Helpers are offered with a non-blocking send, and the caller runs what could not be queued. Nested and simultaneous calls make progress with every worker busy and the queue full.
+- **Pools stay put.** `Pool.new` / `Pool.with_queue(alloc, workers, queue_cap)` place the pool on the heap and return a pointer. `destroy` runs queued jobs, joins and frees. A pool with 0 workers runs everything on the calling thread.
+- **`each` never blocks on the queue.** Helpers are offered with a non-blocking send, and the caller runs what could not be queued. Nested and simultaneous calls make progress with every worker busy and the queue full.
 - **Two kinds of submission.**
   - `submit` from outside the pool blocks while the queue is full.
   - `submit` from one of the pool's workers never blocks: it runs the job inline when the queue is full.
@@ -248,7 +247,7 @@ pool.each(n, body, (&ctx) as *u8)                           // the same, for kit
 
 ## Scratch memory
 
-`var sc = jobs.scratch_begin()` opens a scope on the calling thread's own arena, and `sc.end()` gives back everything allocated in it. `&sc` is a `mem.Allocator`.
+`var sc = jobs.Scratch.begin()` opens a scope on the calling thread's own arena, and `sc.end()` gives back everything allocated in it. `&sc` is a `mem.Allocator`.
 - **Never shared between threads.** Nested scopes keep outer memory (they end last-in, first-out).
 - **Misuse stops the program** with a message: using a scope from another thread, allocating from an outer scope while an inner one is open, or ending scopes out of order.
 - **Bounded.** A thread's blocks return to the heap when its outermost scope ends, and a worker's when it exits.
@@ -259,7 +258,7 @@ pool.each(n, body, (&ctx) as *u8)                           // the same, for kit
 | Pool | Runtime |
 |---|---|
 | `Pool.new(alloc, n)` | `Runtime.create(alloc, Config { budget: n })`; pick a class per workload |
-| `parallel_for(pool, n, body, ctx)` | `rt.parallel_for(class, n, body, ctx, ScopeOpts {})` |
+| `pool.each(n, body, ctx)` | `rt.parallel_for(class, n, body, ctx, ScopeOpts {})` |
 | `pool.submit(job, ctx)` + `WaitGroup` | `try_spawn` + `wait`, or a group (`group_open` … `group_wait`) |
 | blocking `submit` when full | `try_spawn` returns `Full`; retry later, or `submit_or_run` for caller-safe work |
 | `pool.wait(&group)` inside a job | express the dependency with `after` (no worker waits), or use a scope |

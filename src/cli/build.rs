@@ -1002,8 +1002,14 @@ fn pass_on(raw: i32) -> Outcome {
 /// folder; made only when a test asks.
 pub(super) fn temp_tests_dir() -> PathBuf {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    env::temp_dir().join(format!("strata_tests_{}_{n}", std::process::id()))
+    // A failed test's folder is kept, and Windows gives a process number out again: an old run's is passed over.
+    loop {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = env::temp_dir().join(format!("strata_tests_{}_{n}", std::process::id()));
+        if !dir.exists() {
+            return dir;
+        }
+    }
 }
 
 /// A fresh path for a built program to run from: files with the same name, tested in parallel,
@@ -1091,5 +1097,29 @@ pub(super) fn check(inv: &Invocation) -> Outcome {
             Err(Failure::Reported)
         }
         Err(e) => Err(Failure::failed(e)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_left_by_an_earlier_run_is_not_taken_for_a_new_one() {
+        // BUGS 790: those the next runs would have had, but for another process with this one's number.
+        let one = temp_tests_dir();
+        let name = one.file_name().unwrap().to_str().unwrap().to_string();
+        let (head, n) = name.rsplit_once('_').unwrap();
+        let n: usize = n.parse().unwrap();
+        let left: Vec<PathBuf> = (n + 1..n + 4).map(|n| one.with_file_name(format!("{head}_{n}"))).collect();
+        for dir in &left {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let next = temp_tests_dir();
+        let fresh = !next.exists() && !left.contains(&next);
+        for dir in &left {
+            std::fs::remove_dir(dir).unwrap();
+        }
+        assert!(fresh, "{}", next.display());
     }
 }

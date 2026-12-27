@@ -8,6 +8,7 @@
 // declaration here is `std.pipe`'s.
 
 use std.trace
+use std.fmt
 use std.io
 use std.mem
 use std.utf8
@@ -23,15 +24,6 @@ let ERROR_NO_DATA: u32 = 232
 
 // Names are UTF-8, as all Strata text is, and go to the `W` calls as UTF-16: the `A` calls
 // would read them in the system's code page, and `\\.\pipe\café` would be another pipe.
-extern "kernel32.dll" fn CreateFileW(
-    file_name: ?^u16,
-    desired_access: u32,
-    share_mode: u32,
-    security_attrs: ?*u8,
-    creation_disp: u32,
-    flags_and_attrs: u32,
-    template_file: ?*u8,
-) -> ?*u8
 extern "kernel32.dll" fn CreateNamedPipeW(
     name: ?^u16,
     open_mode: u32,
@@ -44,9 +36,8 @@ extern "kernel32.dll" fn CreateNamedPipeW(
 ) -> ?*u8
 extern "kernel32.dll" fn ConnectNamedPipe(handle: ?*u8, overlapped: ?*u8) -> i32
 extern "kernel32.dll" fn DisconnectNamedPipe(handle: ?*u8) -> i32
-extern "kernel32.dll" fn FlushFileBuffers(handle: ?*u8) -> i32
-extern "kernel32.dll" fn GetLastError() -> u32
 
+/// What failed.
 up type PipeErr =
     | CreateFailed
     | ConnectFailed
@@ -54,6 +45,7 @@ up type PipeErr =
     | ReadFailed
     | WriteFailed
 
+/// One end of a named pipe, both ways. It is an `io.Reader` and an `io.Writer`.
 up type Pipe = {
     handle: ?*u8,
     /// Why `write_some` or `read_some` failed, the first time one did.
@@ -76,7 +68,7 @@ fn rails_close(h: ?*u8) -> i32 {
     if r != 0 {
         mem.rails_shut()
     }
-    if r == 0 && GetLastError() == 6 {
+    if r == 0 && win32.GetLastError() == 6 {
         var wrote: u32 = 0
         mem.rails_first()
         let msg = "rails native: the program closes a handle that is not open: closed before, or never opened\n"
@@ -120,7 +112,7 @@ up fn Pipe.accept(p: Pipe) -> void ! PipeErr {
     if ConnectNamedPipe(p.handle, null) != 0 { return ok() }
     // One that connected before this was called is no failure, nor is one that has closed again
     // since: what it wrote is there to be read (BUG 741).
-    let why = GetLastError()
+    let why = win32.GetLastError()
     if why != ERROR_PIPE_CONNECTED && why != ERROR_NO_DATA { return err(PipeErr.ConnectFailed) }
     return ok()
 }
@@ -132,7 +124,7 @@ up fn connect(name: str) -> Pipe ! PipeErr {
         return err(PipeErr.OpenFailed)
     }
     defer mem.free_temp(cname as ?^u8)
-    let h = rails_opened(CreateFileW(
+    let h = rails_opened(win32.CreateFileW(
         cname,
         win32.GENERIC_READ | win32.GENERIC_WRITE,
         0,
@@ -151,7 +143,7 @@ up fn connect(name: str) -> Pipe ! PipeErr {
 let MOST: i64 = 0x40000000
 
 /// Write raw bytes to the pipe. Returns number of bytes written.
-up fn Pipe.write_bytes(p: Pipe, data: []u8) -> i64 ! PipeErr {
+up fn Pipe.write(p: Pipe, data: []u8) -> i64 ! PipeErr {
     var done: i64 = 0
     loop {
         let left = data.len - done
@@ -169,12 +161,12 @@ up fn Pipe.write_bytes(p: Pipe, data: []u8) -> i64 ! PipeErr {
 /// Read from the pipe into `buf`, as much as is there and fits. Returns bytes read: 0 at the end of the
 /// stream, once the other side has closed its end and what it wrote has been read, as every
 /// reader in `std` gives.
-up fn Pipe.read_bytes(p: Pipe, buf: []u8) -> i64 ! PipeErr {
+up fn Pipe.read(p: Pipe, buf: []u8) -> i64 ! PipeErr {
     var got: u32 = 0
     let ok_flag = win32.ReadFile(p.handle, buf.ptr, (if buf.len > MOST { MOST } else { buf.len }) as u32, &got, null)
     if ok_flag == 0 {
         // ERROR_BROKEN_PIPE: the other end is closed, which is the end and no failure.
-        if GetLastError() == 109 {
+        if win32.GetLastError() == 109 {
             return ok(0)
         }
         return err(PipeErr.ReadFailed)
@@ -182,19 +174,19 @@ up fn Pipe.read_bytes(p: Pipe, buf: []u8) -> i64 ! PipeErr {
     return ok(got as i64)
 }
 
-/// `write_bytes` as an `io.Writer` has it: 0 when it fails, `failure` saying why.
+/// `write` as an `io.Writer` has it: 0 when it fails, `failure` saying why.
 up fn Pipe.write_some(p: *Pipe, b: []u8) -> i64 {
     let pipe = p.*
-    return pipe.write_bytes(b) catch |e| {
+    return pipe.write(b) catch |e| {
         if p.failure == null { p.failure = e }
         return 0
     }
 }
 
-/// `read_bytes` as an `io.Reader` has it, `failure` saying why it failed.
+/// `read` as an `io.Reader` has it, `failure` saying why it failed.
 up fn Pipe.read_some(p: *Pipe, buf: []u8) -> i64 ! io.IoErr {
     let pipe = p.*
-    let n = pipe.read_bytes(buf) catch |e| {
+    let n = pipe.read(buf) catch |e| {
         if p.failure == null { p.failure = e }
         return err(io.IoErr.Failed)
     }
@@ -202,16 +194,16 @@ up fn Pipe.read_some(p: *Pipe, buf: []u8) -> i64 ! io.IoErr {
 }
 
 /// Read up to `cap` bytes from the pipe into an Arena-allocated NUL-terminated string.
-up fn Pipe.read_str(p: Pipe, cap: i64, arena: mem.Allocator) -> str ! PipeErr {
+test fn Pipe.read_str(p: Pipe, cap: i64, arena: mem.Allocator) -> str ! PipeErr {
     let buf = mem.alloc_bytes(arena, cap + 1)
-    let n = try p.read_bytes(buf[0..cap])
+    let n = try p.read(buf[0..cap])
     buf[n] = 0
     return ok(buf[0..n] as str)
 }
 
 /// Flush pending output buffers on the pipe.
 up fn Pipe.flush(p: Pipe) {
-    FlushFileBuffers(p.handle)
+    win32.FlushFileBuffers(p.handle)
 }
 
 /// Disconnect the server end of a named pipe instance from its client.

@@ -1,6 +1,7 @@
 //! A branch the function's type parameters rule out: `if K == 4 { return m[3] }` for a `K` of 2.
 //! It is not in the program, so its types and its indexes are left to the types that take it, and
-//! only the names in it are looked up: a name spelled wrong is one whatever the types are.
+//! only the names in it are looked up: a name spelled wrong is one whatever the types are. So are those
+//! of a generic function of the program's own that nothing uses, whose body is checked for no type.
 
 use super::*;
 
@@ -343,6 +344,27 @@ impl<'a> Sema<'a> {
         let mut names = self.names(mod_id, scopes, type_subst);
         names.expr(cond).ok()?;
         names.param.then_some(is)
+    }
+
+    /// Tell of each generic function that nothing uses, of the program's own modules, the first name in it
+    /// that is not there.
+    pub(super) fn look_up_unused(&mut self) {
+        let used: HashSet<(ModuleId, &str)> = self.mono_fns.keys().map(|(m, name, _)| (*m, name.as_str())).collect();
+        let own = |m: ModuleId| self.program.modules[m].own;
+        let mut unused: Vec<(ModuleId, String)> = self.fn_templates.keys().filter(|(m, name)| own(*m) && !used.contains(&(*m, name.as_str()))).cloned().collect();
+        unused.sort();
+        for (mod_id, name) in unused {
+            let tmpl = &self.fn_templates[&(mod_id, name)];
+            let type_subst: HashMap<String, Ty> = tmpl.type_params.iter().map(|t| (t.name.clone(), Ty::Void)).collect();
+            let body = tmpl.body.clone();
+            let mut scopes = vec![tmpl.params.iter().map(|p| (p.name.clone(), LocalVar::new(Ty::Void, false))).collect()];
+            let limit = std::mem::replace(&mut self.mod_envs[mod_id].symbols.limit, tmpl.visible);
+            let walked = self.untaken_block(mod_id, &body, &mut scopes, &type_subst);
+            self.mod_envs[mod_id].symbols.limit = limit;
+            if let Err(why) = walked {
+                self.tell(why);
+            }
+        }
     }
 
     /// Look up the names in an expression that is never worked out.

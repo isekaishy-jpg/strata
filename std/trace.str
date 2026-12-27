@@ -8,7 +8,7 @@
 //! program shows each as the function's name and its place in the program.
 //!
 //! Both read one table the compiler fills in once the program's code is laid out. First the address of
-//! `show`, in a windowed program, or 0. Then, in a release build, the functions' names in the order
+//! `show`, in a windowed program, or 0. Then, in a release build, how many functions there are and their names in the order
 //! Windows' own table of them has (the `.pdata` section), each ended by a 0, and nothing before the 0 of
 //! one that is not shown. In a `--debug` build: the address of `crashed` and its place in the code,
 //! how many statements and files there are; then for each statement where its code starts, its file and
@@ -18,6 +18,8 @@
 //! between was inlined (a frame inlined between those two is not shown). This module's own functions
 //! are in neither. Of an object file the program is joined with, both have its functions' names, after
 //! the rest.
+//!
+//! `here` gives the same calls as text, for a program to keep or show itself.
 //!
 //! Nothing here allocates, and little stack is asked for: it may be nearly gone.
 
@@ -37,21 +39,9 @@ extern "kernel32.dll" fn RtlVirtualUnwind(
     frame: *u64,
     kept: ?*u8,
 ) -> ?*u8
-extern "kernel32.dll" fn GetModuleHandleW(name: ?^u16) -> u64
-extern "kernel32.dll" fn GetModuleFileNameW(module: ?*u8, name: ^u16, room: u32) -> u32
-extern "kernel32.dll" fn GetCurrentThreadId() -> u32
 extern "kernel32.dll" fn GetConsoleOutputCP() -> u32
 extern "kernel32.dll" fn SetConsoleOutputCP(page: u32) -> i32
 extern "kernel32.dll" fn MultiByteToWideChar(page: u32, flags: u32, text: ^u8, len: i32, wide: ^u16, room: i32) -> i32
-extern "kernel32.dll" fn CreateThread(
-    attributes: ?*u8,
-    stack: u64,
-    entry: ?*u8,
-    arg: ?*u8,
-    flags: u32,
-    id: ?*u32,
-) -> ?*u8
-extern "kernel32.dll" fn WaitForSingleObject(handle: ?*u8, ms: u32) -> u32
 extern "user32.dll" fn MessageBoxW(owner: ?*u8, text: ^u16, title: ^u16, kind: u32) -> i32
 
 let UTF8: u32 = 65001
@@ -120,18 +110,23 @@ fn say(s: str) {
     }
 }
 
-fn number(n: u64, base: u64) {
-    var digits: [20]u8 = [0; 20]
+// The digits of `n`, at the end of `room`.
+fn digits_of(n: u64, base: u64, room: *[20]u8) -> str {
     var k: i64 = 20
     var v = n
     loop {
         k -= 1
         let d = v % base
-        digits[k] = (d + if d < 10 { '0' as u64 } else { 'a' as u64 - 10 }) as u8
+        room[k] = (d + if d < 10 { '0' as u64 } else { 'a' as u64 - 10 }) as u8
         v = v / base
         if v == 0 { break }
     }
-    say(digits[k..20] as str)
+    return room[k..20] as str
+}
+
+fn number(n: u64, base: u64) {
+    var room: [20]u8 = [0; 20]
+    say(digits_of(n, base, &room))
 }
 
 fn hex(n: u64) {
@@ -165,23 +160,32 @@ fn find(offset: u64) -> i64 {
     return at
 }
 
+// The file of a file and line as the table keeps them.
+fn file_of(p: u64) -> str {
+    let file = HEADER + (word(24) as i64) * 24 + ((p >> 32) as i64) * 16
+    return text_at(word(file) as i64, word(file + 8) as i64)
+}
+
 // One line: a file and line as the table keeps them.
 fn place(p: u64) {
-    let file = HEADER + (word(24) as i64) * 24 + ((p >> 32) as i64) * 16
     say("    ")
-    say(text_at(word(file) as i64, word(file + 8) as i64))
+    say(file_of(p))
     say(":")
     number(p & 0xFFFF_FFFF, 10)
     say("\n")
     flush()
 }
 
-// The call whose code holds the address `at`, if the table has it.
-fn statement(at: u64) -> bool {
+// The entry for the call whose code holds the address `at`, or -1 when the table has none.
+fn entry_of(at: u64) -> i64 {
     // Where the code starts: the address of `crashed` less its place in the code.
     let start = word(8) - word(16)
-    if word(8) == 0 || at < start { return false }
-    let entry = find(at - start)
+    return if word(8) == 0 || at < start { -1 } else { find(at - start) }
+}
+
+// Say the call whose code holds the address `at`, if the table has it.
+fn statement(at: u64) -> bool {
+    let entry = entry_of(at)
     if entry < 0 { return false }
     place(word(entry + 8))
     let called = word(entry + 16)
@@ -197,13 +201,13 @@ fn functions(base: u64) -> u64 {
     return ((header + 0xA0) as *u32).* as u64
 }
 
-// The function numbered `number` in Windows' table, and `at`, an address in it, as a place in the
-// program, which starts at `base`. A `--debug` program has the names of an object file's functions alone.
-fn named(number: u64, at: u64, base: u64) -> bool {
-    var from: i64 = 8
+// The name of the function numbered `number` in Windows' table, or nothing where it has none. A `--debug` program
+// has the names of an object file's functions alone.
+fn name_of(number: u64) -> str {
+    var from: i64 = 16
     var left = number
     if debug_build() {
-        if number < word(40) { return false }
+        if number < word(40) { return "" }
         left -= word(40)
         from = word(48) as i64
     }
@@ -213,9 +217,15 @@ fn named(number: u64, at: u64, base: u64) -> bool {
     }
     var to = from
     loop byte_at(to) != 0 { to += 1 }
-    if to == from { return false }
+    return text_at(from, to - from)
+}
+
+// Say the function numbered `number`, and `at`, an address in it, as a place in the program, which starts at `base`.
+fn named(number: u64, at: u64, base: u64) -> bool {
+    let name = name_of(number)
+    if name.len == 0 { return false }
     say("    ")
-    say(text_at(from, to - from))
+    say(name)
     say(" +")
     hex(at - base)
     say("\n")
@@ -243,7 +253,7 @@ let MOST_SEEN: i64 = 1000
 // call: for all but the first that is the byte before the one it returns to, since a call that does
 // not return may be the last thing in its function.
 fn calls() {
-    let program = GetModuleHandleW(null)
+    let program = win32.GetModuleHandleW(null) as u64
     let rsp = (registers() + CONTEXT_RSP) as *u64
     let rip = (registers() + CONTEXT_RIP) as *u64
     var shown: i64 = 0
@@ -284,7 +294,7 @@ var saying: u32 = 0
 // Whether this thread is the one to say it. Where another is, this one waits for it to end the
 // program; it is told no when it is saying it already, and saying it crashed.
 fn first() -> bool {
-    let me = GetCurrentThreadId()
+    let me = win32.GetCurrentThreadId()
     let by = atomic.compare_exchange(&saying, 0, me, atomic.Order.SeqCst)
     if by != 0 && by != me { win32.Sleep(INFINITE) }
     return by == 0
@@ -307,7 +317,7 @@ var title: [260]u16 = [0; 260]
 // On a thread of its own: this one's stack may be nearly gone, and a message box hands the thread it is
 // on what the program's windows are sent.
 extern fn message(arg: ?*u8) -> u32 {
-    let n = GetModuleFileNameW(null, ^title[0], 259) as i64
+    let n = win32.GetModuleFileNameW(null, ^title[0], 259) as i64
     var from: i64 = 0
     loop i in 0..n {
         if title[i] == 0x5C { from = i + 1 }
@@ -320,8 +330,8 @@ extern fn message(arg: ?*u8) -> u32 {
 /// by its address in the table: no other needs user32.dll.
 up fn show() {
     MultiByteToWideChar(UTF8, 0, ^said[0], used as i32, ^wide[0], ROOM as i32)
-    let thread = CreateThread(null, 0, message as *u8, null, 0, null)
-    if thread != null { WaitForSingleObject(thread, INFINITE) }
+    let thread = win32.CreateThread(null, 0, message as *u8, null, 0, null)
+    if thread != null { win32.WaitForSingleObject(thread, INFINITE) }
 }
 
 let CODES: [4]u32 = [0xC000_0094, 0xC000_0095, 0xC000_00FD, 0xC000_001D]
@@ -437,4 +447,71 @@ up fn stop(code: i64) {
 up fn stop_from(code: i64, fault: u64) {
     if debug_build() && first() { stack(fault) }
     win32.ExitProcess(code as u32)
+}
+
+// ---- The same, as text ----
+
+// A line's text, or as much of it as there is room for.
+type Line = {
+    room: []u8,
+    len: i64,
+    fits: bool,
+}
+
+fn Line.add(l: *Line, s: str) {
+    if s.len > l.room.len - l.len {
+        l.fits = false
+        return
+    }
+    loop i in 0..s.len { l.room[l.len + i] = s[i] }
+    l.len += s.len
+}
+
+// `what`, and where in it: a line of its file, or a place in the program. How long the text is with it, or -1 where
+// it has no room.
+fn add_call(room: []u8, len: i64, what: str, between: str, n: u64, base: u64) -> i64 {
+    var l = Line { room: room, len: len, fits: true }
+    var written: [20]u8 = [0; 20]
+    l.add("    ")
+    l.add(what)
+    l.add(between)
+    l.add(digits_of(n, base, &written))
+    l.add("\n")
+    return if l.fits { l.len } else { -1 }
+}
+
+/// The calls that led here, innermost first, a line each, as a crash shows them: `file:line` in a `--debug`
+/// program, or else the function's name and its place in the program. The text is in `room`: the calls that fit,
+/// whole, and at most 62. It is empty in a library and in an object file, which have no names. Five calls deep: 1.7
+/// us.
+up fn here(room: []u8) -> str {
+    // A library's table says nothing.
+    if word(8) == 0 { return "" }
+    var frames: [62]u64 = [0; 62]
+    var n = RtlCaptureStackBackTrace(0, 62, ^frames[0], null) as i64
+    // As in `stack`.
+    if n == 0 { n = RtlCaptureStackBackTrace(0, 62, ^frames[0], null) as i64 }
+    let program = win32.GetModuleHandleW(null) as u64
+    var len: i64 = 0
+    loop i in 0..n {
+        let at = frames[i] - 1
+        var base: u64 = 0
+        let entry = RtlLookupFunctionEntry(at, &base, null)
+        if entry == null || base != program { continue }
+        let line = if debug_build() { entry_of(at) } else { -1 }
+        var more = len
+        if line >= 0 {
+            // Where the code was inlined, the call it was inlined at too.
+            loop k in 0..2 {
+                let p = word(line + 8 + k * 8)
+                if p != 0 && more >= 0 { more = add_call(room, more, file_of(p), ":", p & 0xFFFF_FFFF, 10) }
+            }
+        } else {
+            let name = name_of(((entry as u64) - base - functions(base)) / 12)
+            if name.len > 0 { more = add_call(room, len, name, " +0x", at - base, 16) }
+        }
+        if more < 0 { break }
+        len = more
+    }
+    return room[..len] as str
 }

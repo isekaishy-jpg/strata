@@ -5,6 +5,8 @@
 
 use std.mem
 use std.utf8
+use std.win32
+test use std.sync
 test use std.testing
 
 let CF_UNICODETEXT: u32 = 13
@@ -23,6 +25,19 @@ extern "user32.dll" fn SetClipboardData(format: u32, handle: ?*u8) -> ?*u8
 extern "user32.dll" fn GetClipboardData(format: u32) -> ?*u8
 extern "user32.dll" fn IsClipboardFormatAvailable(format: u32) -> i32
 
+
+// Only one program has the clipboard open at a time, and others look at it when it changes: each has it for a moment.
+// It is tried for a tenth of a second.
+fn open() -> bool {
+    loop _ in 0..20 {
+        if OpenClipboard(null) != 0 { return true }
+        win32.Sleep(5)
+    }
+    return OpenClipboard(null) != 0
+}
+
+/// What failed: opening the clipboard, which another program may have open, having memory, emptying it, putting the
+/// text there, or getting at it; `NoText`: there is something else on it, or nothing.
 up type ClipErr =
     | OpenFailed
     | AllocFailed
@@ -38,7 +53,7 @@ up fn has_text() -> bool {
 
 /// Clear all contents of the Windows clipboard.
 up fn clear() -> void ! ClipErr {
-    if OpenClipboard(null) == 0 {
+    if !open() {
         return err(ClipErr.OpenFailed)
     }
     defer CloseClipboard()
@@ -73,7 +88,7 @@ up fn set_text(s: str) -> i64 ! ClipErr {
     mem.copy_bytes(dst, wide as ^u8, (units + 1) * 2)
     GlobalUnlock(h)
 
-    if OpenClipboard(null) == 0 {
+    if !open() {
         GlobalFree(h)
         return err(ClipErr.OpenFailed)
     }
@@ -93,7 +108,7 @@ up fn set_text(s: str) -> i64 ! ClipErr {
 
 /// Read the clipboard's text into an Arena-allocated NUL-terminated string, as UTF-8.
 up fn get_text(arena: mem.Allocator) -> str ! ClipErr {
-    if OpenClipboard(null) == 0 {
+    if !open() {
         return err(ClipErr.OpenFailed)
     }
     defer CloseClipboard()
@@ -126,6 +141,24 @@ test extern "user32.dll" fn CreateWindowStationW(name: ?^u16, flags: u32, access
 test extern "user32.dll" fn GetProcessWindowStation() -> ?*u8
 test extern "user32.dll" fn SetProcessWindowStation(station: ?*u8) -> i32
 test extern "user32.dll" fn CloseWindowStation(station: ?*u8) -> i32
+
+test extern "user32.dll" fn CreateDesktopW(name: ^u16, device: ?^u16, mode: ?*u8, flags: u32, access: u32, attrs: ?*u8) -> ?*u8
+test extern "user32.dll" fn CreateWindowExW(
+    ex: u32,
+    class: ^u16,
+    title: ?^u16,
+    style: u32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    parent: ?*u8,
+    menu: ?*u8,
+    instance: ?*u8,
+    param: ?*u8,
+) -> ?*u8
+test extern "user32.dll" fn DestroyWindow(window: ?*u8) -> i32
+test extern "user32.dll" fn SetThreadDesktop(desk: ?*u8) -> i32
 
 test type Own = { before: ?*u8, station: ?*u8 }
 
@@ -184,4 +217,35 @@ test "bug696 a text another program put there with no end is read to its own" {
         // Each two bytes are one letter, three bytes long as UTF-8.
         assert(t.len <= size / 2 * 3)
     }
+}
+
+test type Holder = { station: ?*u8, held: sync.Event = sync.Event {}, opened: bool = false }
+
+test fn hold(h: *Holder) -> u32 {
+    SetProcessWindowStation(h.station)
+    let name = ['d' as u16, 0]
+    let desk = CreateDesktopW(^name[0], null, null, 0, 0x1FF, null)
+    SetThreadDesktop(desk)
+    // Of a window, for what no window has open any other thread of the program may open too.
+    let class = ['S' as u16, 'T', 'A', 'T', 'I', 'C', 0]
+    let window = CreateWindowExW(0, ^class[0], null, 0, 0, 0, 0, 0, null, null, null, null)
+    assert(window != null)
+    h.opened = OpenClipboard(window) != 0
+    h.held.set()
+    win32.Sleep(30)
+    CloseClipboard()
+    DestroyWindow(window)
+    return 0
+}
+
+test "a clipboard another thread has open is waited for" {
+    var own = own_clipboard()
+    defer own.give_back()
+    var h = Holder { station: own.station }
+    let t = sync.spawn(hold, &h)
+    h.held.wait()
+    assert(h.opened)
+    assert(OpenClipboard(null) == 0)
+    assert((set_text("after") catch |_| -1) == 5)
+    t.join()
 }

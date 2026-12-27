@@ -97,7 +97,7 @@ e.find.tries = 64
 let less = zstd.compress(data, zstd.Settings { effort: e }, alloc)
 ```
 
-**Many threads.** `many` in a format's settings takes any `format.Many`, and `kit.jobs.pool.Pool` is one. The bytes are the same with it and without, and the allocator may be one for a single thread, such as an `Arena`: the threads take turns at it.
+**Many threads.** `many` in a format's settings takes any `format.Many`, and `std.jobs.Pool` is one. The bytes are the same with it and without, and the allocator may be one for a single thread, such as an `Arena`: the threads take turns at it.
 
 ```strata
 let pool = jobs.Pool.new(alloc, jobs.default_workers())

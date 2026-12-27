@@ -87,6 +87,9 @@ pub struct ProgramModules {
     pub debug_build: bool,
     /// Leave a value nothing in the program uses unworked: for a program to be built.
     pub used_only: bool,
+    /// Work out every value, those of shipped modules too: for whoever is given the checked program to run or
+    /// to look at (`driver::check_with_inputs`), where a build works out the ones it uses once they are known.
+    pub every_value: bool,
     /// `std.reflect`, when it is loaded: known by its place in `std`, not by its file's name.
     pub reflect: Option<ModuleId>,
     /// `std.trace`, in a program: what says why it ends.
@@ -140,6 +143,8 @@ pub struct ModuleLoader<'a> {
     /// Where `std.*` and `kit.*` resolve. `None` when this toolchain's libraries were not found.
     libs: Option<Libraries>,
     path_to_id: HashMap<PathBuf, ModuleId>,
+    /// The true name of each path asked for: Windows is asked once for each in a load.
+    names: std::cell::RefCell<HashMap<PathBuf, PathBuf>>,
     loaded: HashMap<ModuleId, LoadedModule>,
     topo_order: Vec<ModuleId>,
     visiting: Vec<(PathBuf, String)>,
@@ -207,8 +212,18 @@ impl<'a> ModuleLoader<'a> {
         self
     }
 
+    /// `locate::identity`, kept for this load.
+    fn identity(&self, path: &Path) -> std::io::Result<PathBuf> {
+        if let Some(name) = self.names.borrow().get(path) {
+            return Ok(name.clone());
+        }
+        let name = locate::identity(path)?;
+        self.names.borrow_mut().insert(path.to_path_buf(), name.clone());
+        Ok(name)
+    }
+
     fn available_path(&self, path: &Path) -> Option<PathBuf> {
-        if let Ok(canon) = locate::identity(path) {
+        if let Ok(canon) = self.identity(path) {
             return Some(canon);
         }
         self.buffers.get_key_value(path).map(|(key, _)| key.clone())
@@ -228,6 +243,7 @@ impl<'a> ModuleLoader<'a> {
             root_dir,
             libs,
             path_to_id: HashMap::default(),
+            names: Default::default(),
             loaded: HashMap::default(),
             topo_order: Vec::new(),
             visiting: Vec::new(),
@@ -265,7 +281,7 @@ impl<'a> ModuleLoader<'a> {
     }
 
     pub fn load_program(self, entry_file: &Path) -> Result<ProgramModules, Diagnostic> {
-        let canon = locate::identity(entry_file).map_err(|e| {
+        let canon = self.identity(entry_file).map_err(|e| {
             Diagnostic::new(
                 Span::default(),
                 entry_file.display().to_string(),
@@ -287,7 +303,8 @@ impl<'a> ModuleLoader<'a> {
             self.load_tests(path, file_id)?
         } else {
             for file in std::mem::take(&mut self.more) {
-                self.beside.push(locate::identity(&file).map_err(|e| {
+                let real = self.identity(&file);
+                self.beside.push(real.map_err(|e| {
                     Diagnostic::new(Span::default(), file.display().to_string(), format!("failed to open source file: {e}"))
                 })?);
             }
@@ -318,7 +335,7 @@ impl<'a> ModuleLoader<'a> {
         let loads = if self.trace && !dlls.is_empty() { self.load_std("dlls")? } else { None };
         // The program's own modules: the entry, the files loaded beside it, and those in the
         // program's folder that no library names.
-        let root = locate::identity(&self.root_dir).unwrap_or_else(|_| self.root_dir.clone());
+        let root = self.identity(&self.root_dir).unwrap_or_else(|_| self.root_dir.clone());
         let own: Vec<ModuleId> = self
             .loaded
             .values()
@@ -371,6 +388,7 @@ impl<'a> ModuleLoader<'a> {
             },
             debug_build: false,
             used_only: false,
+            every_value: false,
             reflect: self.reflect.map(|id| old_to_new[&id]),
             trace: trace.map(|id| old_to_new[&id]),
             dlls,
@@ -384,7 +402,7 @@ impl<'a> ModuleLoader<'a> {
     /// the object files, each function and variable declared looked for there; and with any object files,
     /// the DLLs named that no package brings. `entry` is the file the program starts from.
     fn brought(&mut self, entry: &Path) -> Result<(Vec<OwnDll>, Pool, Vec<String>), Diagnostic> {
-        let std_dir = self.libs.as_ref().and_then(|libs| locate::identity(&libs.std).ok());
+        let std_dir = self.libs.as_ref().and_then(|libs| self.identity(&libs.std).ok());
         let mut ids: Vec<ModuleId> = self.loaded.values().filter(|m| !std_dir.as_ref().is_some_and(|dir| m.path.starts_with(dir))).map(|m| m.id).collect();
         ids.sort();
         let mut finder = Finder::new(entry, self.libs.as_ref());
@@ -445,7 +463,7 @@ impl<'a> ModuleLoader<'a> {
     /// program needs it (`type_info`, `==` on a record), from wherever it is needed; it imports
     /// nothing, so nothing in the program comes after it. Nor does anything name `std.trace`.
     fn load_std(&mut self, name: &str) -> Result<Option<ModuleId>, Diagnostic> {
-        let Some(path) = self.libs.as_ref().and_then(|libs| locate::identity(&libs.std.join(name).with_extension("str")).ok()) else { return Ok(None) };
+        let Some(path) = self.libs.as_ref().and_then(|libs| self.identity(&libs.std.join(name).with_extension("str")).ok()) else { return Ok(None) };
         match self.path_to_id.get(&path) {
             Some(&id) => Ok(Some(id)),
             None => self.load_file(&path, name, Span::default(), "", None).map(Some),
@@ -456,7 +474,7 @@ impl<'a> ModuleLoader<'a> {
     fn library_name(&self, path: &Path) -> Option<String> {
         let libs = self.libs.as_ref()?;
         let named = |root: &Path, prefix: &str| -> Option<String> {
-            let root = locate::identity(root).ok()?;
+            let root = self.identity(root).ok()?;
             let rel = path.strip_prefix(&root).ok()?.with_extension("");
             let parts: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
             Some(format!("{prefix}.{}", parts.join(".")))
@@ -610,7 +628,10 @@ impl<'a> ModuleLoader<'a> {
                 let hash = content_hash(src.as_bytes());
                 self.read.push((canon_path.to_path_buf(), hash));
                 contents = Some(hash);
-                let tokens = Lexer::new(src, id, &file_name).tokenize()?;
+                let mut tokens = Lexer::new(src, id, &file_name).tokenize()?;
+                if !tested {
+                    crate::parser::leave_tests_out(&mut tokens);
+                }
                 asserts = tokens.windows(2).any(|pair| {
                     matches!(&pair[0].kind, crate::lexer::TokenKind::Ident(name) if name == "assert")
                         && matches!(pair[1].kind, crate::lexer::TokenKind::LParen)
@@ -649,13 +670,13 @@ impl<'a> ModuleLoader<'a> {
             && self
                 .libs
                 .as_ref()
-                .and_then(|libs| locate::identity(&libs.std).ok())
+                .and_then(|libs| self.identity(&libs.std).ok())
                 .is_some_and(|std_dir| !canon_path.starts_with(&std_dir));
         // `std.reflect` itself, known by its place in `std`.
         let std_reflect = self
             .libs
             .as_ref()
-            .and_then(|libs| locate::identity(&libs.std.join("reflect.str")).ok())
+            .and_then(|libs| self.identity(&libs.std.join("reflect.str")).ok())
             .is_some_and(|reflect| reflect == canon_path);
         if std_reflect {
             self.reflect = Some(id);
@@ -716,12 +737,12 @@ impl<'a> ModuleLoader<'a> {
     /// the nearest `strata.toml`, else the program's folder where `source` is in it, else its own.
     fn package_of(&self, source: &Path) -> PathBuf {
         if let Some(libs) = &self.libs {
-            if let Ok(std_dir) = locate::identity(&libs.std)
+            if let Ok(std_dir) = self.identity(&libs.std)
                 && source.starts_with(&std_dir)
             {
                 return std_dir;
             }
-            if let Ok(kits) = locate::identity(&libs.kit)
+            if let Ok(kits) = self.identity(&libs.kit)
                 && let Ok(within) = source.strip_prefix(&kits)
                 && let Some(kit) = within.components().next()
                 && kits.join(kit).is_dir()
@@ -735,7 +756,7 @@ impl<'a> ModuleLoader<'a> {
         {
             return root.to_path_buf();
         }
-        match locate::identity(&self.root_dir) {
+        match self.identity(&self.root_dir) {
             Ok(root) if source.starts_with(&root) => root,
             _ => own.to_path_buf(),
         }

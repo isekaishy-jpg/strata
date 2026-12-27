@@ -22,7 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FUZZERS = ['fuzz_int', 'fuzz_stmt', 'fuzz_match', 'fuzz_float', 'fuzz_loop', 'fuzz_many', 'fuzz_arrays', 'fuzz_rows', 'fuzz_same', 'fuzz_pattern', 'fuzz_ask', 'fuzz_turns', 'fuzz_sweep', 'fuzz_lanes', 'fuzz_search', 'fuzz_kept', 'fuzz_copies', 'fuzz_down', 'fuzz_leave', 'fuzz_checked', 'fuzz_last', 'fuzz_parts', 'fuzz_given', 'fuzz_held',
-           'fuzz_generic', 'fuzz_kits', 'fuzz_text', 'fuzz_world', 'fuzz_frames', 'fuzz_far', 'fuzz_ends', 'fuzz_steps', 'fuzz_nearly', 'fuzz_altered', 'fuzz_rails', 'fuzz_mutate', 'fuzz_marks']
+           'fuzz_generic', 'fuzz_kits', 'fuzz_text', 'fuzz_world', 'fuzz_frames', 'fuzz_far', 'fuzz_ends', 'fuzz_steps', 'fuzz_nearly', 'fuzz_altered', 'fuzz_rails', 'fuzz_mutate', 'fuzz_marks', 'fuzz_back', 'fuzz_always', 'fuzz_fields', 'fuzz_beside']
 
 
 def fuzz(strata, out):

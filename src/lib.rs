@@ -4,6 +4,8 @@ pub mod builtins;
 mod alike;
 mod asked;
 mod choices;
+mod early;
+mod held;
 pub mod cli;
 pub mod codegen;
 pub mod comptime;
@@ -36,6 +38,7 @@ pub mod memory;
 pub mod module;
 pub mod names;
 mod once;
+mod only;
 mod opened;
 mod rows;
 mod stepped;
@@ -110,7 +113,7 @@ pub fn check_file_with_warnings_mode(
     require_main: bool,
 ) -> Result<(IrProgram, Vec<Diagnostic>), Errors> {
     let needs_main = require_main;
-    let result = driver::build(&request(entry_file, std_dir, Product::Check { needs_main, tests: false }))?;
+    let result = driver::build(&BuildRequest { lowered: true, ..request(entry_file, std_dir, Product::Check { needs_main, tests: false }) })?;
     Ok((result.ir, result.warnings))
 }
 
@@ -148,7 +151,7 @@ pub fn compile_tests_source(entry_file: &Path, source: &str, std_dir: Option<Pat
 
 /// Check source held in memory as `strata check` does, without building it.
 pub fn check_source(entry_file: &Path, source: &str, std_dir: Option<PathBuf>) -> Result<IrProgram, Errors> {
-    let request = source_request(entry_file, source, std_dir, Product::Check { needs_main: false, tests: true });
+    let request = BuildRequest { lowered: true, ..source_request(entry_file, source, std_dir, Product::Check { needs_main: false, tests: true }) };
     driver::build(&request).map(|result| result.ir)
 }
 

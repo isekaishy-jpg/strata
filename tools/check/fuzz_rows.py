@@ -122,7 +122,7 @@ class Function:
         if not wide:
             v, at = self.view(n)
             p, x = f'{v}.*', lambda m, i: m['b'][at(i):at(i) + n]
-        return f'math.{op}({p}, {q})', lambda m, i: [COMPARE[op](a, b) for a, b in zip(x(m, i), y(m, i))]
+        return f'cmp.{op}({p}, {q})', lambda m, i: [COMPARE[op](a, b) for a, b in zip(x(m, i), y(m, i))]
 
     def expression(self, n, depth):
         r, t, bits = self.r, self.t, self.bits
@@ -304,7 +304,7 @@ def program(r, _):
         for call in (f'made{n}(given{n})', f'$made{n}({written(s, t)} as {t})'):
             mains.append(f'    let b{len(mains)} = {call}\n    loop k in 0..{SIZE} {{ io.println_i64(b{len(mains)}[k] as i64) }}')
             expect += [wrap(x, 'i64') for x in m['b']]
-    return 'use std.bits\nuse std.io\nuse std.math\n\n' + '\n\n'.join(text) + '\n\nfn main() {\n' + '\n'.join(mains) + '\n}\n', expect
+    return 'use std.bits\nuse std.cmp\nuse std.io\nuse std.math\n\n' + '\n\n'.join(text) + '\n\nfn main() {\n' + '\n'.join(mains) + '\n}\n', expect
 
 
 def main():

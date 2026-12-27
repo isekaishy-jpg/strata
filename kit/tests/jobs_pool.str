@@ -1,7 +1,7 @@
-//! kit.jobs.pool: exactly-once coverage, nesting without deadlock (including a saturated queue),
+//! std.jobs: exactly-once coverage, nesting without deadlock (including a saturated queue),
 //! late helpers after return, WaitGroup + submit + Pool.wait, zero-worker pools, drain-on-destroy,
 //! no leaks, and per-thread Scratch isolation.
-use kit.jobs.pool as jobs
+use std.jobs
 use std.atomic
 use std.mem
 use std.sync
@@ -25,9 +25,9 @@ test "parallel_for runs every index exactly once, across sizes and pool sizes" {
             let hits = mem.alloc_array[i64](alloc, n)
             loop i in 0..n { hits[i] = 0 }
             var c = Counts { hits: hits, n: n }
-            jobs.parallel_for(pool, n, count_body, (&c) as *u8)
+            pool.each(n, count_body, (&c) as *u8)
             loop i in 0..n { assert(hits[i] == 1) }
-            mem.free_array[i64](alloc, hits, n)
+            mem.free_array(alloc, hits, n)
         }
     }
 }
@@ -41,7 +41,7 @@ fn inner_body(i: i64, ctx: *u8) {
 
 fn outer_body(i: i64, ctx: *u8) {
     let nest = ctx as *Nest
-    jobs.parallel_for(nest.pool, 50, inner_body, ctx)
+    nest.pool.each(50, inner_body, ctx)
 }
 
 test "nested parallel_for from inside bodies completes (no deadlock) with every worker busy" {
@@ -50,7 +50,7 @@ test "nested parallel_for from inside bodies completes (no deadlock) with every 
     defer pool.destroy()
     var nest = Nest { pool: pool }
     // 3 workers + caller all take outer items; each outer item runs an inner loop
-    jobs.parallel_for(pool, 40, outer_body, (&nest) as *u8)
+    pool.each(40, outer_body, (&nest) as *u8)
     assert(atomic.load[i64](&nest.total, atomic.Order.Acquire) == 40 * 50)
 }
 
@@ -68,7 +68,7 @@ test "thousands of short parallel_for calls: late helpers never touch freed stat
     defer pool.destroy()
     var hits = [0 as i64; 4]
     var c = Counts { hits: ^hits[0], n: 4 }
-    loop _ in 0..3000 { jobs.parallel_for(pool, 4, tiny_body, (&c) as *u8) }
+    loop _ in 0..3000 { pool.each(4, tiny_body, (&c) as *u8) }
     loop i in 0..4 { assert(hits[i] == 3000) }
 }
 
@@ -83,8 +83,7 @@ test "submit with a WaitGroup; destroy drains queued jobs; zero-worker pools run
     let alloc = &mem.heap
     let pool = jobs.Pool.new(alloc, 4)
     var cells = [Cell {}; 256]
-    var wg = jobs.WaitGroup {}
-    wg.add(256)
+    var wg = sync.WaitGroup {}
     loop i in 0..256 { pool.submit(bump, (&cells[i]) as *u8, &wg) }
     wg.wait()
     loop i in 0..256 { assert(cells[i].v == 1) }
@@ -96,8 +95,7 @@ test "submit with a WaitGroup; destroy drains queued jobs; zero-worker pools run
     let inline_pool = jobs.Pool.new(alloc, 0)
     assert(inline_pool.worker_count() == 0)
     var one = Cell {}
-    var g2 = jobs.WaitGroup {}
-    g2.add(1)
+    var g2 = sync.WaitGroup {}
     inline_pool.submit(bump, (&one) as *u8, &g2)
     g2.wait()
     assert(one.v == 1)
@@ -142,7 +140,7 @@ fn many_add(i: i64, raw: *u8) {
 
 fn many_job(raw: *u8) {
     let m = raw as *Many
-    loop _ in 0..1025 { jobs.parallel_for(m.pool, 2, many_add, raw) }
+    loop _ in 0..1025 { m.pool.each(2, many_add, raw) }
     m.done.set()
 }
 
@@ -152,7 +150,7 @@ test "regression (Codex): one worker runs 1,025 consecutive nested loops without
     assert(p.worker_count() == 1)
     var m = Many { pool: p }
     p.submit(many_job, (&m) as *u8, null)
-    let completed = m.done.wait_ms(5000)
+    let completed = m.done.wait_within(5000)
     let before = atomic.load[i64](&m.count, atomic.Order.Acquire)
     p.destroy()
     assert(completed)
@@ -174,12 +172,12 @@ fn stress_outer(i: i64, raw: *u8) {
     let st = raw as *Stress
     // each outer item runs its own nested loop over a private slice of `hits`
     var sub = Stress { pool: st.pool, hits: ^st.hits[i * st.n_inner], n_outer: 0, n_inner: st.n_inner }
-    jobs.parallel_for(st.pool, st.n_inner, stress_inner, (&sub) as *u8)
+    st.pool.each(st.n_inner, stress_inner, (&sub) as *u8)
 }
 
 fn stress_thread(raw: *u8) -> u32 {
     let st = raw as *Stress
-    loop _ in 0..20 { jobs.parallel_for(st.pool, st.n_outer, stress_outer, raw) }
+    loop _ in 0..20 { st.pool.each(st.n_outer, stress_outer, raw) }
     return 0
 }
 
@@ -187,12 +185,12 @@ test "saturated queue (2 entries): nested loops from 3 external threads finish e
     loop wi in 0..5 {
         let workers = [1 as i64, 2, 4, 8, 16][wi]
         var ca = CountAlloc {}
-        let p = jobs.Pool.new_with_queue(&ca, workers, 2)
+        let p = jobs.Pool.with_queue(&ca, workers, 2)
         assert(p.worker_count() == workers)
         let n_outer: i64 = 12
         let n_inner: i64 = 9
         var states = [Stress { pool: p, hits: ^[0 as i64; 1][0], n_outer: 0, n_inner: 0 }; 3]
-        var bufs = [mem.alloc_array[i64](&mem.heap, 108), mem.alloc_array[i64](&mem.heap, 108), mem.alloc_array[i64](&mem.heap, 108)]
+        var bufs = [mem.alloc_array[i64](&mem.heap, 108), mem.alloc_array(&mem.heap, 108), mem.alloc_array(&mem.heap, 108)]
         var threads = [sync.Thread { handle: null }; 3]
         loop t in 0..3 {
             loop k in 0..108 { bufs[t][k] = 0 }
@@ -202,7 +200,7 @@ test "saturated queue (2 entries): nested loops from 3 external threads finish e
         loop t in 0..3 { threads[t].join() }
         loop t in 0..3 {
             loop k in 0..108 { assert(bufs[t][k] == 20) } // 20 rounds, each index exactly once per round
-            mem.free_array[i64](&mem.heap, bufs[t], 108)
+            mem.free_array(&mem.heap, bufs[t], 108)
         }
         p.destroy()
         assert(atomic.load[i64](&ca.live, atomic.Order.Acquire) == 0)
@@ -223,8 +221,7 @@ fn child_job(raw: *u8) {
 fn parent_job(raw: *u8) {
     let par = raw as *Parent
     var kids = [Child { cell: par.cells }; 64]
-    var g = jobs.WaitGroup {}
-    g.add(64)
+    var g = sync.WaitGroup {}
     loop k in 0..64 {
         kids[k] = Child { cell: ^par.cells[k] }
         par.pool.submit(child_job, (&kids[k]) as *u8, &g)
@@ -236,11 +233,11 @@ fn parent_job(raw: *u8) {
 
 test "Pool.wait inside a job runs its children (1 worker: group.wait would deadlock); worker submit never blocks" {
     var ca = CountAlloc {}
-    let p = jobs.Pool.new_with_queue(&ca, 1, 4) // tiny queue: most child submits run inline
+    let p = jobs.Pool.with_queue(&ca, 1, 4) // tiny queue: most child submits run inline
     var cells = [0 as i64; 64]
     var par = Parent { pool: p, cells: ^cells[0] }
     p.submit(parent_job, (&par) as *u8, null)
-    assert(par.done.wait_ms(5000))
+    assert(par.done.wait_within(5000))
     loop k in 0..64 { assert(cells[k] == 1) }
     p.destroy()
     assert(atomic.load[i64](&ca.live, atomic.Order.Acquire) == 0)
@@ -258,15 +255,15 @@ type Overlap = {
 }
 
 fn fill_and_hold(o: *Overlap, is_a: bool) {
-    var sc = jobs.scratch_begin()
+    var sc = jobs.Scratch.begin()
     let n: i64 = 4096
     let buf = mem.alloc_array[u8](&sc, n)
     let tag: u8 = if is_a { 0xA5 } else { 0x5A }
     loop k in 0..n { buf[k] = tag }
     if is_a {
-        o.a_lo = buf as u64; o.a_hi = buf as u64 + n as u64; o.a_in.set(); _ = o.b_in.wait_ms(3000)
+        o.a_lo = buf as u64; o.a_hi = buf as u64 + n as u64; o.a_in.set(); _ = o.b_in.wait_within(3000)
     } else {
-        o.b_lo = buf as u64; o.b_hi = buf as u64 + n as u64; o.b_in.set(); _ = o.a_in.wait_ms(3000)
+        o.b_lo = buf as u64; o.b_hi = buf as u64 + n as u64; o.b_in.set(); _ = o.a_in.wait_within(3000)
     }
     // both callers are inside their items now; each must still see only its own bytes
     var intact = true
@@ -280,7 +277,7 @@ fn b_body(i: i64, raw: *u8) { fill_and_hold(raw as *Overlap, false) }
 
 fn caller_a(raw: *u8) -> u32 {
     let o = raw as *Overlap
-    jobs.parallel_for(o.pool, 1, a_body, raw)
+    o.pool.each(1, a_body, raw)
     return 0
 }
 
@@ -290,8 +287,8 @@ test "regression (Codex, adapted): two overlapping external callers never share 
     var o = Overlap { pool: p }
     let t = sync.spawn(caller_a, (&o) as *u8)
     assert(t.handle != null)
-    assert(o.a_in.wait_ms(3000))
-    jobs.parallel_for(p, 1, b_body, (&o) as *u8)
+    assert(o.a_in.wait_within(3000))
+    p.each(1, b_body, (&o) as *u8)
     t.join()
     assert(o.a_ok && o.b_ok)
     assert(o.a_hi <= o.b_lo || o.b_hi <= o.a_lo)
@@ -302,7 +299,7 @@ test "regression (Codex, adapted): two overlapping external callers never share 
 type NestScratch = { pool: *jobs.Pool, bad: i64 = 0 }
 
 fn nest_inner(i: i64, raw: *u8) {
-    var sc = jobs.scratch_begin()
+    var sc = jobs.Scratch.begin()
     let b = mem.alloc_array[i64](&sc, 300)
     loop k in 0..300 { b[k] = -(i + 1) }
     var bad = false
@@ -313,11 +310,11 @@ fn nest_inner(i: i64, raw: *u8) {
 
 fn nest_outer(i: i64, raw: *u8) {
     let ns = raw as *NestScratch
-    var sc = jobs.scratch_begin()
+    var sc = jobs.Scratch.begin()
     let mine = mem.alloc_array[i64](&sc, 5000) // larger than one block step: forces block growth
     loop k in 0..5000 { mine[k] = i * 100000 + k }
     // Inner items run on this same thread too (it is a parallel_for caller), opening nested scopes
-    jobs.parallel_for(ns.pool, 16, nest_inner, raw)
+    ns.pool.each(16, nest_inner, raw)
     var bad = false
     loop k in 0..5000 { if mine[k] != i * 100000 + k { bad = true } }
     sc.end()
@@ -328,6 +325,6 @@ test "Scratch: nested scopes on one thread keep outer data, across workers and c
     let p = jobs.Pool.new(&mem.heap, 4)
     defer p.destroy()
     var ns = NestScratch { pool: p }
-    loop _ in 0..10 { jobs.parallel_for(p, 24, nest_outer, (&ns) as *u8) }
+    loop _ in 0..10 { p.each(24, nest_outer, (&ns) as *u8) }
     assert(ns.bad == 0)
 }

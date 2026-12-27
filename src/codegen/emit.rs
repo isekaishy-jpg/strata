@@ -2001,7 +2001,7 @@ fn share_slots(f: &IrFn, used: &[bool], mut cur_off: usize, disps: &mut [i32]) -
             for u in used {
                 let Some(s) = of[u] else { continue };
                 let safe = match *ins {
-                    Instr::Load { addr, .. } => addr == u,
+                    Instr::Load { addr, .. } | Instr::WideLoad { addr, .. } | Instr::WideStore { addr, .. } => addr == u,
                     Instr::Store { addr, val, .. } => addr == u && val != u,
                     Instr::MemCopy { .. } | Instr::MemZero { .. } => true,
                     Instr::AddImm { .. } | Instr::Copy { .. } => true,
@@ -3142,7 +3142,7 @@ fn emit_math(asm: &mut Asm, op: MathOp, [a, b, c]: [Loc; 3], dst: Loc, ty: IrTy)
             finish(asm, dst, Reg::Rax);
         }
         MathOp::AddOver | MathOp::SubOver | MathOp::MulOver | MathOp::MulOverUnsigned => unreachable!("a question is answered by the flags"),
-        MathOp::Holds(_) | MathOp::Extend | MathOp::Flip | MathOp::Turned | MathOp::Up | MathOp::Down | MathOp::UpBy(_) | MathOp::DownBy(_)
+        MathOp::Holds(_) | MathOp::Extend | MathOp::Narrow | MathOp::LowHalves(_) | MathOp::Flip | MathOp::Turned | MathOp::Up | MathOp::Down | MathOp::UpBy(_) | MathOp::DownBy(_)
         | MathOp::Whole | MathOp::Pick(_) | MathOp::Sides(_) | MathOp::Word | MathOp::Join | MathOp::Spread(..) | MathOp::Widen | MathOp::Negate | MathOp::Item(_) | MathOp::Put(_) | MathOp::Half(_) => unreachable!("a row's, worked by `WideMath`"),
         MathOp::AndNot => {
             let t = result_reg(dst);
@@ -3876,6 +3876,35 @@ fn emit_whole_math(asm: &mut Asm, dst: VReg, op: MathOp, args: [VReg; 3], ty: Ir
                 (_, _, false) => &vex::VPMOVZXDQ,
             };
             asm.vex(v, ymm, t as u8, 0, x, None);
+        }
+        // The low halves of eights are picked; what is narrower is cut where it stands, and packed, which
+        // then loses nothing. A pack works within each half of a row, so the halves are its two operands.
+        MathOp::LowHalves(signed) => {
+            let x = in_lanes(asm, a, SCRATCH, ymm);
+            asm.vex(if signed { &vex::VPMULDQ } else { &vex::VPMULUDQ }, ymm, t as u8, x as u8, lanes_operand(b), None);
+        }
+        MathOp::Narrow => {
+            let IrTy::Wide { of: from, .. } = vreg_types[args[0]] else { unreachable!("a row's type") };
+            let (mut from, mut wide) = (from.bytes(), vreg_types[args[0]].ymm());
+            let mut x = in_lanes(asm, a, SCRATCH, wide);
+            if from == 8 {
+                let high = if wide { asm.vex(&vex::VEXTRACTI128, true, x as u8, 0, SECOND.into(), Some(1)); SECOND } else { x };
+                asm.vex(&vex::VSHUFPS, false, SCRATCH as u8, x as u8, high.into(), Some(0b10_00_10_00));
+                (from, wide, x) = (4, false, SCRATCH);
+            }
+            if from > bytes {
+                asm.vex(&vex::VPCMPEQD, wide, SECOND as u8, SECOND as u8, SECOND.into(), None);
+                let cut = 8 * (from - bytes) as u8;
+                asm.vex(if from == 4 { &vex::VPSRLD } else { &vex::VPSRLW }, wide, 2, SECOND as u8, SECOND.into(), Some(cut));
+                asm.vex(&vex::VPAND, wide, SCRATCH as u8, x as u8, SECOND.into(), None);
+                x = SCRATCH;
+                let high = if wide { asm.vex(&vex::VEXTRACTI128, true, x as u8, 0, SECOND.into(), Some(1)); SECOND } else { x };
+                asm.v3(if from == 4 { &vex::VPACKUSDW } else { &vex::VPACKUSWB }, SCRATCH, x, high);
+                if from == 4 && bytes == 1 {
+                    asm.v3(&vex::VPACKUSWB, SCRATCH, SCRATCH, SCRATCH);
+                }
+            }
+            return write_lanes(asm, to, x, false);
         }
         MathOp::Whole => {
             // One that does not fit comes back as the least there is. All ones where it is 2^31 or more,
@@ -4809,8 +4838,15 @@ fn emit_instr(
                         let wide = matches!(op, BinaryOp::Rotl64 | BinaryOp::Rotr64);
                         // Whether or not it has a register too.
                         if let Made::Small(n) = made[*rhs] {
-                            read_vreg(asm, t, l);
-                            asm.rot_imm8(t, left, wide, n as u8);
+                            let value = in_reg(asm, l, t);
+                            if value == t {
+                                asm.rot_imm8(t, left, wide, n as u8);
+                            } else {
+                                // What is turned stays where it is.
+                                let most = if wide { 63 } else { 31 };
+                                let n = n as u8 & most;
+                                asm.rorx(t, value, wide, if left { n.wrapping_neg() & most } else { n });
+                            }
                         } else {
                             read_vreg(asm, Reg::Rcx, r);
                             read_vreg(asm, t, l);
@@ -5235,7 +5271,7 @@ fn emit_instr(
         }
         Instr::Intrinsic { op: Intrinsic::Fence { order }, .. } => {
             if *order == MemOrder::SeqCst {
-                asm.mfence();
+                asm.fence();
             }
         }
         Instr::Intrinsic { op: Intrinsic::SpinHint, .. } => asm.pause(),

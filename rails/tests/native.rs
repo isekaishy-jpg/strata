@@ -12,7 +12,7 @@ fn home() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf()
 }
 
-const SOURCE: &str = "use std.mem\nuse std.sync\nuse std.vec\n\ntype Two = {\n    a: sync.Mutex = sync.Mutex {},\n    b: sync.Mutex = sync.Mutex {},\n}\n\nfn a_then_b(p: *u8) -> u32 {\n    let s = p as *Two\n    s.a.lock()\n    s.b.lock()\n    s.b.unlock()\n    s.a.unlock()\n    return 0\n}\n\nfn b_then_a(p: *u8) -> u32 {\n    let s = p as *Two\n    s.b.lock()\n    s.a.lock()\n    s.a.unlock()\n    s.b.unlock()\n    return 0\n}\n\ntest \"sound\" {\n    var v = vec.Vec.new[i64](&mem.heap)\n    defer v.free()\n    loop i in 0..1000 {\n        v.push(i)\n    }\n    assert(v.len == 1000)\n    var arena = mem.Arena.new(&mem.heap)\n    defer arena.destroy()\n    let p = arena.alloc(24, 8)\n    assert(p != null)\n}\n\ntest \"past the end\" {\n    let p = mem.heap_alloc(16)\n    let q = (p as u64 + 16) as *u8\n    q.* = 7\n    mem.heap_free(p)\n}\n\ntest \"after free\" {\n    let p = mem.heap_alloc(32)\n    mem.heap_free(p)\n    p[3] = 1\n}\n\ntest \"twice\" {\n    let p = mem.heap_alloc(8)\n    mem.heap_free(p)\n    mem.heap_free(p)\n}\n\ntest \"arena past the end\" {\n    var arena = mem.Arena.new(&mem.heap)\n    defer arena.destroy()\n    let p = arena.alloc(16, 8)\n    if p != null {\n        let q = (p as u64 + 20) as *u8\n        q.* = 1\n    }\n}\n\ntest \"lock order\" {\n    var s = Two {}\n    s.a.init()\n    s.b.init()\n    let t1 = sync.spawn(a_then_b, &s as *u8)\n    t1.join()\n    let t2 = sync.spawn(b_then_a, &s as *u8)\n    t2.join()\n}\n";
+const SOURCE: &str = "use std.mem\nuse std.sync\nuse std.vec\n\ntype Two = {\n    a: sync.Mutex = sync.Mutex {},\n    b: sync.Mutex = sync.Mutex {},\n}\n\nfn a_then_b(p: *u8) -> u32 {\n    let s = p as *Two\n    s.a.lock()\n    s.b.lock()\n    s.b.unlock()\n    s.a.unlock()\n    return 0\n}\n\nfn b_then_a(p: *u8) -> u32 {\n    let s = p as *Two\n    s.b.lock()\n    s.a.lock()\n    s.a.unlock()\n    s.b.unlock()\n    return 0\n}\n\ntest \"sound\" {\n    var v = vec.Vec.new[i64](&mem.heap)\n    defer v.free()\n    loop i in 0..1000 {\n        v.push(i)\n    }\n    assert(v.len == 1000)\n    var arena = mem.Arena.new(&mem.heap)\n    defer arena.destroy()\n    let p = arena.alloc(24, 8)\n    assert(p != null)\n}\n\ntest \"past the end\" {\n    let p = mem.alloc_bytes(&mem.heap, 16)\n    let q = (p as u64 + 16) as *u8\n    q.* = 7\n    mem.free_array(&mem.heap, p, 16)\n}\n\ntest \"after free\" {\n    let p = mem.alloc_bytes(&mem.heap, 32)\n    mem.free_array(&mem.heap, p, 32)\n    p[3] = 1\n}\n\ntest \"twice\" {\n    let p = mem.alloc_bytes(&mem.heap, 8)\n    mem.free_array(&mem.heap, p, 8)\n    mem.free_array(&mem.heap, p, 8)\n}\n\ntest \"arena past the end\" {\n    var arena = mem.Arena.new(&mem.heap)\n    defer arena.destroy()\n    let p = arena.alloc(16, 8)\n    if p != null {\n        let q = (p as u64 + 20) as *u8\n        q.* = 1\n    }\n}\n\ntest \"lock order\" {\n    var s = Two {}\n    let t1 = sync.spawn(a_then_b, &s as *u8)\n    t1.join()\n    let t2 = sync.spawn(b_then_a, &s as *u8)\n    t2.join()\n}\n";
 
 #[test]
 fn the_real_program_stops_where_memory_or_locks_are_misused() {
@@ -42,7 +42,7 @@ fn the_real_program_stops_where_memory_or_locks_are_misused() {
     assert!(err.contains("rails native: 6 tests: 1 clean, 5 with findings"), "{err}");
 }
 
-const HANDLES: &str = "use std.fs\nuse std.mem\nuse std.mmap\nuse std.proc\n\ntest \"processes started and waited for\" {\n    loop i in 0..3 {\n        let rc = proc.run(\"cmd /c exit 0\") catch -1\n        assert(rc == 0)\n    }\n}\n\ntest \"files written, read and mapped\" {\n    let _ = fs.write_file(\"rails_native_probe.txt\", \"hello\") catch |e| {\n        assert(false)\n        return\n    }\n    var arena = mem.Arena.new(&mem.heap)\n    defer arena.destroy()\n    let back = fs.read_file(\"rails_native_probe.txt\", &arena) catch |e| {\n        assert(false)\n        return\n    }\n    assert(back.len == 5)\n    var v = mmap.open(\"rails_native_probe.txt\") catch |e| {\n        assert(false)\n        return\n    }\n    assert(v.bytes().len == 5)\n    v.close()\n}\n\ntest \"a mapped file closed through two copies\" {\n    let _ = fs.write_file(\"rails_native_probe2.txt\", \"hello\") catch |e| {\n        assert(false)\n        return\n    }\n    var a = mmap.open(\"rails_native_probe2.txt\") catch |e| {\n        assert(false)\n        return\n    }\n    var b = a\n    a.close()\n    b.close()\n}\n\ntest \"a mapped file left open\" {\n    let _ = fs.write_file(\"rails_native_probe3.txt\", \"hello\") catch |e| {\n        assert(false)\n        return\n    }\n    var v = mmap.open(\"rails_native_probe3.txt\") catch |e| {\n        assert(false)\n        return\n    }\n    assert(v.bytes().len == 5)\n}\n";
+const HANDLES: &str = "use std.fs\nuse std.mem\nuse std.mmap\nuse std.proc\n\ntest \"processes started and waited for\" {\n    loop i in 0..3 {\n        let rc = proc.run(\"cmd /c exit 0\") catch -1\n        assert(rc == 0)\n    }\n}\n\ntest \"files written, read and mapped\" {\n    let _ = fs.write_file(\"rails_native_probe.txt\", \"hello\") catch |e| {\n        assert(false)\n        return\n    }\n    var arena = mem.Arena.new(&mem.heap)\n    defer arena.destroy()\n    let back = fs.read_file(\"rails_native_probe.txt\", &arena) catch |e| {\n        assert(false)\n        return\n    }\n    assert(back.len == 5)\n    var v = mmap.open(\"rails_native_probe.txt\") catch |e| {\n        assert(false)\n        return\n    }\n    assert(v.slice().len == 5)\n    v.close()\n}\n\ntest \"a mapped file closed through two copies\" {\n    let _ = fs.write_file(\"rails_native_probe2.txt\", \"hello\") catch |e| {\n        assert(false)\n        return\n    }\n    var a = mmap.open(\"rails_native_probe2.txt\") catch |e| {\n        assert(false)\n        return\n    }\n    var b = a\n    a.close()\n    b.close()\n}\n\ntest \"a mapped file left open\" {\n    let _ = fs.write_file(\"rails_native_probe3.txt\", \"hello\") catch |e| {\n        assert(false)\n        return\n    }\n    var v = mmap.open(\"rails_native_probe3.txt\") catch |e| {\n        assert(false)\n        return\n    }\n    assert(v.slice().len == 5)\n}\n";
 
 #[test]
 fn handles_closed_twice_or_left_open_are_found() {
@@ -101,7 +101,7 @@ fn a_block_is_resized_and_freed_as_it_was_made() {
         ("aligned to more", "mem.heap.free(p, 16, 64)", "frees a heap block aligned to 16 bytes as one aligned to 64"),
         ("resized as aligned to more", "let _ = mem.heap.resize(p, 16, 8, 64)", "resizes a heap block aligned to 16 bytes as one aligned to 64"),
         ("aligned to less", "let q = mem.heap.alloc(16, 64)  if q != null { mem.heap.free(q, 16, 8) }", "frees a heap block aligned to 64 bytes as one aligned to 8"),
-        ("by the other heap", "let q = mem.heap.alloc(16, 64)  if q != null { mem.heap_free(q) }", "frees a heap block aligned to 64 bytes as one aligned to 16"),
+        ("by the other heap", "let q = mem.heap.alloc(16, 64)  if q != null { mem.heap.free(q, 16, 16) }", "frees a heap block aligned to 64 bytes as one aligned to 16"),
     ];
     let mut source = String::from("use std.mem\n\ntest \"sound\" {\n    loop a in [1 as u64, 8, 16, 32, 4096][..] {\n        let p = mem.heap.alloc(100, a)\n        if p != null {\n            let n: u64 = if mem.heap.resize(p, 100, 50, a) { 50 } else { 100 }\n            mem.heap.free(p, n, a)\n        }\n        let none = mem.heap.alloc(0, a)\n        if none != null { mem.heap.free(none, 0, a) }\n    }\n}\n");
     for (name, body, _) in uses {
@@ -212,7 +212,7 @@ fn a_module_named_as_one_of_rails_own_is_in_the_stack() {
     let dir = std::env::temp_dir().join(format!("strata_rails_native_twin_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("pipe.str"), "use std.mem\n\nup fn spoil(n: i64) {\n    let p = mem.heap_alloc(16)\n    p[n] = 1\n    mem.heap_free(p)\n}\n").unwrap();
+    fs::write(dir.join("pipe.str"), "use std.mem\n\nup fn spoil(n: i64) {\n    let p = mem.alloc_bytes(&mem.heap, 16)\n    p[n] = 1\n    mem.free_array(&mem.heap, p, 16)\n}\n").unwrap();
     fs::write(dir.join("main.str"), "use pipe\n\nfn main() {\n    pipe.spoil(40)\n}\n").unwrap();
     for check in ["--native", "--memory"] {
         let out = Command::new(RAILS).args([check, "main.str"]).current_dir(&dir).env("STRATA_HOME", home()).env("STRATA_RAILS_COMPILER_BUILD", strata::BUILD).output().unwrap();
@@ -265,10 +265,10 @@ fn a_block_past_all_measure_is_known_or_refused() {
     let dir = std::env::temp_dir().join(format!("strata_rails_native_large_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    let mut source = "use std.mem\n\ntest \"past a large one\" {\n    let n: i64 = 300 << 20\n    let p = mem.heap_alloc(n as u64)\n    p[n] = 1\n}\n".to_string();
+    let mut source = "use std.mem\n\ntest \"past a large one\" {\n    let n: i64 = 300 << 20\n    let p = mem.alloc_bytes(&mem.heap, n)\n    p[n] = 1\n}\n".to_string();
     let sizes = ["1 << 62", "(1 << 63) + 1", "0 -% (4097 as u64)", "0 -% (1 as u64)"];
     for size in sizes {
-        source += &format!("\ntest \"{size}\" expects panic(\"out of memory\") {{\n    let n: u64 = {size}\n    let p = mem.heap_alloc(n)\n    p[0] = 1\n}}\n");
+        source += &format!("\ntest \"{size}\" expects panic(\"out of memory\") {{\n    let n: u64 = {size}\n    let p = mem.heap.alloc(n, 8)\n    if p == null {{ panic(\"out of memory\") }}\n    p[0] = 1\n}}\n");
     }
     fs::write(dir.join("m.str"), source).unwrap();
     for check in ["native", "memory"] {
@@ -326,7 +326,7 @@ fn a_lock_a_wait_takes_again_is_taken_in_order() {
         fn wakes(b: *Both) -> u32 {\n    b.m.lock()\n    b.ready = true\n    b.cv.signal()\n    b.m.unlock()\n    return 0\n}\n\n\
         up fn main() {\n    var b = Both { m: sync.Mutex {}, l: sync.Mutex {}, cv: sync.Cond {}, ready: false }\n    b.FIRST.lock()\n    b.SECOND.lock()\n    \
         let t = sync.spawn(wakes, &b)\n    loop !b.ready { WAIT }\n    b.SECOND.unlock()\n    b.FIRST.unlock()\n    t.join()\n}\n";
-    for wait in ["b.cv.wait(&b.m)", "let _ = b.cv.wait_ms(&b.m, 5000)"] {
+    for wait in ["b.cv.wait(&b.m)", "let _ = b.cv.wait_within(&b.m, 5000)"] {
         for (first, second) in [("m", "l"), ("l", "m")] {
             fs::write(dir.join("w.str"), text.replace("FIRST", first).replace("SECOND", second).replace("WAIT", wait)).unwrap();
             for flags in [&["--native"][..], &["--threads"], &["--threads", "--exact", "--seeds", "1"]] {

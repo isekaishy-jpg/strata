@@ -84,3 +84,12 @@ def compare_lines(stdout, rc, stderr, expected):
     got_lines, want_lines = stdout.split('\n'), want.split('\n')
     at = next((i for i in range(max(len(got_lines), len(want_lines))) if got_lines[i:i + 1] != want_lines[i:i + 1]), 0)
     return f'rc={rc} line {at}: got {got_lines[at:at + 1]} want {want_lines[at:at + 1]} {stderr.strip()[:200]}'
+
+
+def alike(stdout, rc, stderr, expected):
+    """For a program whose answer nobody has worked out, whose `expected` is `[]`: its builds must print the
+    same. With `debug_every=1` they are the `--debug` build and then the release build."""
+    if rc != 0 or not stdout.strip():
+        return f'rc={rc} {stderr.strip()[:200]}'
+    expected.append(stdout)
+    return None if stdout == expected[0] else f'printed {stdout.strip()[:120]!r}, and the --debug build {expected[0].strip()[:120]!r}'

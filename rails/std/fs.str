@@ -9,12 +9,14 @@
 // declaration here is `std.fs`'s.
 
 use std.trace
+use std.fmt
 use std.win32
 use std.io
 use std.mem
 use std.utf8
 use std.vec
 
+/// Why a call failed. The last six are told apart wherever Windows says; the first four are the rest.
 up type FsErr =
     | OpenFailed
     | ReadFailed
@@ -31,20 +33,12 @@ up type FsErr =
 // Paths are UTF-8, as all Strata text is, and go to the `W` calls as UTF-16. The `A` calls
 // would read them in the system's code page, so a name such as `café.txt` would come out
 // as something else.
-extern "kernel32.dll" fn CreateFileW(
-    file_name: ?^u16,
-    desired_access: u32,
-    share_mode: u32,
-    security_attrs: ?*u8,
-    creation_disp: u32,
-    flags_and_attrs: u32,
-    template_file: ?*u8,
-) -> ?*u8
-extern "kernel32.dll" fn GetLastError() -> u32
 extern "kernel32.dll" fn DeleteFileW(file_name: ?^u16) -> i32
-extern "kernel32.dll" fn GetFullPathNameW(name: ?^u16, length: u32, buffer: ?^u16, file_part: ?*u8) -> u32
 extern "kernel32.dll" fn GetFileAttributesExW(name: ?^u16, level: i32, info: *u8) -> i32
-extern "kernel32.dll" fn GetFileAttributesW(file_name: ?^u16) -> u32
+extern "kernel32.dll" fn GetFileInformationByHandle(h: ?*u8, info: *u8) -> i32
+extern "kernel32.dll" fn GetFileInformationByHandleEx(h: ?*u8, class: i32, info: *u8, size: u32) -> i32
+extern "kernel32.dll" fn CreateSymbolicLinkW(at: ?^u16, to: ?^u16, flags: u32) -> u8
+extern "kernel32.dll" fn DeviceIoControl(h: ?*u8, code: u32, from: ?^u8, from_len: u32, into: ?^u8, into_len: u32, got: *u32, overlapped: ?*u8) -> i32
 extern "kernel32.dll" fn SetFileAttributesW(file_name: ?^u16, attributes: u32) -> i32
 extern "kernel32.dll" fn CreateDirectoryW(path_name: ?^u16, security_attrs: ?*u8) -> i32
 extern "kernel32.dll" fn RemoveDirectoryW(path_name: ?^u16) -> i32
@@ -74,7 +68,7 @@ fn rails_close(h: ?*u8) -> i32 {
     if r != 0 {
         mem.rails_shut()
     }
-    if r == 0 && GetLastError() == 6 {
+    if r == 0 && win32.GetLastError() == 6 {
         var wrote: u32 = 0
         mem.rails_first()
         let msg = "rails native: the program closes a handle that is not open: closed before, or never opened\n"
@@ -88,11 +82,17 @@ fn is_invalid_handle(h: ?*u8) -> bool {
     return (h as i64) == -1 || h == null
 }
 
+/// Whether a name with these attributes, and this tag where they say it has one, leads elsewhere: other
+/// things of Windows' have a tag too, such as a file whose contents are kept with those of files like it.
+fn is_link(attrs: u32, tag: u32) -> bool {
+    return (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 && (tag & 0x2000_0000) != 0
+}
+
 type Known = { code: u32, is: FsErr }
 
 // Windows' errors that are told apart. A list, not a `match`, whose table would span the numbers and
 // be in every program that opens a file (PERFORMANCE.md 92).
-let KNOWN: [12]Known = [
+let KNOWN: [13]Known = [
     // A file, a folder, a drive, a computer on the network, a folder it shares.
     Known { code: 2, is: FsErr.NotFound },
     Known { code: 3, is: FsErr.NotFound },
@@ -104,6 +104,8 @@ let KNOWN: [12]Known = [
     // Not permitted, a disk that is not to be written.
     Known { code: 5, is: FsErr.Denied },
     Known { code: 19, is: FsErr.Denied },
+    // A right the user has not been given: to make a symbolic link.
+    Known { code: 1314, is: FsErr.Denied },
     // Open elsewhere and not shared, a part of it locked, waiting to be deleted.
     Known { code: 32, is: FsErr.Busy },
     Known { code: 33, is: FsErr.Busy },
@@ -112,7 +114,7 @@ let KNOWN: [12]Known = [
 
 // Why the call before this one failed, or `other` where it is none of those told apart.
 fn failed(other: FsErr) -> FsErr {
-    let code = GetLastError()
+    let code = win32.GetLastError()
     loop k in KNOWN[..] {
         if k.code == code { return k.is }
     }
@@ -152,13 +154,15 @@ fn write_all(h: ?*u8, data: []u8) -> i64 ! FsErr {
     return ok(done)
 }
 
+/// Write `data` as the whole of the file at `path`, made if it is not there and emptied if it is; gives how many
+/// bytes. If the program or the machine stops on the way, part of it is there.
 up fn write_file(path: str, data: []u8) -> i64 ! FsErr {
     let cpath = path_temp(path)
     if cpath == null {
         return err(FsErr.OpenFailed)
     }
     defer free_path(cpath)
-    let h = rails_opened(CreateFileW(
+    let h = rails_opened(win32.CreateFileW(
         cpath,
         win32.GENERIC_WRITE,
         0,
@@ -183,7 +187,7 @@ up fn read_file(path: str, arena: mem.Allocator) -> []u8 ! FsErr {
         return err(FsErr.OpenFailed)
     }
     defer free_path(cpath)
-    let h = rails_opened(CreateFileW(
+    let h = rails_opened(win32.CreateFileW(
         cpath,
         win32.GENERIC_READ,
         win32.FILE_SHARE_READ,
@@ -232,7 +236,7 @@ up fn read_text(path: str, arena: mem.Allocator) -> str ! FsErr {
 }
 
 /// Delete the file at `path`.
-up fn delete_file(path: str) -> void ! FsErr {
+up fn remove_file(path: str) -> void ! FsErr {
     let cpath = path_temp(path)
     if cpath == null {
         return err(FsErr.OpenFailed)
@@ -251,13 +255,15 @@ fn attributes(path: str) -> u32 {
         return win32.INVALID_FILE_ATTRIBUTES
     }
     defer free_path(cpath)
-    return GetFileAttributesW(cpath)
+    return win32.GetFileAttributesW(cpath)
 }
 
+/// Whether there is a file or folder at `path`. It may be gone a moment later: opening it and seeing is surer.
 up fn exists(path: str) -> bool {
     return attributes(path) != win32.INVALID_FILE_ATTRIBUTES
 }
 
+/// Whether there is a folder at `path`, or a link to one.
 up fn is_dir(path: str) -> bool {
     let attrs = attributes(path)
     if attrs == win32.INVALID_FILE_ATTRIBUTES {
@@ -267,32 +273,100 @@ up fn is_dir(path: str) -> bool {
 }
 
 
-up fn file_size(path: str) -> i64 ! FsErr {
+// 100-nanosecond ticks from 1601 to 1970, where Windows and Unix time begin.
+let EPOCH_DIFFERENCE: i64 = 116444736000000000
+
+/// What Windows knows of a file or a folder without reading it, from `fs.info`.
+up type Info = {
+    /// 0 for a folder.
+    size: i64,
+    is_dir: bool,
+    /// Whether the path itself is a link; the rest is of what it leads to.
+    is_link: bool,
+    /// Whether the file is marked as not to be written or deleted. Its permissions may forbid it as well.
+    read_only: bool,
+    /// Nanoseconds since 1970 (UTC), to Windows' step of 100, as `modified`, when it was last written.
+    created: i64,
+    modified: i64,
+    /// When it was last read, which Windows writes down late or, as a machine may be set, never.
+    accessed: i64,
+}
+
+// Windows' words, in the order both calls below give them: the attributes; the times it was made, read and written,
+// the low half first; the size, the high half first.
+type Words = {
+    attrs: u32,
+    created: [2]u32,
+    accessed: [2]u32,
+    modified: [2]u32,
+    size: [2]u32,
+}
+
+fn nanos(t: [2]u32) -> i64 {
+    return ((t[1] as i64 << 32 | t[0] as i64) - EPOCH_DIFFERENCE) * 100
+}
+
+// The path itself opened, a link or what it leads to, to be asked about and no more: that shuts nobody out and is
+// refused by nobody who has it open.
+fn open_to_ask(cpath: ?^u16, link_itself: bool) -> ?*u8 {
+    // FILE_FLAG_BACKUP_SEMANTICS, without which no folder is opened, and FILE_FLAG_OPEN_REPARSE_POINT.
+    let flags: u32 = if link_itself { 0x0220_0000 } else { 0x0200_0000 }
+    let h = rails_opened(win32.CreateFileW(cpath, 0, 7, null, win32.OPEN_EXISTING, flags, null))
+    return if is_invalid_handle(h) { null } else { h }
+}
+
+/// What there is to know of the file or folder at `path`, in one question. A link is followed: one that leads
+/// nowhere is `NotFound`, as `exists` does not say. 20 us.
+up fn info(path: str) -> Info ! FsErr {
     mem.note_test_input('L', path)
     let cpath = path_temp(path)
-    if cpath == null {
-        return err(FsErr.OpenFailed)
-    }
+    if cpath == null { return err(FsErr.OpenFailed) }
     defer free_path(cpath)
-    let h = rails_opened(CreateFileW(
-        cpath,
-        win32.GENERIC_READ,
-        win32.FILE_SHARE_READ,
-        null,
-        win32.OPEN_EXISTING,
-        win32.FILE_ATTRIBUTE_NORMAL,
-        null,
-    ))
-    if is_invalid_handle(h) {
-        return err(failed(FsErr.OpenFailed))
+    var w = Words { attrs: 0, created: [0; 2], accessed: [0; 2], modified: [0; 2], size: [0; 2] }
+    if GetFileAttributesExW(cpath, 0, (&w) as *u8) == 0 { return err(failed(FsErr.ReadFailed)) }
+    var link = false
+    if (w.attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        let h = open_to_ask(cpath, true)
+        if h == null { return err(failed(FsErr.OpenFailed)) }
+        // FileAttributeTagInfo = 9: the attributes and the tag.
+        var tag: [2]u32 = [0; 2]
+        let told = GetFileInformationByHandleEx(h, 9, (&tag) as *u8, 8)
+        let _ = rails_close(h)
+        link = told != 0 && is_link(tag[0], tag[1])
     }
-    defer rails_close(h)
+    if link {
+        let h = open_to_ask(cpath, false)
+        if h == null { return err(failed(FsErr.OpenFailed)) }
+        defer rails_close(h)
+        // BY_HANDLE_FILE_INFORMATION: the same words, with the disk's number before the size.
+        var all: [13]u32 = [0; 13]
+        if GetFileInformationByHandle(h, (&all) as *u8) == 0 { return err(failed(FsErr.ReadFailed)) }
+        w = Words { attrs: all[0], created: [all[1], all[2]], accessed: [all[3], all[4]], modified: [all[5], all[6]], size: [all[8], all[9]] }
+    }
+    let is_dir = (w.attrs & win32.FILE_ATTRIBUTE_DIRECTORY) != 0
+    return ok(Info {
+        size: if is_dir { 0 } else { w.size[0] as i64 << 32 | w.size[1] as i64 },
+        is_dir: is_dir,
+        is_link: link,
+        // FILE_ATTRIBUTE_READONLY, which on a folder says something else.
+        read_only: !is_dir && (w.attrs & 1) != 0,
+        created: nanos(w.created),
+        modified: nanos(w.modified),
+        accessed: nanos(w.accessed),
+    })
+}
 
-    var fsize: i64 = 0
-    if win32.GetFileSizeEx(h, &fsize) == 0 {
-        return err(FsErr.ReadFailed)
-    }
-    return ok(fsize)
+/// How many bytes the file at `path` has, also while it is being written.
+up fn file_size(path: str) -> i64 ! FsErr {
+    let i = try info(path)
+    return if i.is_dir { err(FsErr.OpenFailed) } else { ok(i.size) }
+}
+
+/// When the file or folder at `path` was last written, in nanoseconds since 1970 (UTC), to
+/// Windows' 100-nanosecond step: what a build's cache or a store compares to see a file changed.
+up fn modified(path: str) -> i64 ! FsErr {
+    let i = try info(path)
+    return ok(i.modified)
 }
 
 /// Make the folder `path`, in one that is there: `AlreadyExists` if there is something of that name.
@@ -321,6 +395,7 @@ up fn rmdir(path: str) -> void ! FsErr {
     return ok()
 }
 
+/// One thing in a folder.
 up type DirEntry = {
     name: str,
     is_dir: bool,
@@ -373,7 +448,7 @@ up fn DirIter.next(self: *DirIter) -> ?DirEntry ! FsErr {
         if !self.pending {
             if FindNextFileW(self.handle, raw_fd) == 0 {
                 // ERROR_NO_MORE_FILES
-                if GetLastError() == 18 { return ok(null) }
+                if win32.GetLastError() == 18 { return ok(null) }
                 return err(failed(FsErr.ReadFailed))
             }
         }
@@ -392,7 +467,7 @@ up fn DirIter.next(self: *DirIter) -> ?DirEntry ! FsErr {
             name: buf[0..len] as str,
             is_dir: (fd.attrs & win32.FILE_ATTRIBUTE_DIRECTORY) != 0,
             size: sz,
-            is_link: (fd.attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0,
+            is_link: is_link(fd.attrs, fd.reserved0),
         })
     }
 }
@@ -500,7 +575,7 @@ up fn append_file(path: str, data: []u8) -> i64 ! FsErr {
     }
     defer free_path(cpath)
     // OPEN_ALWAYS = 4
-    let h = rails_opened(CreateFileW(
+    let h = rails_opened(win32.CreateFileW(
         cpath,
         win32.GENERIC_WRITE,
         0,
@@ -525,7 +600,6 @@ up fn append_file(path: str, data: []u8) -> i64 ! FsErr {
 // ---------------------------------------------------------------------------------
 
 extern "kernel32.dll" fn SetEndOfFile(h: ?*u8) -> i32
-extern "kernel32.dll" fn FlushFileBuffers(h: ?*u8) -> i32
 
 /// What a file is opened for.
 up type Open =
@@ -550,7 +624,7 @@ up type Seek =
 
 /// A file open. It is a handle, and may be copied; `close` it once. By its address, `&file`, it is an
 /// `io.Writer` and an `io.Reader`; nothing is held back, so many small writes want an
-/// `io.Buffered` over it.
+/// `io.BufferedWriter` over it.
 up type File = {
     h: ?*u8,
     /// Why `write_some` or `read_some` failed, the first time one did: to be looked at once
@@ -579,7 +653,7 @@ up fn open(path: str, how: Open) -> File ! FsErr {
     }
     defer free_path(cpath)
     // Shared for reading, writing and deleting.
-    let h = rails_opened(CreateFileW(cpath, access, 7, null, creation, win32.FILE_ATTRIBUTE_NORMAL, null))
+    let h = rails_opened(win32.CreateFileW(cpath, access, 7, null, creation, win32.FILE_ATTRIBUTE_NORMAL, null))
     if is_invalid_handle(h) {
         return err(failed(FsErr.OpenFailed))
     }
@@ -593,7 +667,7 @@ up fn File.read(f: File, buf: []u8) -> i64 ! FsErr {
     var n: u32 = 0
     if win32.ReadFile(f.h, buf.ptr, part as u32, &n, null) == 0 {
         // ERROR_BROKEN_PIPE: a pipe opened by its name, whose other end has closed.
-        if GetLastError() == 109 { return ok(0) }
+        if win32.GetLastError() == 109 { return ok(0) }
         return err(failed(FsErr.ReadFailed))
     }
     return ok(n as i64)
@@ -602,6 +676,43 @@ up fn File.read(f: File, buf: []u8) -> i64 ! FsErr {
 /// Write the whole of `data` where the file is, or at its end if it was opened to `Append`.
 up fn File.write(f: File, data: []u8) -> void ! FsErr {
     try write_all(f.h, data)
+    return ok()
+}
+
+// An OVERLAPPED that says where: two words of Windows' own, the place, and an event there is none of.
+fn place(at: i64) -> [4]u64 {
+    return [0, 0, at as u64, 0]
+}
+
+/// As `read`, from `at` bytes after the start, wherever the file is: several threads may read one file so, each its
+/// own part. Where the file is changes, so `read` and `write` go beside these only after a `seek`. 64 bytes: 2.2
+/// us, nearly all of it Windows'.
+up fn File.read_at(f: File, buf: []u8, at: i64) -> i64 ! FsErr {
+    if at < 0 { return err(FsErr.ReadFailed) }
+    let part = if buf.len > IO_CHUNK { IO_CHUNK } else { buf.len }
+    var n: u32 = 0
+    var where = place(at)
+    if win32.ReadFile(f.h, buf.ptr, part as u32, &n, (&where) as *u8) == 0 {
+        // ERROR_HANDLE_EOF: it ends before `at`.
+        if win32.GetLastError() == 38 { return ok(0) }
+        return err(failed(FsErr.ReadFailed))
+    }
+    return ok(n as i64)
+}
+
+/// Write the whole of `data` from `at` bytes after the start, as `read_at` reads: past the end leaves zeros
+/// between. Not for a file opened to `Append`, which writes at its end.
+up fn File.write_at(f: File, data: []u8, at: i64) -> void ! FsErr {
+    if at < 0 { return err(FsErr.WriteFailed) }
+    var done: i64 = 0
+    loop done < data.len {
+        let part = if data.len - done > IO_CHUNK { IO_CHUNK } else { data.len - done }
+        var n: u32 = 0
+        var where = place(at + done)
+        if win32.WriteFile(f.h, ^data.ptr[done], part as u32, &n, (&where) as *u8) == 0 { return err(failed(FsErr.WriteFailed)) }
+        if n == 0 { return err(FsErr.WriteFailed) }
+        done += n as i64
+    }
     return ok()
 }
 
@@ -649,12 +760,13 @@ up fn File.set_size(f: File, n: i64) -> void ! FsErr {
 
 /// Wait until what was written is on the disk and not only in Windows' memory.
 up fn File.sync(f: File) -> void ! FsErr {
-    if FlushFileBuffers(f.h) == 0 {
+    if win32.FlushFileBuffers(f.h) == 0 {
         return err(failed(FsErr.WriteFailed))
     }
     return ok()
 }
 
+/// End the use of it. What was written is Windows' to keep by then, though not yet on the disk.
 up fn File.close(f: File) {
     let _ = rails_close(f.h)
 }
@@ -849,6 +961,7 @@ up fn mkdir_all(path: str) -> void ! FsErr {
     return ok()
 }
 
+/// One thing in a folder or in one below it.
 up type WalkEntry = {
     path: str,
     rel_path: str,
@@ -931,7 +1044,7 @@ fn remove_entry(path: str, dir: bool) -> void ! FsErr {
             return ok()
         }
         why = failed(FsErr.WriteFailed)
-        let held = GetFileAttributesW(cpath)
+        let held = win32.GetFileAttributesW(cpath)
         if attempt == 1 || held == win32.INVALID_FILE_ATTRIBUTES || (held & 1) == 0 {
             break
         }
@@ -953,13 +1066,13 @@ up fn full_path(path: str, arena: mem.Allocator) -> str ! FsErr {
     }
     defer mem.free_temp(wide as ?^u8)
     // The length first (with its NUL), then the path.
-    let need = GetFullPathNameW(wide, 0, null, null)
+    let need = win32.GetFullPathNameW(wide, 0, null, null)
     if need == 0 {
         return err(FsErr.OpenFailed)
     }
     let buf = mem.alloc_temp((need as i64) * 2) as ^u16
     defer mem.free_temp(buf as ?^u8)
-    let got = GetFullPathNameW(wide, need, buf, null)
+    let got = win32.GetFullPathNameW(wide, need, buf, null)
     if got == 0 || got >= need {
         return err(FsErr.OpenFailed)
     }
@@ -1021,7 +1134,7 @@ fn remove_tree(path: str, arena: mem.Allocator) -> void ! FsErr {
 /// them. A link (a junction or a symbolic link), whether inside it or `path` itself, is removed
 /// itself; what it points to is left alone. When something cannot be deleted the rest of what was reached before it is
 /// already gone. An empty `path` names no folder, and is an error.
-up fn remove_dir_all(path: str, arena: mem.Allocator) -> void ! FsErr {
+up fn rmdir_all(path: str, arena: mem.Allocator) -> void ! FsErr {
     // Not the folder the program is in, which is what listing an empty path gives.
     if !exists(path) {
         return err(failed(FsErr.OpenFailed))
@@ -1029,23 +1142,112 @@ up fn remove_dir_all(path: str, arena: mem.Allocator) -> void ! FsErr {
     return remove_tree(try exact_path(path, arena), arena)
 }
 
-// 100-nanosecond ticks from 1601 to 1970, where Windows and Unix time begin.
-let EPOCH_DIFFERENCE: i64 = 116444736000000000
+/// Make `at` a symbolic link to `to`, a file or a folder; `to` may be written as seen from the folder `at` is in,
+/// and need not be there, but then it is taken for a file. Windows lets a user make one only where it is set to
+/// developer mode or the program runs as administrator, and it is `Denied` otherwise.
+up fn symlink(to: str, at: str) -> void ! FsErr {
+    let wat = path_temp(at)
+    defer free_path(wat)
+    // As it was given: `path_temp` would write out what the link is to keep short.
+    let wto = utf8.wide_temp(to)
+    defer free_path(wto)
+    if wat == null || wto == null { return err(FsErr.OpenFailed) }
+    // Windows has one kind of link for a file and one for a folder, so what is there is asked, from where the link is.
+    let whole = to.len > 0 && is_path_sep(to[0]) || to.len > 1 && to[1] == ':'
+    var folder = at.len
+    loop folder > 0 && !is_path_sep(at[folder - 1]) { folder -= 1 }
+    if whole { folder = 0 }
+    let seen = mem.alloc_temp(folder + to.len + 1)
+    defer mem.free_temp(seen)
+    mem.copy_bytes(seen, at.ptr, folder)
+    mem.copy_bytes(^seen[folder], to.ptr, to.len)
+    // SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE, and SYMBOLIC_LINK_FLAG_DIRECTORY.
+    let flags: u32 = if is_dir(seen[..folder + to.len] as str) { 3 } else { 2 }
+    if CreateSymbolicLinkW(wat, wto, flags) == 0 { return err(failed(FsErr.WriteFailed)) }
+    return ok()
+}
 
-/// When the file or folder at `path` was last written, in nanoseconds since 1970 (UTC), to
-/// Windows' 100-nanosecond step: what a build's cache or a store compares to see a file changed.
-up fn modified(path: str) -> i64 ! FsErr {
-    let wide = utf8.wide_path(path)
-    if wide == null {
-        return err(FsErr.ReadFailed)
+/// Where the link at `path`, symbolic or a junction, says it leads, copied into `arena`: `ReadFailed` if it is none.
+/// It may be written as seen from the folder the link is in, and may not be there.
+up fn read_link(path: str, arena: mem.Allocator) -> str ! FsErr {
+    let cpath = path_temp(path)
+    if cpath == null { return err(FsErr.OpenFailed) }
+    defer free_path(cpath)
+    let h = open_to_ask(cpath, true)
+    if h == null { return err(failed(FsErr.OpenFailed)) }
+    defer rails_close(h)
+    // FSCTL_GET_REPARSE_POINT, and MAXIMUM_REPARSE_DATA_BUFFER_SIZE.
+    let room: i64 = 16384
+    let data = mem.alloc_temp(room)
+    defer mem.free_temp(data)
+    var got: u32 = 0
+    if DeviceIoControl(h, 0x000900A8, null, 0, data, room as u32, &got, null) == 0 { return err(FsErr.ReadFailed) }
+    // The tag, two lengths, then the places and lengths in bytes of the name Windows goes by and the one to show,
+    // for a symbolic link its flags, and the names.
+    let tag = (data as *u32).*
+    let names: i64 = if tag == 0xA000_000C { 20 } else { 16 }
+    if tag != 0xA000_000C && tag != 0xA000_0003 { return err(FsErr.ReadFailed) }
+    let half = ^data[8] as ^u16
+    var (from, len) = (half[2] as i64, half[3] as i64 / 2)
+    if len == 0 {
+        // Some programs leave out the name to show. The other begins with `\??\`.
+        from = half[0] as i64
+        len = half[1] as i64 / 2
+        if len > 4 && (^data[names + from] as ^u16)[1] == '?' {
+            from += 8
+            len -= 4
+        }
     }
-    defer mem.free_temp(wide as ?^u8)
-    // WIN32_FILE_ATTRIBUTE_DATA: attributes, then the creation, access and write times, each
-    // two u32 words, low first; then the size.
-    var info: [9]u32 = [0; 9]
-    if GetFileAttributesExW(wide, 0, (&info[0]) as *u8) == 0 {
-        return err(failed(FsErr.ReadFailed))
+    if len <= 0 || names + from + len * 2 > got as i64 { return err(FsErr.ReadFailed) }
+    let out = utf8.from_wide(^data[names + from] as ^u16, len, arena)
+    return if out.len == 0 { err(FsErr.OutOfMemory) } else { ok(out) }
+}
+
+// A name nobody has in the folder for what is only needed for a while: the program's number and the clock's,
+// and the round, since a name may be taken all the same.
+fn temp_name(ending: str, round: i64, arena: mem.Allocator) -> str ! FsErr {
+    let dir = try temp_dir(arena)
+    var now: i64 = 0
+    let _ = win32.QueryPerformanceCounter(&now)
+    var n = ((now + round) as u64 ^ (win32.GetCurrentProcessId() as u64 << 40)) *% 0x9E37_79B9_7F4A_7C15
+    let out = mem.alloc_bytes(arena, dir.len + 16 + ending.len)
+    mem.copy_bytes(out, dir.ptr, dir.len)
+    out[dir.len] = '~'
+    loop i in 1..16 {
+        out[dir.len + i] = "0123456789abcdefghijklmnopqrstuv"[(n >> 59) as i64]
+        n <<= 5
+        if i == 12 { n = (now as u64) *% 0xD6E8_FEB8_6659_FD93 }
     }
-    let ticks = ((info[6] as u64) << 32 | (info[5] as u64)) as i64
-    return ok((ticks - EPOCH_DIFFERENCE) * 100)
+    mem.copy_bytes(^out[dir.len + 16], ending.ptr, ending.len)
+    return ok(out[..dir.len + 16 + ending.len] as str)
+}
+
+/// A new, empty file in the user's folder for what is only needed for a while, open to write and to read, and its
+/// path, in `arena`, which ends with `ending`: `".png"`, or nothing. Closing and deleting it are the program's to do.
+up fn temp_file(ending: str, arena: mem.Allocator) -> (File, str) ! FsErr {
+    loop round in 0..100 {
+        let path = try temp_name(ending, round, arena)
+        let cpath = path_temp(path)
+        if cpath == null { return err(FsErr.OpenFailed) }
+        defer free_path(cpath)
+        // CREATE_NEW = 1: never a file, or a link, that somebody has put there.
+        let h = rails_opened(win32.CreateFileW(cpath, win32.GENERIC_READ | win32.GENERIC_WRITE, 7, null, 1, win32.FILE_ATTRIBUTE_NORMAL, null))
+        if !is_invalid_handle(h) { return ok((File { h: h }, path)) }
+        let why = failed(FsErr.OpenFailed)
+        if why != FsErr.AlreadyExists { return err(why) }
+    }
+    return err(FsErr.AlreadyExists)
+}
+
+/// A new folder beside those files, and its path, in `arena`: `rmdir_all` takes it away with what is in it.
+up fn temp_folder(arena: mem.Allocator) -> str ! FsErr {
+    loop round in 0..100 {
+        let path = try temp_name("", round, arena)
+        mkdir(path) catch |why| {
+            if why != FsErr.AlreadyExists { return err(why) }
+            continue
+        }
+        return ok(path)
+    }
+    return err(FsErr.AlreadyExists)
 }

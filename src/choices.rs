@@ -44,10 +44,21 @@ pub(crate) fn form_choices(f: &mut IrFn) -> bool {
     for b in &mut f.blocks {
         comparison_last(b, &uses);
     }
-    let known = Known { addresses: load_addresses(f), uses, truths: truths(f) };
+    // A truth cut to a byte is the same truth.
+    let truths = truths(f);
+    let mut cut = false;
+    for ins in f.blocks.iter_mut().flat_map(|b| &mut b.instrs) {
+        if let Instr::Trunc { dst, src, size: crate::ir::MemSize::B1, signed: false } = *ins
+            && truths.contains(&src)
+        {
+            *ins = Instr::Copy { dst, src };
+            cut = true;
+        }
+    }
+    let known = Known { addresses: load_addresses(f), uses, truths };
     // An `if` inside another may become a choice, which the outer one can then take as part of an
     // arm. Blocks mostly stand outer first.
-    let mut any = false;
+    let mut any = cut;
     for _ in 0..2 {
         let mut changed = false;
         for at in (0..f.blocks.len()).rev() {
@@ -63,7 +74,7 @@ pub(crate) fn form_choices(f: &mut IrFn) -> bool {
 }
 
 /// Put the comparison a branch goes by last in its block, where it is the branch's alone and what
-/// follows it only reads (`math.select(math.lt(a, b), x, y)` loads `x` and `y` after comparing): a
+/// follows it only reads (`math.select(cmp.lt(a, b), x, y)` loads `x` and `y` after comparing): a
 /// float is chosen by the comparison just before the choice (`choose`), and the arms' values were
 /// read from memory before it as they would be after it.
 fn comparison_last(b: &mut crate::ir::BasicBlock, uses: &[usize]) {
@@ -212,13 +223,71 @@ pub(crate) fn ways_on(term: &Terminator) -> Few {
     }
 }
 
+/// What is loaded to be stored somewhere else and for nothing more: nobody waits for it, so where it is
+/// loaded from may be chosen.
+struct Moved {
+    values: HashSet<VReg>,
+    /// Addresses in this function's own slots: what is put there is read again soon.
+    local: HashSet<VReg>,
+}
+
+fn only_moved(f: &IrFn) -> Moved {
+    let mut out = Moved { values: HashSet::default(), local: HashSet::default() };
+    let all = || f.blocks.iter().flat_map(|b| &b.instrs);
+    loop {
+        let before = out.local.len();
+        for ins in all() {
+            match *ins {
+                Instr::SlotAddr { dst, .. } => {
+                    out.local.insert(dst);
+                }
+                Instr::AddImm { dst, src, .. } | Instr::Copy { dst, src } if out.local.contains(&src) => {
+                    out.local.insert(dst);
+                }
+                Instr::BinOp { dst, lhs, rhs, .. } if out.local.contains(&lhs) || out.local.contains(&rhs) => {
+                    out.local.insert(dst);
+                }
+                _ => {}
+            }
+        }
+        if out.local.len() == before {
+            break;
+        }
+    }
+    let mut waited: HashSet<VReg> = HashSet::default();
+    for b in &f.blocks {
+        for ins in &b.instrs {
+            match *ins {
+                Instr::Load { dst, .. } => {
+                    out.values.insert(dst);
+                }
+                Instr::Store { addr, val, .. } if !out.local.contains(&addr) => {
+                    waited.insert(addr);
+                    let _ = val;
+                    continue;
+                }
+                _ => {}
+            }
+            for_each_use(ins, |u| {
+                waited.insert(u);
+            });
+        }
+        for_each_term_use(&b.term, |u| {
+            waited.insert(u);
+        });
+    }
+    out.values.retain(|v| !waited.contains(v));
+    out
+}
+
 fn load_addresses(f: &IrFn) -> HashSet<VReg> {
     let mut made_from: HashMap<VReg, Vec<VReg>> = HashMap::default();
     let mut left: Vec<VReg> = Vec::new();
+    let moved = only_moved(f);
     for ins in f.blocks.iter().flat_map(|b| &b.instrs) {
         match ins {
-            Instr::Load { addr, .. } => left.push(*addr),
-            Instr::MemCopy { src, .. } => left.push(*src),
+            Instr::Load { dst, addr, .. } if !moved.values.contains(dst) => left.push(*addr),
+            Instr::MemCopy { dst, src, .. } if moved.local.contains(dst) => left.push(*src),
             _ => {}
         }
         // What is loaded is not worked out from its address.

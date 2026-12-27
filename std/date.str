@@ -19,10 +19,14 @@ type WinSystemTime = packed {
 
 extern "kernel32.dll" fn GetSystemTime(st: ?*WinSystemTime)
 
+/// `InvalidFormat`: the text is not written as a date and time; `OutOfRange`: it is, of a day or an hour there is
+/// none of.
 up type DateErr =
     | InvalidFormat
     | OutOfRange
 
+/// A day and a time of it, in the Gregorian calendar carried back before its beginning. Which zone's it is, it does
+/// not say: what is made here is UTC.
 up type DateTime = {
     year: i64,
     month: i64,
@@ -231,8 +235,9 @@ fn parse_digits(s: str, off: i64, count: i64) -> i64 ! DateErr {
     return ok(acc)
 }
 
-/// Parse an ISO-8601 / RFC 3339 UTC timestamp `"YYYY-MM-DDTHH:MM:SSZ"` with full calendar
-/// validation. A fraction of a second may follow the seconds (`"...:SS.250Z"`): its first three
+/// Parse an ISO-8601 / RFC 3339 timestamp `"YYYY-MM-DDTHH:MM:SSZ"` with full calendar
+/// validation. In place of the `Z` it may end in how far its clock is ahead of UTC, `+02:00` or
+/// `-03:30`; what is given is UTC either way. A fraction of a second may follow the seconds (`"...:SS.250Z"`): its first three
 /// digits are the milliseconds, and any after them are dropped. The expanded year form that
 /// `format_iso8601` writes for years outside 0..=9999 (a sign and four or more digits, as in
 /// `"+10000-01-01T00:00:00Z"`) is read as well.
@@ -287,14 +292,19 @@ up fn parse_iso8601(s: str) -> DateTime ! DateErr {
             digits += 1
         }
     }
-    if at != s.len - 1 || (s[at] != 'Z' && s[at] != 'z') {
+    var ahead: i64 = 0
+    if at == s.len - 6 && (s[at] == '+' || s[at] == '-') && s[at + 3] == ':' {
+        let (h, min) = (try parse_digits(s, at + 1, 2), try parse_digits(s, at + 4, 2))
+        if h > 23 || min > 59 { return err(DateErr.OutOfRange) }
+        ahead = if s[at] == '-' { -(h * 60 + min) } else { h * 60 + min }
+    } else if at != s.len - 1 || (s[at] != 'Z' && s[at] != 'z') {
         return err(DateErr.InvalidFormat)
     }
 
     if m < 1 || m > 12 || d < 1 || d > days_in_month(y, m) || hh > 23 || mm > 59 || ss > 59 {
         return err(DateErr.OutOfRange)
     }
-    return ok(DateTime {
+    let t = DateTime {
         year: y,
         month: m,
         day: d,
@@ -302,7 +312,202 @@ up fn parse_iso8601(s: str) -> DateTime ! DateErr {
         minute: mm,
         second: ss,
         millis: millis,
-    })
+    }
+    if ahead == 0 { return ok(t) }
+    var utc = from_unix_secs(t.to_unix_secs() - ahead * 60)
+    utc.millis = millis
+    return ok(utc)
+}
+
+let MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+let DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+
+// A part of a pattern: a letter that stands for something and how often it is written, or 0 and one byte of the
+// pattern's own. The longest that means something is taken, and what is left of a longer row begins anew.
+fn part_at(p: str, i: i64) -> (u8, i64) {
+    let c = p[i]
+    let most: i64 = match c {
+        'Y' | 'M' | 'd' => 4
+        'S' => 3
+        'D' | 'H' | 'h' | 'm' | 's' => 2
+        'A' => 1
+        _ => 0
+    }
+    var n: i64 = 0
+    loop n < most && i + n < p.len && p[i + n] == c { n += 1 }
+    let means = match c {
+        'Y' => n == 4 || n == 2
+        'S' => n == 3
+        'd' => n >= 3
+        _ => n > 0
+    }
+    return if means { (c, n) } else { (0, 1) }
+}
+
+// What a number the pattern asks for is, but for the year.
+fn number_of(dt: DateTime, c: u8) -> i64 {
+    return match c {
+        'M' => dt.month
+        'D' => dt.day
+        'H' => dt.hour
+        'h' => (dt.hour + 11) % 12 + 1
+        'm' => dt.minute
+        's' => dt.second
+        _ => dt.millis
+    }
+}
+
+/// Write `dt` as `pattern` shows it, in `arena`: `dt.format("YYYY-MM-DD HH:mm", &arena)`. In the pattern  - `YYYY`
+/// is the year, `YY` its last two digits; - `MM` is the month, `M` with no 0 before it, `MMM` `Jan` and `MMMM`
+/// `January`; - `DD` or `D` is the day, `ddd` `Mon` and `dddd` `Monday`; - `HH` or `H` is the hour, `hh` or `h`
+/// that of twelve, with `A` for `AM` or `PM`; - `mm` or `m` is the minute, `ss` or `s` the second and `SSS` the
+/// thousandths.  Anything else is written as it stands, and so is what is in brackets: `"D MMMM [at] H:mm"`. Names
+/// are English. 290 ns.
+up fn DateTime.format(dt: DateTime, pattern: str, arena: mem.Allocator) -> str {
+    // No part becomes more than nine bytes, `September` and `Wednesday`, nor does a year of up to nine digits.
+    let room = pattern.len * 9 + 20
+    let out = mem.alloc_temp(room)
+    defer mem.free_temp(out)
+    var n: i64 = 0
+    var i: i64 = 0
+    loop i < pattern.len {
+        if pattern[i] == '[' {
+            i += 1
+            loop i < pattern.len && pattern[i] != ']' {
+                out[n] = pattern[i]
+                n += 1
+                i += 1
+            }
+            i += 1
+            continue
+        }
+        let (c, len) = part_at(pattern, i)
+        var name = ""
+        if c == 0 {
+            name = pattern[i..i + 1]
+        } else if c == 'A' {
+            name = if dt.hour < 12 { "AM" } else { "PM" }
+        } else if c == 'M' && len >= 3 {
+            name = if dt.month >= 1 && dt.month <= 12 { MONTHS[dt.month - 1] } else { "???" }
+            if len == 3 { name = name[..3] }
+        } else if c == 'd' {
+            name = DAYS[weekday(dt.year, dt.month, dt.day)]
+            if len == 3 { name = name[..3] }
+        } else if c == 'Y' && len == 4 {
+            // As many digits as it has, and at least four.
+            var year = if dt.year < 0 { 0 -% dt.year } else { dt.year }
+            if dt.year < 0 {
+                out[n] = '-'
+                n += 1
+            }
+            var digits: i64 = 4
+            var top: i64 = 10000
+            loop digits < 18 && year >= top {
+                digits += 1
+                top *= 10
+            }
+            loop k in iter.down(digits, 0) {
+                out[n + k] = '0' + (year % 10) as u8
+                year /= 10
+            }
+            n += digits
+        } else {
+            var v = if c == 'Y' { ((dt.year % 100) + 100) % 100 } else { number_of(dt, c) }
+            let digits = if c != 'Y' && len == 1 { if v > 9 { 2 } else { 1 } } else { len }
+            loop k in iter.down(digits, 0) {
+                out[n + k] = '0' + (v % 10) as u8
+                v /= 10
+            }
+            n += digits
+        }
+        mem.copy_bytes(^out[n], name.ptr, name.len)
+        n += name.len
+        i += len
+    }
+    let to = mem.alloc_bytes(arena, n)
+    mem.copy_bytes(to, out, n)
+    return to[..n] as str
+}
+
+// Which of `names` stands at `s[at]`, whole or its first three letters, in capitals or not.
+fn name_at(s: str, at: i64, names: []str, whole: bool) -> ?(i64, i64) {
+    loop i, name in names {
+        let len = if whole { name.len } else { 3 }
+        if at + len > s.len { continue }
+        var same = true
+        loop k in 0..len { same = same && (s[at + k] | 32) == (name[k] | 32) }
+        if same { return (i, len) }
+    }
+    return null
+}
+
+/// Read what `format` writes with the same `pattern`: `date.parse("7 March 2026, 9:05", "D MMMM YYYY, H:mm")`. `MM`
+/// wants two digits and `M` takes one or two; names are read in capitals or not; `YY` is from 1969 to 2068. What
+/// the pattern does not have is as in 1970-01-01 00:00:00, and anything in `s` that it does not show is
+/// `InvalidFormat`. A day of the week must be the date's. 106 ns.
+up fn parse(s: str, pattern: str) -> DateTime ! DateErr {
+    var dt = DateTime { year: 1970, month: 1, day: 1, hour: 0, minute: 0, second: 0, millis: 0 }
+    var day_name: i64 = -1
+    // The hour of twelve and whether it is after noon, where the pattern has them.
+    var (twelve, after) = (-1, -1)
+    var (i, at) = (0, 0)
+    var quoted = false
+    loop i < pattern.len {
+        if !quoted && pattern[i] == '[' || quoted && pattern[i] == ']' {
+            quoted = !quoted
+            i += 1
+            continue
+        }
+        let (c, len) = if quoted { (0 as u8, 1) } else { part_at(pattern, i) }
+        i += len
+        if c == 0 {
+            if at >= s.len || s[at] != pattern[i - 1] { return err(DateErr.InvalidFormat) }
+            at += 1
+        } else if c == 'A' {
+            if at + 2 > s.len || (s[at + 1] | 32) != 'm' { return err(DateErr.InvalidFormat) }
+            after = match s[at] | 32 {
+                'a' => 0
+                'p' => 1
+                _ => { return err(DateErr.InvalidFormat) }
+            }
+            at += 2
+        } else if len >= 3 && (c == 'M' || c == 'd') {
+            let hit = name_at(s, at, if c == 'M' { MONTHS[..] } else { DAYS[..] }, len == 4)
+            if hit == null { return err(DateErr.InvalidFormat) }
+            let (which, n) = hit
+            if c == 'M' { dt.month = which + 1 } else { day_name = which }
+            at += n
+        } else {
+            let most = if len == 1 { 2 } else { len }
+            var (v, n) = (0, 0)
+            loop n < most && at < s.len && s[at] >= '0' && s[at] <= '9' {
+                v = v * 10 + (s[at] - '0') as i64
+                n += 1
+                at += 1
+            }
+            if n < len { return err(DateErr.InvalidFormat) }
+            match c {
+                'Y' => { dt.year = if len == 4 { v } else { if v < 69 { 2000 + v } else { 1900 + v } } }
+                'M' => { dt.month = v }
+                'D' => { dt.day = v }
+                'H' => { dt.hour = v }
+                'h' => { twelve = v }
+                'm' => { dt.minute = v }
+                's' => { dt.second = v }
+                _ => { dt.millis = v }
+            }
+        }
+    }
+    if at != s.len { return err(DateErr.InvalidFormat) }
+    if twelve != -1 {
+        if twelve < 1 || twelve > 12 { return err(DateErr.OutOfRange) }
+        dt.hour = twelve % 12 + (if after == 1 { 12 } else { 0 })
+    }
+    if dt.month < 1 || dt.month > 12 || dt.day < 1 || dt.day > days_in_month(dt.year, dt.month) || dt.hour > 23 || dt.minute > 59 || dt.second > 59 {
+        return err(DateErr.OutOfRange)
+    }
+    if day_name != -1 && day_name != weekday(dt.year, dt.month, dt.day) { return err(DateErr.OutOfRange) }
+    return ok(dt)
 }
 
 // =================================================================================
@@ -448,4 +653,53 @@ test "bug305 a time keeps its milliseconds when written and read back" {
     assert(back.millis == 250 && back.year == 2026 && back.month == 1 && back.day == 1)
     let before = from_unix_millis(-1)
     assert(before.year == 1969 && before.second == 59 && before.millis == 999 && before.to_unix_millis() == -1)
+}
+
+test "a date written and read as a pattern shows it" {
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    let dt = DateTime { year: 2026, month: 3, day: 7, hour: 21, minute: 5, second: 9, millis: 40 }
+    assert(dt.format("YYYY-MM-DD HH:mm:ss.SSS", &arena) == "2026-03-07 21:05:09.040")
+    assert(dt.format("dddd, D MMMM YYYY [at] h:mm A", &arena) == "Saturday, 7 March 2026 at 9:05 PM")
+    assert(dt.format("ddd D MMM YY, H:m:s [YYYY", &arena) == "Sat 7 Mar 26, 21:5:9 YYYY")
+    assert(dt.format("", &arena) == "" && dt.format("DDMMYYYY", &arena) == "07032026" && dt.format("YYYYYY", &arena) == "202626")
+    var far = dt
+    far.year = -12
+    assert(far.format("YYYY", &arena) == "-0012")
+    far.year = 123456
+    assert(far.format("YYYY", &arena) == "123456")
+    // Every hour of twelve, and each month and day by name, there and back.
+    loop i in 0..800 {
+        let d = from_unix_millis(1_700_000_000_123 + i * 86_400_000 + i * 3_600_000)
+        loop p in ["YYYY-MM-DDTHH:mm:ss.SSSZ", "dddd D MMMM YYYY h:mm:ss A SSS", "ddd, DD MMM YY hh:mm:ssA.SSS"][..] {
+            let back = parse(d.format(p, &arena), p) catch |e| { panic(e.name()) }
+            assert(back == d)
+        }
+    }
+}
+
+test fn fails(s: str, p: str, with: DateErr) -> bool {
+    let _ = parse(s, p) catch |e| { return e == with }
+    return false
+}
+
+test "a date that is not as the pattern shows it" {
+    let (bad, out) = (DateErr.InvalidFormat, DateErr.OutOfRange)
+    assert(fails("2026-3-07", "YYYY-MM-DD", bad) && fails("2026-03-07x", "YYYY-MM-DD", bad) && fails("2026-03", "YYYY-MM-DD", bad))
+    assert(fails("2026-02-29", "YYYY-MM-DD", out) && fails("24:00", "HH:mm", out) && fails("13 PM", "h A", out) && fails("0 AM", "h A", out))
+    assert(fails("Mon 7 Mar 2026", "ddd D MMM YYYY", out) && fails("7 Mrz 2026", "D MMM YYYY", bad) && fails("9 XM", "h A", bad))
+    let noon = parse("12 am", "h A") catch { panic("not read") }
+    assert(noon.hour == 0 && noon.year == 1970)
+}
+
+test "a time with its offset is read as UTC" {
+    let want = DateTime { year: 2023, month: 12, day: 31, hour: 22, minute: 30, second: 5, millis: 250 }
+    loop t in ["2024-01-01T00:30:05.25+02:00", "2023-12-31T19:00:05.250-03:30", "2023-12-31T22:30:05.25Z", "2023-12-31T22:30:05.25-00:00"][..] {
+        assert((parse_iso8601(t) catch { from_unix_secs(0) }) == want)
+    }
+    loop t in ["2024-01-01T00:30:05+0200", "2024-01-01T00:30:05+02", "2024-01-01T00:30:05", "2024-01-01T00:30:05+02:00Z", "2024-01-01T00:30:05+24:00", "2024-01-01T00:30:05+a2:00"][..] {
+        var refused = false
+        let _ = parse_iso8601(t) catch { refused = true  want }
+        assert(refused)
+    }
 }

@@ -415,7 +415,7 @@ mod tests {
     fn rails_copies_that_only_watch_handles_hold_all_the_code_of_std() {
         let std_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("std");
         // What rails does its own way there.
-        let own = ["    assert(n > 0", "    return CloseHandle(h"];
+        let own = ["    assert(n > 0", "    return win32.CloseHandle(h"];
         for (name, copy) in super::MODULES.iter().filter(|(name, _)| !["mem.str", "sync.str"].contains(name)) {
             let copied = code(copy);
             let mut rest = copied.iter();
