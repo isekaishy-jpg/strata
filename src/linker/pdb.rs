@@ -127,6 +127,7 @@ const S_OBJNAME: u16 = 0x1101;
 const S_PUB32: u16 = 0x110E;
 const S_GPROC32: u16 = 0x1110;
 const S_REGREL32: u16 = 0x1111;
+const S_BLOCK32: u16 = 0x1103;
 const S_PROCREF: u16 = 0x1125;
 const S_COMPILE3: u16 = 0x113C;
 /// CodeView's number for RBP.
@@ -551,6 +552,25 @@ fn type_stream(records: &[Vec<u8>], hash_stream: u16) -> (Vec<u8>, Vec<u8>) {
     (h.0, hash.0)
 }
 
+/// A block of names not yet closed: where its record is, where its code starts in the function, and how many
+/// scopes were open before it.
+struct Open {
+    at: usize,
+    from: u32,
+    holds: usize,
+}
+
+impl Open {
+    /// End it, before the code at `to`, and tell its record so.
+    fn close(&self, syms: &mut Buf, to: u32) {
+        let end = syms.len() as u32;
+        syms.bytes(&record(S_END, &[]));
+        // After the record's length, its kind and the block it is in.
+        syms.patch_u32(self.at + 8, end);
+        syms.patch_u32(self.at + 12, to - self.from);
+    }
+}
+
 /// The bytes of the `.pdb`.
 pub fn write_pdb(input: &PdbInput) -> Vec<u8> {
     let obj = input.obj;
@@ -614,14 +634,52 @@ pub fn write_pdb(input: &PdbInput) -> Vec<u8> {
         let by = if f.locals.iter().any(|l| l.from_rsp) { 1 } else { 2 };
         fp.u32((by << 14) | (by << 16));
         syms.bytes(&record(S_FRAMEPROC, &fp.0));
-        for l in &f.locals {
-            let mut r = Buf::default();
-            r.i32(l.offset);
-            r.u32(local_types[l.ty]);
-            r.u16(if l.from_rsp { CV_AMD64_RSP } else { CV_AMD64_RBP });
-            r.name(&l.name);
-            syms.bytes(&record(S_REGREL32, &r.0));
+        // Each name where it can be read, as blocks in one another: from one statement's code to the next, the
+        // blocks with a name that is gone are closed, and one is opened for the names that are new.
+        let mut open: Vec<Open> = Vec::new();
+        // The scopes that are open, each in the one before it, and the place there of each, counted from 1.
+        let mut path: Vec<u32> = Vec::new();
+        let mut place = vec![0usize; f.scopes.len()];
+        for m in &f.lines {
+            let mut new: Vec<u32> = Vec::new();
+            let mut at_scope = m.scope;
+            while at_scope != 0 && place[at_scope as usize] == 0 {
+                new.push(at_scope);
+                at_scope = f.scopes[at_scope as usize].0;
+            }
+            let mut kept = if at_scope == 0 { 0 } else { place[at_scope as usize] };
+            while let Some(last) = open.pop_if(|_| path.len() > kept) {
+                last.close(&mut syms, m.offset);
+                // Of a block that is left in part, what stays is new again.
+                new.extend(path[last.holds..].iter().take(kept.saturating_sub(last.holds)).rev());
+                path.drain(last.holds..).for_each(|s| place[s as usize] = 0);
+                kept = kept.min(last.holds);
+            }
+            if new.is_empty() {
+                continue;
+            }
+            let mut b = Buf::default();
+            b.u32(open.last().map_or(at, |o| o.at as u32)); // the block it is in, or the function
+            b.u32(0); // its end and its length, told when it is closed
+            b.u32(0);
+            b.u32(f.offset as u32 + m.offset);
+            b.u16(1);
+            b.cstr("");
+            open.push(Open { at: syms.len(), from: m.offset, holds: path.len() });
+            syms.bytes(&record(S_BLOCK32, &b.0));
+            for &s in new.iter().rev() {
+                path.push(s);
+                place[s as usize] = path.len();
+                let Some(l) = f.scopes[s as usize].1.map(|l| &f.locals[l]) else { continue };
+                let mut r = Buf::default();
+                r.i32(l.offset);
+                r.u32(local_types[l.ty]);
+                r.u16(if l.from_rsp { CV_AMD64_RSP } else { CV_AMD64_RBP });
+                r.name(&l.name);
+                syms.bytes(&record(S_REGREL32, &r.0));
+            }
         }
+        open.into_iter().rev().for_each(|o| o.close(&mut syms, f.size as u32));
         let end_at = syms.len() as u32;
         syms.bytes(&record(S_END, &[]));
         // pEnd is the offset of the S_END, 4 bytes into the record (after its length and kind).

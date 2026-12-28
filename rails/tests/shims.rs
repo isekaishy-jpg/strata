@@ -716,3 +716,199 @@ fn every_variable_is_given_in_order_and_its_block_given_back() {
         assert!(err.contains("a block from GetEnvironmentStringsW") && err.matches("never freed").count() == 1, "{err}");
     }
 }
+
+#[test]
+fn test_bug798_a_file_is_read_and_written_at_the_place_asked_for() {
+    let src = r#"use std.fs
+use std.win32
+
+up fn main() -> i64 {
+    fs.write_file("at.txt", ^"hello"[..]) catch { return 1 }
+    let f = fs.open("at.txt", fs.Open.Update) catch { return 2 }
+    var b: [8]u8 = [0; 8]
+    if (f.read_at(b[..], 1) catch -1) != 4 || b[0] != 'e' || (f.position() catch -1) != 5 { return 3 }
+    if (f.read_at(b[..], 5) catch -1) != 0 || (f.read_at(b[..], 99) catch -1) != 0 { return 4 }
+    f.write_at(^"XY"[..], 7) catch { return 5 }
+    if (f.size() catch -1) != 9 || (f.position() catch -1) != 9 { return 6 }
+    f.write_at(^"J"[..], 0) catch { return 7 }
+    f.write(^"e"[..]) catch { return 8 }
+    if (f.read_at(b[..], 0) catch -1) != 8 || b[0] != 'J' || b[1] != 'e' || b[5] != 0 || b[7] != 'X' { return 9 }
+    // What Windows writes back, at the end of the file too, and the two places that are none.
+    var over: [4]u64 = [7, 7, 9, 0]
+    var n: u32 = 9
+    if win32.ReadFile(f.h, ^b[0], 2, &n, (&over) as *u8) != 0 || win32.GetLastError() != 38 || n != 0 || over[0] != 0xC0000011 { return 10 }
+    over = [7, 7, 0xFFFF_FFFF_FFFF_FFFF, 0]
+    if win32.WriteFile(f.h, "Z".ptr, 1, &n, (&over) as *u8) == 0 || n != 1 || over[0] != 0 || over[1] != 1 { return 11 }
+    if (f.size() catch -1) != 10 { return 12 }
+    over[2] = 0x8000_0000_0000_0000
+    if win32.WriteFile(f.h, "Z".ptr, 1, &n, (&over) as *u8) != 0 || win32.GetLastError() != 87 { return 13 }
+    f.close()
+    return 0
+}
+"#;
+    for extra in [&[][..], &["--isolate"]] {
+        let (_, _, err) = rails("bug798", src, extra);
+        assert!(err.contains("exit code 0") && !err.contains("finding"), "{extra:?} {err}");
+    }
+}
+
+#[test]
+fn test_bug799_an_empty_folder_is_listed_by_a_long_path() {
+    let src = r#"use std.fmt
+use std.fs
+use std.mem
+
+up fn main() -> i64 {
+    var a = mem.Arena.new(&mem.heap)
+    defer a.destroy()
+    fs.mkdir_all("d/in") catch { return 1 }
+    let long = fs.full_path("d/in", &a) catch { return 2 }
+    let none = fs.list_dir(fmt.format(&a, "\\\\?\\{}", long), &a) catch { return 3 }
+    if none.len != 0 { return 4 }
+    fs.rmdir_all("d", &a) catch { return 5 }
+    return if fs.exists("d") { 6 } else { 0 }
+}
+"#;
+    for extra in [&[][..], &["--isolate"]] {
+        let (_, _, err) = rails("bug799", src, extra);
+        assert!(err.contains("exit code 0") && !err.contains("finding"), "{extra:?} {err}");
+    }
+}
+
+#[test]
+fn test_bug800_what_a_name_makes_the_same_is_not_run_as_two() {
+    let src = "extern \"kernel32.dll\" fn CreateEventW(sec: ?*u8, manual: i32, set: i32, name: ?^u16) -> ?*u8\n\nup fn main() -> i64 {\n    let n: [2]u16 = ['a', 0]\n    \
+        let a = CreateEventW(null, 1, 0, NAME)\n    return if a == null { 1 } else { 0 }\n}\n";
+    let (_, _, none) = rails("bug800n", &src.replace("NAME", "null"), &[]);
+    let (_, _, named) = rails("bug800", &src.replace("NAME", "^n[0]"), &[]);
+    assert!(none.contains("exit code 0"), "{none}");
+    assert!(named.contains("`CreateEventW`") && named.contains("cannot run"), "{named}");
+}
+
+#[test]
+fn test_bug801_a_folder_is_listed_in_windows_order() {
+    let src = r#"use std.fmt
+use std.fs
+use std.mem
+
+up fn main() -> i64 {
+    var a = mem.Arena.new(&mem.heap)
+    defer a.destroy()
+    fs.mkdir("in") catch { return 1 }
+    let names = ["in/b", "in/C", "in/a", "in/_", "in/Z", "in/é", "in/É2"]
+    loop n in names[..] { let _ = fs.write_file(n, ^""[..]) catch { return 2 } }
+    let all = fs.list_dir("in", &a) catch { return 3 }
+    loop e in all.slice() { fmt.print("{} ", e.name) }
+    return 0
+}
+"#;
+    for extra in [&[][..], &["--isolate"]] {
+        let (_, out, err) = rails("bug801", src, extra);
+        assert!(out.trim() == "a b C Z _ é É2" && err.contains("exit code 0"), "{extra:?} {out}{err}");
+    }
+}
+
+#[test]
+fn test_bug802_isolated_files_are_copied_and_moved_as_windows_does() {
+    let src = r#"use std.fs
+use std.win32
+
+extern "kernel32.dll" fn CopyFileW(from: ^u16, to: ^u16, only_new: i32) -> i32
+extern "kernel32.dll" fn MoveFileExW(from: ^u16, to: ^u16, how: u32) -> i32
+extern "kernel32.dll" fn FindFirstFileW(at: ^u16, data: ^u8) -> ?*u8
+
+fn why(did: i32) -> u32 { return if did == 0 { win32.GetLastError() } else { 0 } }
+
+up fn main() -> i64 {
+    let a: [2]u16 = ['a', 0]
+    let b: [2]u16 = ['b', 0]
+    let d: [2]u16 = ['d', 0]
+    let in_a: [4]u16 = ['a', '\\', 'b', 0]
+    let in_b: [4]u16 = ['b', '\\', 'c', 0]
+    let in_d: [4]u16 = ['d', '\\', 'z', 0]
+    let in_none: [6]u16 = ['d', '\\', 'q', '\\', 'z', 0]
+    let deep: [6]u16 = ['d', '\\', 'e', '\\', 'z', 0]
+    let of_a: [4]u16 = ['a', '\\', '*', 0]
+    var data: [600]u8 = [0; 600]
+    let _ = fs.write_file("a", ^"one"[..]) catch { return 1 }
+    let _ = fs.write_file("b", ^"three"[..]) catch { return 2 }
+    fs.mkdir("d") catch { return 3 }
+    // Over a file that is open and shared, and onto itself, which only one open to write is, and is lost by it.
+    let f = fs.open("b", fs.Open.Update) catch { return 4 }
+    if why(CopyFileW(^a[0], ^b[0], 0)) != 0 || (f.size() catch -1) != 3 { return 5 }
+    if why(CopyFileW(^a[0], ^a[0], 0)) != 32 || why(CopyFileW(^b[0], ^b[0], 0)) != 0 { return 6 }
+    var t: [4]u8 = [9; 4]
+    if (f.read(t[..]) catch -1) != 3 || t != [0, 0, 0, 9] { return 7 }
+    f.close()
+    // Into itself, into a file, and into what is not there.
+    if why(MoveFileExW(^a[0], ^in_a[0], 1)) != 32 || why(MoveFileExW(^d[0], ^in_d[0], 1)) != 32 { return 8 }
+    if why(MoveFileExW(^a[0], ^in_b[0], 1)) != 87 || why(MoveFileExW(^d[0], ^in_none[0], 1)) != 3 { return 9 }
+    fs.mkdir("d/e") catch { return 11 }
+    if why(MoveFileExW(^d[0], ^deep[0], 1)) != 5 { return 12 }
+    // What is in a file.
+    if FindFirstFileW(^of_a[0], ^data[0]) as i64 != -1 || win32.GetLastError() != 267 { return 10 }
+    return 0
+}
+"#;
+    for extra in [&[][..], &["--isolate"]] {
+        let (_, _, err) = rails("bug802", src, extra);
+        assert!(err.contains("exit code 0") && !err.contains("finding"), "{extra:?} {err}");
+    }
+}
+
+/// BUG 811: a variable of the environment set again in other letters stays written as it was, and
+/// the list of them is in the order Windows gives it.
+#[test]
+fn bug811_a_variable_keeps_the_letters_it_was_first_set_by() {
+    let src = r#"
+use std.env
+use std.mem
+fn main() -> i32 {
+    let made = [("qLower", "1"), ("QLOWER", "2"), ("qb_", "3"), ("QBZ", "4"), ("qba", "5"), ("qgone", "6")]
+    loop m in made[..] { env.set(m.0, m.1) catch { return 1 } }
+    env.unset("QGone") catch { return 2 }
+    var room = mem.Arena.pages(1 << 20)
+    defer room.destroy()
+    let all = env.all(&room) catch { return 3 }
+    let want = [("qba", "5"), ("QBZ", "4"), ("qb_", "3"), ("qLower", "2")]
+    var at = 0
+    loop v in all.slice() {
+        if v.name.len == 0 || (v.name[0] | 32) != 'q' { continue }
+        if at == want.len || v.name != want[at].0 || v.value != want[at].1 { return 4 }
+        at += 1
+    }
+    return if at == want.len { 0 } else { 5 }
+}
+"#;
+    for extra in [&[][..], &["--isolate"]] {
+        let (_, _, err) = rails("bug811", src, extra);
+        assert!(err.contains("exit code 0") && !err.contains("finding"), "{extra:?} {err}");
+    }
+}
+
+/// BUG 849: what the calls rails answers for itself give, and the error they leave, is what Windows gives: each
+/// program runs by itself and then on rails, in a folder of its own.
+#[test]
+fn what_a_call_gives_is_what_windows_gives() {
+    let dir = std::env::temp_dir().join(format!("strata_rails_beside_windows_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    for (name, source) in [("files", include_str!("as_windows/files.str")), ("waits", include_str!("as_windows/waits.str"))] {
+        let dir = dir.join(name);
+        fs::create_dir_all(dir.join("box")).unwrap();
+        fs::write(dir.join("p.str"), source).unwrap();
+        let mut request = strata::driver::BuildRequest::new(dir.join("p.str"), strata::driver::Product::Program);
+        request.libraries = Some(strata::locate::Libraries { std: home().join("std"), kit: home().join("kit"), kits: Vec::new() });
+        let built = strata::driver::build(&request).unwrap();
+        fs::write(dir.join("p.exe"), built.bytes().unwrap()).unwrap();
+        let alone = Command::new(dir.join("p.exe")).current_dir(&dir).output().unwrap();
+        let alone = String::from_utf8_lossy(&alone.stdout).replace("\r\n", "\n");
+        let (code, out, err) = run_in(&dir, "p.str", &[]);
+        assert_eq!(code, 0, "{name}: {err}");
+        assert!(alone.lines().count() > 60, "{name}: {alone}");
+        for (windows, rails) in alone.lines().zip(out.lines()) {
+            assert_eq!(rails, windows, "{name}");
+        }
+        assert_eq!(out.lines().count(), alone.lines().count(), "{name}: {err}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}

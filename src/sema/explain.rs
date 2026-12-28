@@ -6,6 +6,7 @@
 //! around the `assert`; in any other, `std.assertion` shows numbers, `bool`, texts and plain choices.
 
 use super::*;
+use crate::lexer::TokenKind;
 
 /// A value a failure shows.
 #[derive(Clone)]
@@ -136,18 +137,12 @@ impl AssertPart {
 /// `(a + b) * c` begins at `a`, and that of `a * (b + c)` ends at `c`.
 fn with_parentheses(text: &str, at: std::ops::Range<usize>) -> Option<&str> {
     let (mut open, mut lacking) = (0, 0);
-    let mut quote = None;
-    let mut bytes = text.get(at.clone())?.bytes();
-    while let Some(b) = bytes.next() {
-        match (quote, b) {
-            (Some(_), b'\\') => {
-                bytes.next();
-            }
-            (Some(q), _) if b == q => quote = None,
-            (None, b'"' | b'\'') => quote = Some(b),
-            (None, b'(') => open += 1,
-            (None, b')') if open == 0 => lacking += 1,
-            (None, b')') => open -= 1,
+    // Told by its words, for a note or a text may hold any.
+    for t in crate::lexer::Lexer::new(text.get(at.clone())?, 0, "").tokenize().ok()? {
+        match t.kind {
+            TokenKind::LParen => open += 1,
+            TokenKind::RParen if open == 0 => lacking += 1,
+            TokenKind::RParen => open -= 1,
             _ => {}
         }
     }

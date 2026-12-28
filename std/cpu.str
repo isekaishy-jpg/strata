@@ -1,14 +1,15 @@
-//! What the processor running the program can do, and three of its instructions.
+//! What the processor running the program can do, and those of its instructions that are written by name.
 //!
 //! `features()` says which instruction-set extensions the processor has and the system
 //! enables, reading `cpuid` once: test it before taking a faster path that needs AVX2, AES-NI
 //! or the like. `cycles()` reads the time-stamp counter and `prefetch(p)` asks for memory
-//! before it is needed.
+//! before it is needed. The steps of AES (`aesenc` and the four after it) and the product with no carry
+//! (`clmul_low` and the two after it) work on blocks of 16 bytes; a program that calls one asks for it before `main`.
 //!
 //! The compiler provides `cpuid_into`, `xcr0`, `cycles` and `prefetch`: each call becomes one
 //! instruction. The optimizer never merges or removes one, and a prefetch, which changes
-//! nothing a program can see, does not make it forget what it knows of memory. None can run
-//! when compiling, since each asks the processor running the program.
+//! nothing a program can see, does not make it forget what it knows of memory. None of the four
+//! can run when compiling, since each asks the processor running the program; the others can.
 
 use std.atomic
 
@@ -82,6 +83,121 @@ up fn cycles() -> u64 {
 /// Ask for the memory at `p` to be brought into every level of cache (`prefetcht0`), ahead
 /// of a read that would otherwise wait for it. Only a hint: it never faults, whatever `p` is.
 up fn prefetch[T](p: *T) {
+}
+
+// The steps of AES and the product with no carry are the processor's own where they run. The bodies are what they mean,
+// and what runs when compiling: slow, and with a time that depends on the numbers.
+
+/// `x * 2` in AES's field.
+fn twice(x: u8) -> u8 {
+    return (x << 1) ^ ((x >> 7) *% 0x1B)
+}
+
+fn field_times(a: u8, b: u8) -> u8 {
+    var (x, y, sum) = (a, b, 0 as u8)
+    loop _ in 0..8 {
+        if (y & 1) != 0 { sum ^= x }
+        x = twice(x)
+        y >>= 1
+    }
+    return sum
+}
+
+/// AES's table forward: one over `x` in the field, and its bits put together.
+fn sub_byte(x: u8) -> u8 {
+    // `x` to the 254th.
+    var (inverse, power) = (1 as u8, x)
+    loop _ in 0..7 {
+        power = field_times(power, power)
+        inverse = field_times(inverse, power)
+    }
+    let y = inverse as u32 * 0x0101
+    return ((y ^ (y >> 7) ^ (y >> 6) ^ (y >> 5) ^ (y >> 4)) as u8) ^ 0x63
+}
+
+/// And backward.
+fn sub_byte_back(x: u8) -> u8 {
+    let y = x as u32 * 0x0101
+    let z = ((y >> 7) ^ (y >> 5) ^ (y >> 2)) as u8 ^ 0x05
+    var (inverse, power) = (1 as u8, z)
+    loop _ in 0..7 {
+        power = field_times(power, power)
+        inverse = field_times(inverse, power)
+    }
+    return inverse
+}
+
+fn mixed(x: [16]u8, by: [4]u8) -> [16]u8 {
+    var out: [16]u8 = [0; 16]
+    loop i in 0..16 {
+        let column = i / 4 * 4
+        loop k in 0..4 { out[i] ^= field_times(x[column + (i + k) % 4], by[k]) }
+    }
+    return out
+}
+
+/// One round of AES forward on `block`, and then its round key: `aesenc`. A program that calls this, or any of the four
+/// after it, asks for AES-NI before `main` as it does for the rest of what it needs (`can_run` does not), and says what is missing.
+/// It takes as long whatever is in the block and the key.
+up fn aesenc(block: [16]u8, key: [16]u8) -> [16]u8 {
+    var x: [16]u8 = [0; 16]
+    loop i in 0..16 { x[i] = sub_byte(block[(i + 4 * (i % 4)) % 16]) }
+    return mixed(x, [2, 3, 1, 1]) ^ key
+}
+
+/// The last round forward: `aesenclast`. With the bytes of a word turned round and a key of zeros, it is also what makes round keys.
+up fn aesenclast(block: [16]u8, key: [16]u8) -> [16]u8 {
+    var x: [16]u8 = [0; 16]
+    loop i in 0..16 { x[i] = sub_byte(block[(i + 4 * (i % 4)) % 16]) }
+    return x ^ key
+}
+
+/// One round backward, with a key `aesimc` made: `aesdec`.
+up fn aesdec(block: [16]u8, key: [16]u8) -> [16]u8 {
+    var x: [16]u8 = [0; 16]
+    loop i in 0..16 { x[i] = sub_byte_back(block[(i + 12 * (i % 4)) % 16]) }
+    return mixed(x, [14, 11, 13, 9]) ^ key
+}
+
+/// The last round backward: `aesdeclast`.
+up fn aesdeclast(block: [16]u8, key: [16]u8) -> [16]u8 {
+    var x: [16]u8 = [0; 16]
+    loop i in 0..16 { x[i] = sub_byte_back(block[(i + 12 * (i % 4)) % 16]) }
+    return x ^ key
+}
+
+/// A round key for the way back: `aesimc`. The first and the last are used as they are.
+up fn aesimc(key: [16]u8) -> [16]u8 {
+    return mixed(key, [14, 11, 13, 9])
+}
+
+/// The 128 bits of the eight bytes from `i` on of `a` times those from `j` on of `b`, with no carry from bit to bit.
+fn no_carry(a: [16]u8, i: i64, b: [16]u8, j: i64) -> [16]u8 {
+    var out: [16]u8 = [0; 16]
+    loop x in 0..64 {
+        loop y in 0..64 {
+            let one = (a[i + x / 8] >> (x % 8) as u8) & (b[j + y / 8] >> (y % 8) as u8) & 1
+            out[(x + y) / 8] ^= one << ((x + y) % 8) as u8
+        }
+    }
+    return out
+}
+
+/// The 128 bits of the first eight bytes of `a` times the first eight of `b`, each a number with its lowest byte first,
+/// with no carry from bit to bit: `pclmulqdq`, which CRCs and AES-GCM are made of. A program that calls it, or either of
+/// the two after it, asks for PCLMULQDQ before `main`.
+up fn clmul_low(a: [16]u8, b: [16]u8) -> [16]u8 {
+    return no_carry(a, 0, b, 0)
+}
+
+/// The same of the last eight bytes of both.
+up fn clmul_high(a: [16]u8, b: [16]u8) -> [16]u8 {
+    return no_carry(a, 8, b, 8)
+}
+
+/// The same of the first eight of `a` and the last eight of `b`.
+up fn clmul_cross(a: [16]u8, b: [16]u8) -> [16]u8 {
+    return no_carry(a, 0, b, 8)
 }
 
 /// Whether this processor and this system can run what the compiler writes: every Strata
@@ -203,4 +319,83 @@ test "a program that runs can run" {
     assert(can_run())
     let f = features()
     assert(f.avx2 && f.fma && f.bmi1 && f.bmi2 && f.lzcnt && f.movbe && f.f16c && f.sse42 && f.popcnt)
+}
+
+// Each function on one pair of blocks after another. When compiling it is the bodies that run, and in a program the
+// processor's instructions.
+fn mixed_up(rounds: i64) -> [8][16]u8 {
+    var out: [8][16]u8 = [[0; 16]; 8]
+    var a: [16]u8 = [0; 16]
+    var b: [16]u8 = [0; 16]
+    loop i in 0..16 {
+        a[i] = (i * 29 + 7) as u8
+        b[i] = (i * 83 + 200) as u8
+    }
+    loop _ in 0..rounds {
+        out[0] ^= aesenc(a, b)
+        out[1] ^= aesenclast(a, b)
+        out[2] ^= aesdec(a, b)
+        out[3] ^= aesdeclast(a, b)
+        out[4] ^= aesimc(a)
+        out[5] ^= clmul_low(a, b)
+        out[6] ^= clmul_high(a, b)
+        out[7] ^= clmul_cross(a, b)
+        let next = aesenc(b, a)
+        b = aesenclast(a, b)
+        a = next
+    }
+    return out
+}
+
+test "the steps of AES and the product with no carry are what their bodies say" {
+    let compiled = $(mixed_up(12))
+    assert(mixed_up(12) == compiled)
+}
+
+test "AES by its steps gives the examples of FIPS 197" {
+    // Appendix C: AES-128, 192 and 256 of one block, and back.
+    var key: [32]u8 = [0; 32]
+    var plain: [16]u8 = [0; 16]
+    loop i in 0..32 { key[i] = i as u8 }
+    loop i in 0..16 { plain[i] = (i * 17) as u8 }
+    let told: [3][16]u8 = [
+        [0x69, 0xC4, 0xE0, 0xD8, 0x6A, 0x7B, 0x04, 0x30, 0xD8, 0xCD, 0xB7, 0x80, 0x70, 0xB4, 0xC5, 0x5A],
+        [0xDD, 0xA9, 0x7C, 0xA4, 0x86, 0x4C, 0xDF, 0xE0, 0x6E, 0xAF, 0x70, 0xA0, 0xEC, 0x0D, 0x71, 0x91],
+        [0x8E, 0xA2, 0xB7, 0xCA, 0x51, 0x67, 0x45, 0xBF, 0xEA, 0xFC, 0x49, 0x90, 0x4B, 0x49, 0x60, 0x89],
+    ]
+    loop size in 0..3 {
+        let words = 4 + 2 * size
+        let rounds = words + 6
+        // The round keys, a word at a time: `aesenclast` with a key of zeros puts each byte through the table.
+        var w: [60][4]u8 = [[0; 4]; 60]
+        var c: u8 = 1
+        loop i in 0..4 * (rounds + 1) {
+            if i < words {
+                loop k in 0..4 { w[i][k] = key[4 * i + k] }
+                continue
+            }
+            var t = w[i - 1]
+            if i % words == 0 { t = [t[1], t[2], t[3], t[0]] }
+            if i % words == 0 || words > 6 && i % words == 4 {
+                var all: [16]u8 = [0; 16]
+                loop k in 0..16 { all[k] = t[k % 4] }
+                all = aesenclast(all, [0; 16])
+                loop k in 0..4 { t[k] = all[k] }
+            }
+            if i % words == 0 {
+                t[0] ^= c
+                c = twice(c)
+            }
+            loop k in 0..4 { w[i][k] = w[i - words][k] ^ t[k] }
+        }
+        var keys: [15][16]u8 = [[0; 16]; 15]
+        loop i in 0..rounds + 1 { loop k in 0..16 { keys[i][k] = w[4 * i + k / 4][k % 4] } }
+        var x = plain ^ keys[0]
+        loop i in 1..rounds { x = aesenc(x, keys[i]) }
+        x = aesenclast(x, keys[rounds])
+        assert(x == told[size])
+        x ^= keys[rounds]
+        loop i in 1..rounds { x = aesdec(x, aesimc(keys[rounds - i])) }
+        assert(aesdeclast(x, keys[0]) == plain)
+    }
 }

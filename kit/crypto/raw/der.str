@@ -1,0 +1,375 @@
+//! The form that files of keys are in: DER, numbers and bytes each with its kind and length before it, and PEM, the same as letters
+//! between `-----BEGIN ...-----` and `-----END ...-----`. As much of it as keys and signatures need.
+//!
+//! Time does not tell what the letters of a key are, only how many.
+
+use std.base64
+use std.mem
+use kit.crypto.raw.wipe
+
+/// Why a key is not taken: it is not in a form that can be read or not right in itself, or it is of another kind than is asked for.
+up type KeyErr =
+    | Unreadable
+    | Unsupported
+
+up let NUMBER: u8 = 2
+
+up let BITS: u8 = 3
+
+up let BYTES: u8 = 4
+
+up let NAME: u8 = 6
+
+up let LIST: u8 = 0x30
+
+/// Reads from the front. Once anything is not as it should be, `bad` stays and every part is empty.
+up type Reader = {
+    left: []u8,
+    bad: bool = false,
+}
+
+fn Reader.fail(r: *Reader) -> []u8 {
+    r.bad = true
+    r.left = r.left[0..0]
+    return r.left
+}
+
+/// What is in the next one, which has to be of this kind.
+up fn Reader.part(r: *Reader, kind: u8) -> []u8 {
+    let b = r.left
+    if b.len < 2 || b[0] != kind {
+        return r.fail()
+    }
+    var n = b[1] as i64
+    var at = 2
+    if n > 127 {
+        // One or two bytes of length, and no more than it takes.
+        let more = n - 128
+        if more < 1 || more > 2 || b.len < 2 + more {
+            return r.fail()
+        }
+        n = if more == 1 { b[2] as i64 } else { b[2] as i64 << 8 | b[3] as i64 }
+        if n < (if more == 1 { 128 } else { 256 }) {
+            return r.fail()
+        }
+        at += more
+    }
+    if n > b.len - at {
+        return r.fail()
+    }
+    r.left = b[at + n..]
+    return b[at..at + n]
+}
+
+/// Whether the next one is of this kind.
+up fn Reader.is_next(r: *Reader, kind: u8) -> bool {
+    return r.left.len > 0 && r.left[0] == kind
+}
+
+/// The next one, which has to be a number and not below 0: its bytes, the highest first, with no zeros before them. None for 0.
+up fn Reader.number(r: *Reader) -> []u8 {
+    let b = r.part(NUMBER)
+    if b.len == 0 || b[0] > 127 || (b.len > 1 && b[0] == 0 && b[1] < 128) {
+        return r.fail()
+    }
+    return if b[0] == 0 { b[1..] } else { b }
+}
+
+/// Writes from the back to the front, so that the length of what is inside is known when its beginning is written.
+up type Writer = {
+    room: [2600]u8 = [0; 2600],
+    at: i64 = 2600,
+}
+
+up fn Writer.put(w: *Writer, b: []u8) {
+    w.at -= b.len
+    if w.at < 0 {
+        panic("der: more than a key can be")
+    }
+    mem.copy_bytes(^w.room[w.at], b.ptr, b.len)
+}
+
+up fn Writer.len(w: *Writer) -> i64 {
+    return 2600 - w.at
+}
+
+/// Makes one of this kind of all that was put since there were `before` bytes, as `len` says it.
+up fn Writer.close(w: *Writer, kind: u8, before: i64) {
+    let n = w.len() - before
+    if n > 255 {
+        w.put([0x82 as u8, (n >> 8) as u8, n as u8][..])
+    } else if n > 127 {
+        w.put([0x81 as u8, n as u8][..])
+    } else {
+        w.put([n as u8][..])
+    }
+    w.put([kind][..])
+}
+
+/// One whole, with `b` in it.
+up fn Writer.part(w: *Writer, kind: u8, b: []u8) {
+    let before = w.len()
+    w.put(b)
+    w.close(kind, before)
+}
+
+/// A number from its bytes, the highest first, zeros before them or not.
+up fn Writer.number(w: *Writer, b: []u8) {
+    let before = w.len()
+    var i = 0
+    loop i < b.len && b[i] == 0 {
+        i += 1
+    }
+    w.put(b[i..])
+    if i == b.len || b[i] > 127 {
+        w.put([0 as u8][..])
+    }
+    w.close(NUMBER, before)
+}
+
+/// All there is, good until more is put.
+up fn Writer.all(w: *Writer) -> []u8 {
+    return w.room[w.at..]
+}
+
+up fn Writer.wipe(w: *Writer) {
+    wipe.bytes(w.room[..])
+}
+
+// 1 where `lo <= x <= hi`, by reckoning and with no branch, for the letters are a key's.
+fn within(x: u32, lo: u32, hi: u32) -> u32 {
+    return ((x -% lo) | (hi -% x)) >> 31 ^ 1
+}
+
+fn letter(v: u32) -> u8 {
+    return ('A' as u32 +% v +% 6 *% within(v, 26, 63) -% 75 *% within(v, 52, 63) -% 15 *% within(v, 62, 62) -% 12 *% within(v, 63, 63)) as u8
+}
+
+/// `b` as PEM, in memory of `alloc`: `label` is what stands behind `BEGIN`.
+up fn pem(b: []u8, label: str, alloc: mem.Allocator) -> str {
+    let letters = (b.len + 2) / 3 * 4
+    let out = mem.alloc_bytes(alloc, letters + (letters + 63) / 64 + 2 * label.len + 32)
+    var n = 0
+    loop s in ["-----BEGIN ", label, "-----\n"][..] {
+        mem.copy_bytes(^out[n], s.ptr, s.len)
+        n += s.len
+    }
+    // 48 bytes to a line, each made in a small room of its own, as `std.base64` gives texts that would stay in `alloc`.
+    var i = 0
+    loop i < b.len {
+        let part = b[i..if b.len - i < 48 { b.len } else { i + 48 }]
+        var j = 0
+        loop j < part.len {
+            let left = part.len - j
+            let three = part[j] as u32 << 16 | (if left > 1 { part[j + 1] as u32 << 8 } else { 0 }) | (if left > 2 { part[j + 2] as u32 } else { 0 })
+            loop k in 0..4 {
+                out[n + k] = if k > left { '=' } else { letter(three >> (18 - 6 * k) as u32 & 63) }
+            }
+            n += 4
+            j += 3
+        }
+        out[n] = '\n'
+        n += 1
+        i += 48
+    }
+    loop s in ["-----END ", label, "-----\n"][..] {
+        mem.copy_bytes(^out[n], s.ptr, s.len)
+        n += s.len
+    }
+    return out[0..n] as str
+}
+
+// 0 to 63, or 64 for what is no such letter.
+fn value(c: u8) -> u32 {
+    let x = c as u32
+    let (upper, lower, digit, plus, slash) = (within(x, 'A', 'Z'), within(x, 'a', 'z'), within(x, '0', '9'), within(x, '+', '+'), within(x, '/', '/'))
+    return upper *% (x -% 'A') +% lower *% (x -% 'a' +% 26) +% digit *% (x -% '0' +% 52) +% plus *% 62 +% slash *% 63 +% 64 *% (1 -% (upper | lower | digit | plus | slash))
+}
+
+fn find(text: []u8, what: str, from: i64) -> i64 {
+    var i = from
+    loop i + what.len <= text.len {
+        if text[i..i + what.len] as str == what {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+/// The bytes of a key that is given as PEM or as DER itself: the first part of `text` whose label ends in `KEY`, put into `room`, or `text` as it is
+/// where it has none. Empty where that cannot be read.
+up fn bytes_of(text: []u8, room: []u8) -> []u8 {
+    let none = text[0..0]
+    var at = find(text, "-----BEGIN ", 0)
+    if at < 0 {
+        return text
+    }
+    loop at >= 0 {
+        let label = at + 11
+        let end = find(text, "-----", label)
+        if end < 0 {
+            return none
+        }
+        if end - label < 3 || text[end - 3..end] as str != "KEY" {
+            at = find(text, "-----BEGIN ", end)
+            continue
+        }
+        var held: u32 = 0
+        var wrong: u32 = 0
+        var (bits, n, i, fill) = (0, 0, end + 5, 0)
+        loop {
+            if i >= text.len {
+                return none
+            }
+            let c = text[i]
+            i += 1
+            if c == '-' {
+                break
+            }
+            if c == ' ' || c == '\n' || c == '\r' || c == '\t' {
+                continue
+            }
+            if c == '=' {
+                fill += 1
+                continue
+            }
+            let v = value(c)
+            wrong |= v >> 6 | fill as u32
+            held = (held << 6 | v & 63) & 0xffff
+            bits += 6
+            if bits >= 8 {
+                if n == room.len {
+                    return none
+                }
+                bits -= 8
+                room[n] = (held >> bits as u32) as u8
+                n += 1
+            }
+        }
+        return if wrong != 0 || bits == 6 || fill > 2 { none } else { room[0..n] }
+    }
+    return none
+}
+
+test use kit.crypto.steady
+test use std.str
+
+test fn same(a: []u8, b: []u8) -> bool {
+    return a as str == b as str
+}
+
+test "each letter there and back, and what is none" {
+    let all = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    var of: [256]u32 = [64; 256]
+    loop i in 0..64 {
+        assert(letter(i as u32) == all[i])
+        of[all[i]] = i as u32
+    }
+    loop c in 0..256 {
+        assert(value(c as u8) == of[c])
+    }
+}
+
+test "PEM of every length, as std.base64 has the letters, and back" {
+    var arena = mem.Arena.pages(8192)
+    defer arena.destroy()
+    var data: [200]u8 = [0; 200]
+    loop i in 0..200 {
+        data[i] = (i * 37 + 11) as u8
+    }
+    loop n in 1..200 {
+        let p = pem(data[0..n], "PRIVATE KEY", &arena)
+        assert(str.starts_with(p, "-----BEGIN PRIVATE KEY-----\n") && str.ends_with(
+            p,
+            "\n-----END PRIVATE KEY-----\n",
+        ))
+        let inner = str.replace(p[28..p.len - 26], "\n", "", &arena)
+        assert(inner == base64.encode(data[0..n], &arena))
+        var room: [200]u8 = [0; 200]
+        assert(same(bytes_of(^p[..], room[..]), data[0..n]))
+    }
+}
+
+test "PEM with something before it, and PEM that is none" {
+    var room: [100]u8 = [0; 100]
+    assert(same(
+        bytes_of(
+            "text\n-----BEGIN EC PARAMETERS-----\nAAAA\n-----END EC PARAMETERS-----\r\n-----BEGIN X KEY-----\r\nAQID\r\nBA==\r\n-----END X KEY-----",
+            room[..],
+        ),
+        [1 as u8, 2, 3, 4][..],
+    ))
+    loop bad in [
+        "-----BEGIN KEY-----\nAQ!D\n-----END KEY-----", "-----BEGIN KEY-----\nAQID",
+        "-----BEGIN KEY-----\nA=QID\n-----END KEY-----",
+        "-----BEGIN KEY-----\nAQIDA\n-----END KEY-----", "-----BEGIN KEY",
+        "-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----",
+    ][..] {
+        assert(bytes_of(^bad[..], room[..]).len == 0)
+    }
+}
+
+test "what was written is read, at every kind of length" {
+    let data = [7 as u8; 700]
+    loop n in [0, 1, 127, 128, 255, 256, 700][..] {
+        var w = Writer {}
+        w.part(BYTES, data[0..n])
+        w.number([0 as u8, 0, 200, 1][..])
+        w.number([0 as u8][..])
+        w.close(LIST, 0)
+        var r = Reader { left: w.all() }
+        var inner = Reader { left: r.part(LIST) }
+        assert(!r.bad && r.left.len == 0)
+        assert(inner.number().len == 0 && !inner.bad)
+        assert(same(inner.number(), [200 as u8, 1][..]))
+        assert(inner.is_next(BYTES) && same(inner.part(BYTES), data[0..n]) && !inner.bad && inner.left.len == 0)
+    }
+}
+
+test "lengths that lie, or are longer than need be, and numbers so" {
+    loop b in [
+        "\x04\x05\x01\x01", "\x04\x81\x05\x01\x01\x01\x01\x01", "\x04\x82\x00\xc8", "\x04\x80",
+        "\x04\x84\x00\x00\x00\x01\x01", "\x04", "", "\x05\x00",
+    ][..] {
+        var r = Reader { left: ^b[..] }
+        assert(r.part(BYTES).len == 0 && r.bad)
+    }
+    loop b in ["\x02\x00", "\x02\x01\xc8", "\x02\x02\x00\x05"][..] {
+        var r = Reader { left: ^b[..] }
+        assert(r.number().len == 0 && r.bad)
+    }
+}
+
+test var kept: u8 = 0
+
+test var room_of_text: [200]u8 = [0; 200]
+
+// The same place each time, which no other allocator promises.
+test type Same = {
+}
+
+test fn Same.alloc(s: *Same, size: u64, align: u64) -> ?^u8 {
+    return if size > 200 { null } else { ^room_of_text[0] }
+}
+
+test fn Same.resize(s: *Same, p: ^u8, old: u64, size: u64, align: u64) -> bool {
+    return false
+}
+
+test fn Same.free(s: *Same, p: ^u8, size: u64, align: u64) {
+}
+
+// As a file of a key is written and read.
+test fn there_and_back(k: *[64]u8) {
+    var room: [80]u8 = [0; 80]
+    var same = Same {}
+    let text = pem(k[..], "PRIVATE KEY", &same)
+    let b = bytes_of(^text[..], room[..])
+    kept ^= b[63]
+}
+
+test "a key's letters tell nothing by time" {
+    let keys = steady.some[64]()
+    assert(steady.same(there_and_back, keys[..]))
+}

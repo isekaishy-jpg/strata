@@ -3,7 +3,7 @@ cover the Rust suites and every Strata `test` block:
 
     python tools/check/check.py fuzz <strata.exe>
         the differential fuzzers (integer arithmetic, statements, `match` lowering, floating point,
-        loops over memory, up and down and as rows, many values at once, small arrays, values of any type compared
+        loops over memory, up and down and as rows, with choices, totals and woven items, many values at once, small arrays, values of any type compared
         and hashed, lookups, records copied and read, generic functions with interfaces and callbacks, text, ordinary mixed programs, calls that hand on addresses of locals, places
         gigabytes from their pointer, counts at the ends of their type, pointers stepped by hand, families
         of kits packed and installed, and the others' programs altered at random, and with one mistake put in for rails to find, and small changes made by hand that rails' `--mutate` has judged, and what rails keeps of memory and locks), each checked against Python or against a `--debug` build, in parallel, when the program runs and, through `$`, when it is compiled
@@ -22,7 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FUZZERS = ['fuzz_int', 'fuzz_stmt', 'fuzz_match', 'fuzz_float', 'fuzz_loop', 'fuzz_many', 'fuzz_arrays', 'fuzz_rows', 'fuzz_same', 'fuzz_pattern', 'fuzz_ask', 'fuzz_turns', 'fuzz_sweep', 'fuzz_lanes', 'fuzz_search', 'fuzz_kept', 'fuzz_copies', 'fuzz_down', 'fuzz_leave', 'fuzz_checked', 'fuzz_last', 'fuzz_parts', 'fuzz_given', 'fuzz_held',
-           'fuzz_generic', 'fuzz_kits', 'fuzz_text', 'fuzz_world', 'fuzz_frames', 'fuzz_far', 'fuzz_ends', 'fuzz_steps', 'fuzz_nearly', 'fuzz_altered', 'fuzz_rails', 'fuzz_mutate', 'fuzz_marks', 'fuzz_back', 'fuzz_always', 'fuzz_fields', 'fuzz_beside']
+           'fuzz_generic', 'fuzz_kits', 'fuzz_text', 'fuzz_world', 'fuzz_frames', 'fuzz_far', 'fuzz_ends', 'fuzz_steps', 'fuzz_nearly', 'fuzz_altered', 'fuzz_rails', 'fuzz_mutate', 'fuzz_marks', 'fuzz_back', 'fuzz_always', 'fuzz_fields', 'fuzz_beside', 'fuzz_shapes', 'fuzz_small']
 
 
 def fuzz(strata, out):

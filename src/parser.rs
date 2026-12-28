@@ -17,6 +17,9 @@ pub struct Parser {
     /// Whether this is inside the body of a function, a test or a benchmark, which alone can be
     /// left: not in a variable's first value or a field's default.
     in_body: bool,
+    /// The `[`s that were read as the start of type arguments and are none. A `[` in one of them is not read so again
+    /// each time the outer one is, or a few dozen in each other would take for ever (BUG 884).
+    no_types: crate::quick::HashSet<usize>,
 }
 
 /// Leave out what is only for the tests of a file nobody tests here: tests, benches, and a `test fn` or `test use`. None
@@ -87,6 +90,7 @@ impl Parser {
             parens: Vec::new(),
             embeds: Vec::new(),
             in_body: false,
+            no_types: crate::quick::HashSet::default(),
         }
     }
 
@@ -208,6 +212,13 @@ impl Parser {
     }
 
     fn parse_module_here(&mut self) -> Result<ModuleAst, Diagnostic> {
+        self.parse_items().map_err(|mut told| {
+            told.message += &uneven_braces(&self.tokens[..=self.pos.min(self.tokens.len() - 1)]);
+            told
+        })
+    }
+
+    fn parse_items(&mut self) -> Result<ModuleAst, Diagnostic> {
         let mut items = Vec::new();
         let mut snodes: Vec<SnodeDecl> = Vec::new();
         let mut extern_blocks: Vec<ExternBlockDecl> = Vec::new();
@@ -415,6 +426,18 @@ impl Parser {
             Visibility::Local
         };
 
+        if vis == Visibility::Up
+            && let TokenKind::Ident(s) = self.kind()
+            && match self.peek_at(1).kind {
+                TokenKind::Str(_) => s == "test" || s == "bench",
+                TokenKind::LParen => s == "assert",
+                _ => false,
+            }
+        {
+            let said = format!("`up` hands an item on to the files that import this one, and `{s}` gives them nothing: leave out the `up`");
+            return Err(Diagnostic::new(self.span(), &self.file_name, said));
+        }
+
         let kind = match self.kind() {
             TokenKind::Use => self.parse_use()?,
             TokenKind::Extern if matches!(self.peek_at(1).kind, TokenKind::Str(_)) => self.parse_extern()?,
@@ -484,10 +507,15 @@ impl Parser {
                 ItemKind::TestDef { name, expects, bench, body }
             }
             other => {
+                let items = ["use", "extern", "type", "fn", "snode", "let", "var", "test", "bench", "assert"];
+                let near = match other {
+                    TokenKind::Ident(name) => crate::sema::did_you_mean(name, items.into_iter().chain(["up"])),
+                    _ => String::new(),
+                };
                 return Err(Diagnostic::new(
                     self.span(),
                     &self.file_name,
-                    format!("expected top-level item (use, extern, type, fn, snode, let, var, test, bench, assert), found {}", other.spelled()),
+                    format!("expected top-level item ({}), found {}{near}", items.join(", "), other.spelled()),
                 ));
             }
         };
@@ -551,6 +579,9 @@ impl Parser {
     /// An `extern` names a DLL, or `obj`: a file that is linked into a program is no DLL, and the
     /// program would build and then not start (BUG 407).
     fn check_library(&self, name: &str, span: Span) -> Result<(), Diagnostic> {
+        if name.trim().is_empty() || name.contains('\0') {
+            return Err(Diagnostic::new(span, &self.file_name, "an `extern` names the DLL its functions are in: `extern \"name.dll\"`"));
+        }
         let lower = name.to_ascii_lowercase();
         if lower.ends_with(".lib") || lower.ends_with(".obj") {
             return Err(Diagnostic::new(
@@ -738,7 +769,9 @@ impl Parser {
                 if names_self {
                     self.advance();
                     self.skip_only_newlines();
-                    let _ = self.eat(&TokenKind::Comma);
+                    if !matches!(self.kind(), TokenKind::RParen) {
+                        self.expect(&TokenKind::Comma, "',' or ')' after `self`")?;
+                    }
                     self.skip_only_newlines();
                 }
                 while !matches!(self.kind(), TokenKind::RParen | TokenKind::Eof) {
@@ -1291,8 +1324,9 @@ impl Parser {
         let start = self.advance().span;
         let val = match self.kind() {
             TokenKind::Newline | TokenKind::Semi | TokenKind::RBrace | TokenKind::Eof => None,
-            // The end of an arm, of an argument, of what is in parentheses or brackets.
-            TokenKind::Comma | TokenKind::RParen | TokenKind::RBracket => None,
+            // The end of an arm, of an argument, of what is in parentheses or brackets, of a guard, of
+            // where a range starts.
+            TokenKind::Comma | TokenKind::RParen | TokenKind::RBracket | TokenKind::FatArrow | TokenKind::DotDot | TokenKind::DotDotEq => None,
             TokenKind::LBrace if !allow_struct_lit => None,
             _ => Some(self.parse_expr(allow_struct_lit)?),
         };
@@ -2174,78 +2208,37 @@ impl Parser {
         }
     }
 
-    /// Speculatively checks if `[...]` at current position is generic type args followed by `(` or `{`.
-    fn try_parse_generic_args(&mut self, allow_brace: bool) -> Option<Vec<TypeExpr>> {
-        if !matches!(self.kind(), TokenKind::LBracket) {
+    /// `[A, B]` read as types if it can be, and where it ends; if not, nothing is read.
+    fn types_in_brackets(&mut self) -> Option<(Vec<TypeExpr>, Span)> {
+        if !matches!(self.kind(), TokenKind::LBracket) || self.no_types.contains(&self.pos) {
             return None;
         }
         let saved = self.pos;
         self.advance(); // '['
         let mut args = Vec::new();
         self.skip_only_newlines();
-        if matches!(self.kind(), TokenKind::RBracket) {
-            self.pos = saved;
-            return None;
-        }
-        loop {
+        while let Ok(t) = self.parse_type() {
+            args.push(t);
             self.skip_only_newlines();
-            match self.parse_type() {
-                Ok(t) => args.push(t),
-                Err(_) => {
-                    self.pos = saved;
-                    return None;
-                }
+            let more = self.eat(&TokenKind::Comma);
+            self.skip_only_newlines();
+            if matches!(self.kind(), TokenKind::RBracket) {
+                return Some((args, self.advance().span));
             }
-            self.skip_only_newlines();
-            if !self.eat(&TokenKind::Comma) {
+            if !more {
                 break;
             }
         }
-        if !self.eat(&TokenKind::RBracket) {
-            self.pos = saved;
-            return None;
-        }
-        let followed_ok = matches!(self.kind(), TokenKind::LParen)
-            || (allow_brace && matches!(self.kind(), TokenKind::LBrace));
-        if followed_ok {
-            Some(args)
-        } else {
-            self.pos = saved;
-            None
-        }
+        self.pos = saved;
+        self.no_types.insert(saved);
+        None
     }
 
-    /// `[A, B]` or `[*u8]` after a name with no `(` or `{` after it: type arguments, giving a
-    /// generic function as a value (M323). Only where no index could be meant: more than one, or
-    /// one that is only a type (a pointer, optional, slice, array, function or error union type);
-    /// a single name or value is left to be read as an index, and so is a tuple of these, which is
-    /// written as a tuple of values is.
-    fn try_parse_instantiation(&mut self) -> Option<(Vec<TypeExpr>, Span)> {
-        if !matches!(self.kind(), TokenKind::LBracket) {
-            return None;
-        }
-        let saved = self.pos;
-        self.advance(); // '['
-        let mut args = Vec::new();
-        loop {
-            self.skip_only_newlines();
-            match self.parse_type() {
-                Ok(t) => args.push(t),
-                Err(_) => {
-                    self.pos = saved;
-                    return None;
-                }
-            }
-            self.skip_only_newlines();
-            if !self.eat(&TokenKind::Comma) {
-                break;
-            }
-        }
-        if !matches!(self.kind(), TokenKind::RBracket) {
-            self.pos = saved;
-            return None;
-        }
-        let end = self.advance().span;
+    /// Whether `[A, B]` or `[*u8]` after a name, with no `(` or `{` after it, gives a generic function as a value
+    /// (M323). Only where no index could be meant: more than one, or one that is only a type (a pointer, optional,
+    /// slice, array, function or error union type); a single name or value is left to be read as an index, and so is a
+    /// tuple of these, which is written as a tuple of values is.
+    fn only_types(args: &[TypeExpr]) -> bool {
         fn only_a_type(t: &TypeExpr) -> bool {
             match &t.kind {
                 TypeExprKind::Named { args: parts, .. } | TypeExprKind::Tuple(parts) => parts.iter().any(only_a_type),
@@ -2253,12 +2246,7 @@ impl Parser {
                 _ => true,
             }
         }
-        if args.len() >= 2 || args.iter().any(only_a_type) {
-            Some((args, end))
-        } else {
-            self.pos = saved;
-            None
-        }
+        args.len() >= 2 || args.iter().any(only_a_type)
     }
 
     fn parse_postfix(&mut self, allow_struct_lit: bool) -> Result<Expr, Diagnostic> {
@@ -2329,38 +2317,32 @@ impl Parser {
                     };
                 }
                 TokenKind::LBracket => {
-                    // Check for generic call `foo[T](...)` or generic struct literal `Vec[T] { ... }`
-                    if let Some(type_args) = self.try_parse_generic_args(allow_struct_lit) {
+                    // A generic call `foo[T](...)`, a generic record `Vec[T] { ... }` or `foo[*u8]`, read once: what
+                    // stands in a bracket may have as much in it again.
+                    let saved = self.pos;
+                    if let Some((type_args, end)) = self.types_in_brackets() {
                         if matches!(self.kind(), TokenKind::LParen) {
                             let (args, end) = self.parse_call_args()?;
                             let span = expr.span.merge(end);
-                            expr = Expr {
-                                kind: ExprKind::Call {
-                                    callee: Box::new(expr),
-                                    type_args,
-                                    args,
-                                },
-                                span,
-                            };
+                            expr = Expr { kind: ExprKind::Call { callee: Box::new(expr), type_args, args }, span };
                             continue;
-                        } else if allow_struct_lit && matches!(self.kind(), TokenKind::LBrace)
-                            && let Some((module, name)) = Self::expr_as_type_path(&expr) {
-                                let (fields, end) = self.parse_struct_lit_fields()?;
-                                let span = expr.span.merge(end);
-                                expr = Expr {
-                                    kind: ExprKind::StructLit {
-                                        ty: Box::new(TypeExpr { kind: TypeExprKind::Named { module, name, args: type_args }, span }),
-                                        fields,
-                                    },
-                                    span,
-                                };
-                                continue;
-                            }
-                    }
-                    if let Some((type_args, end)) = self.try_parse_instantiation() {
-                        let span = expr.span.merge(end);
-                        expr = Expr { kind: ExprKind::Instantiate { base: Box::new(expr), type_args }, span };
-                        continue;
+                        }
+                        if allow_struct_lit
+                            && matches!(self.kind(), TokenKind::LBrace)
+                            && let Some((module, name)) = Self::expr_as_type_path(&expr)
+                        {
+                            let (fields, end) = self.parse_struct_lit_fields()?;
+                            let span = expr.span.merge(end);
+                            let ty = Box::new(TypeExpr { kind: TypeExprKind::Named { module, name, args: type_args }, span });
+                            expr = Expr { kind: ExprKind::StructLit { ty, fields }, span };
+                            continue;
+                        }
+                        if Self::only_types(&type_args) {
+                            let span = expr.span.merge(end);
+                            expr = Expr { kind: ExprKind::Instantiate { base: Box::new(expr), type_args }, span };
+                            continue;
+                        }
+                        self.pos = saved;
                     }
                     // Regular indexing `a[i]` or slicing `a[i..j]`
                     self.advance(); // '['
@@ -2456,7 +2438,7 @@ impl Parser {
     /// Whether what is ahead is type arguments and a call's `(`.
     fn starts_generic_call(&mut self) -> bool {
         let saved = self.pos;
-        let found = self.try_parse_generic_args(false).is_some();
+        let found = self.types_in_brackets().is_some() && matches!(self.kind(), TokenKind::LParen);
         self.pos = saved;
         found
     }
@@ -2694,6 +2676,9 @@ impl Parser {
             }
             TokenKind::Fn => {
                 self.advance();
+                if let TokenKind::Ident(name) = self.kind() {
+                    return self.elsewhere(&format!("a function in another has no name of its own: write `let {name} = fn(...) {{ ... }}`"));
+                }
                 let params = self.parse_param_list()?;
                 let ret = if self.eat(&TokenKind::Arrow) {
                     Some(self.parse_type()?)
@@ -2845,11 +2830,72 @@ impl Parser {
                     TokenKind::Dot if matches!(self.peek_at(1).kind, TokenKind::Int(_)) => {
                         "a number with a point has a digit before it, as in `0.5`".to_string()
                     }
+                    TokenKind::Else if self.pos > 0 && self.tokens[self.pos - 1].kind == TokenKind::RBrace => "this `else` has no `if`".to_string(),
                     TokenKind::Else => "`else` is written on the line of the `}` before it, as in `} else {`".to_string(),
                     _ => format!("expected expression, found {}", other.spelled()),
                 },
             )),
         }
+    }
+}
+
+/// What ends the error at the last of `tokens` where a brace is missing or one too many before it: which one, going by
+/// how the lines are indented. Nothing where the braces are not to blame.
+fn uneven_braces(tokens: &[Token]) -> String {
+    // The brackets that are open: the line of each, how far in the line begins that it belongs to, and how far in the
+    // first line in it does.
+    let mut open: Vec<(&TokenKind, usize, usize, Option<usize>)> = Vec::new();
+    // The first brace of this item that its line's start speaks against.
+    let mut odd = None;
+    let (mut line, mut indent, mut dedented, mut deeper) = (0, 0, false, false);
+    for t in tokens {
+        if matches!(t.kind, TokenKind::Newline) {
+            continue;
+        }
+        let starts = t.span.line() != line;
+        if starts {
+            (line, indent) = (t.span.line(), t.span.col());
+            (dedented, deeper) = (false, false);
+            if t.kind != TokenKind::RBrace && let Some(brace) = open.iter_mut().rev().find(|o| *o.0 == TokenKind::LBrace) {
+                dedented = indent <= brace.2;
+                deeper = indent > *brace.3.get_or_insert(indent);
+            }
+        }
+        match t.kind {
+            TokenKind::LBrace | TokenKind::LParen | TokenKind::LBracket => {
+                if open.is_empty() && indent == 1 {
+                    odd = None;
+                }
+                open.push((&t.kind, line, indent, None));
+            }
+            TokenKind::RBrace => {
+                while open.pop_if(|o| *o.0 != TokenKind::LBrace).is_some() {}
+                if let Some((_, from, began, _)) = open.pop() {
+                    if starts && odd.is_none() && began != indent {
+                        odd = Some(if indent < began { ('{', from) } else { ('}', line) });
+                    }
+                    indent = began;
+                }
+            }
+            TokenKind::RParen | TokenKind::RBracket => {
+                if let Some(o) = open.pop_if(|o| *o.0 != TokenKind::LBrace) {
+                    indent = o.2;
+                }
+            }
+            _ => {}
+        }
+    }
+    let last = tokens.last().map(|t| &t.kind);
+    let at_end = last == Some(&TokenKind::Eof);
+    let lone_else = last == Some(&TokenKind::Else);
+    let left = open.iter().rev().find(|o| *o.0 == TokenKind::LBrace);
+    match (left, odd) {
+        (Some(_), Some(('{', from))) if dedented || at_end || lone_else => format!("; going by the indentation, the `{{` of line {from} is not closed"),
+        (left, Some(('}', line))) if left.is_none() || deeper || lone_else => format!("; going by the indentation, the `}}` of line {line} is one too many"),
+        (Some(&(_, from, ..)), _) if dedented || at_end => {
+            format!("; going by the indentation, the `{{` of line {from} is not closed")
+        }
+        _ => String::new(),
     }
 }
 

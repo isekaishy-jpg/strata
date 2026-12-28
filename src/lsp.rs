@@ -1116,7 +1116,7 @@ fn item_signature(item: &crate::ast::Item) -> Option<(String, String)> {
         ItemKind::TypeDef { name, body, .. } => {
             let kind = match body {
                 TypeDefBody::Struct { fields, .. } => format!("struct ({} fields)", fields.len()),
-                TypeDefBody::Union(vars, _) => format!("union ({} variants)", vars.len()),
+                TypeDefBody::Union(vars, _) => format!("choice ({} variants)", vars.len()),
                 TypeDefBody::Interface(ms) => format!("interface ({} methods)", ms.len()),
                 TypeDefBody::Alias(_) => "type alias".to_string(),
                 TypeDefBody::Distinct(_) => "distinct type".to_string(),
@@ -1130,6 +1130,13 @@ fn item_signature(item: &crate::ast::Item) -> Option<(String, String)> {
         }
         _ => None,
     }
+}
+
+/// A function an interface asks for, as an editor shows it: `fn Writer.write(self, b: []u8) -> i64`.
+fn asked_signature(ty: &str, m: &crate::ast::InterfaceMethod) -> String {
+    let own = m.params.iter().map(|p| format!(", {}: {}", p.name, format_type_expr(&p.ty))).collect::<String>();
+    let ret = m.ret.as_ref().map(|r| format!(" -> {}", format_type_expr(r))).unwrap_or_default();
+    format!("fn {ty}.{}(self{own}){ret}", m.name)
 }
 
 /// Where something is declared and how its declaration reads.
@@ -1150,8 +1157,8 @@ impl Decl {
 }
 
 /// The declaration of `name` in the module whose text is `src`: an item of that name, or
-/// for `Type.member` a method declared `fn Type.member`, a field of the record `Type` or a
-/// variant of the choice `Type`.
+/// for `Type.member` a method declared `fn Type.member`, a field of the record `Type`, a
+/// variant of the choice `Type` or a function the interface `Type` asks for.
 fn decl_in(uri: &str, src: &str, name: &str, require_up: bool) -> Option<Decl> {
     let last = name.rsplit('.').next().unwrap_or(name);
     if last.is_empty() || !src.contains(last) {
@@ -1186,6 +1193,13 @@ fn decl_in(uri: &str, src: &str, name: &str, require_up: bool) -> Option<Decl> {
             let carried = variant.payload.iter().map(format_type_expr).collect::<Vec<_>>().join(", ");
             let carried = if carried.is_empty() { carried } else { format!("({carried})") };
             return Some(Decl { uri: uri.to_string(), place: (line, col, col + width), sig: format!("{owner}.{member}{carried}") });
+        }
+        if let (Some((owner, member)), ItemKind::TypeDef { name: ty, body: TypeDefBody::Interface(asked), .. }) = (name.rsplit_once('.'), &item.kind)
+            && ty == owner
+            && let Some(one) = asked.iter().find(|m| m.name == member)
+        {
+            let (line, col) = name_start(&Lines::of(src), one.span, member);
+            return Some(Decl { uri: uri.to_string(), place: (line, col, col + width), sig: asked_signature(ty, one) });
         }
     }
     None
@@ -1301,8 +1315,15 @@ fn answer_at(uri: &str, src: &str, line: usize, character: usize, docs: &HashMap
     let typed = |from: usize, to: usize| facts.and_then(|f| kind_of(f, src, from, to));
     let files: &[std::path::PathBuf] = facts.map(|f| f.files.as_slice()).unwrap_or(&[]);
     let of_decl = |d: Decl| Answer { decl: Some((d.uri, d.place)), hover: Some(d.sig) };
-    // In the path of a `use`: the item it ends in, and nothing of a folder or a module, whatever here has
-    // that name.
+    // A module is its file, and is shown as the `use` that brings it in, below what its text begins with.
+    let of_module = |uri: String, src: &str, parts: &[String]| {
+        // (To the end of its first sentence, which may be a few lines on.)
+        let mut told = false;
+        let about: String = src.lines().take_while(|line| line.starts_with("//!") && !std::mem::replace(&mut told, line.ends_with('.') || line.contains(". "))).map(|line| format!("{line}\n")).collect();
+        Answer { decl: Some((uri, (0, 0, 0))), hover: Some(format!("{about}use {}", parts.join("."))) }
+    };
+    // In the path of a `use`: the module it names so far or the item it ends in, and nothing of a folder,
+    // whatever here has that name.
     let word = |i: usize| matches!(tokens[i].kind, K::Ident(_));
     let mut first = index;
     while first >= 2 && matches!(tokens[first - 1].kind, K::Dot) && word(first - 2) {
@@ -1312,19 +1333,31 @@ fn answer_at(uri: &str, src: &str, line: usize, character: usize, docs: &HashMap
         let parts: Vec<String> = src[chain..end].split('.').map(str::to_string).collect();
         let last = !matches!(tokens.get(index + 1).map(|t| &t.kind), Some(K::Dot));
         let importer = buffer_path(uri);
-        let item = last && parts.len() >= 2 && module_document(importer.as_deref(), &parts, docs).is_none();
+        if let Some((module_uri, module_src)) = module_document(importer.as_deref(), &parts, docs) {
+            return Some(of_module(module_uri, &module_src, &parts));
+        }
+        let item = last && parts.len() >= 2;
         let module = if item { module_document(importer.as_deref(), &parts[..parts.len() - 1], docs) } else { None };
         return Some(module.and_then(|(module_uri, module_src)| decl_in(&module_uri, &module_src, name, true)).map(of_decl).unwrap_or_default());
     }
     match names.get(index).copied().flatten() {
+        Some(Name::Local(decl)) if lookup::type_parameter(&tokens, index, name) == Some(decl) => {
+            let hover = lookup::entry(src, &tokens, decl).map(str::to_string);
+            Some(Answer { decl: Some((uri.to_string(), place_of(&Lines::of(src), &tokens[decl], name.encode_utf16().count()))), hover })
+        }
         Some(Name::Local(decl)) => {
             // Its type where it is used; at its declaration, the type its uses have.
             let kind = typed(start, end).or_else(|| {
                 (0..tokens.len()).filter(|&j| names[j] == Some(Name::Local(decl)) && j != decl).find_map(|j| typed(tokens[j].span.start(), tokens[j].span.end()))
             });
-            Some(Answer { decl: Some((uri.to_string(), place_of(&Lines::of(src), &tokens[decl], name.encode_utf16().count()))), hover: kind.map(|k| format!("{name}: {}", k.text)) })
+            // A parameter nothing uses, or of a function that has no body: as it is written.
+            let written = || (decl > 0 && matches!(tokens[decl - 1].kind, K::LParen | K::Comma)).then(|| lookup::entry(src, &tokens, decl)).flatten().filter(|text| text.contains(':'));
+            let hover = kind.map(|k| format!("{name}: {}", k.text)).or_else(|| written().map(str::to_string));
+            Some(Answer { decl: Some((uri.to_string(), place_of(&Lines::of(src), &tokens[decl], name.encode_utf16().count()))), hover })
         }
-        Some(Name::Member) if chain < start => {
+        Some(Name::Member) if index >= 2 && matches!(tokens[index - 1].kind, K::Dot) => {
+            // From where its receiver begins: `a` in `a[1].b(c).name`.
+            let chain = tokens[lookup::value_start(&tokens, index - 2)].span.start();
             // `v.push`, `p.x`, `io.println`, `Type.make`, `lib.Type.make`, `Color.Red`.
             let whole = || typed(chain, end).map(|k| format!("{}: {}", &src[chain..end], k.text));
             if let Ok(found) = look.member(chain, start - 1, name) {
@@ -1343,14 +1376,39 @@ fn answer_at(uri: &str, src: &str, line: usize, character: usize, docs: &HashMap
             }
             whole().map(|hover| Answer { decl: None, hover: Some(hover) })
         }
+        // Where an interface asks for it.
+        Some(Name::Member) if index > 0 && matches!(tokens[index - 1].kind, K::Fn) => {
+            let of = (0..index).rev().find(|&k| matches!(tokens[k].kind, K::Type)).and_then(|k| crate::names::word(tokens.get(k + 1)?))?.0;
+            Some(decl_in(uri, src, &format!("{of}.{name}"), false).map(of_decl).unwrap_or_default())
+        }
+        Some(Name::Member) => {
+            // `P { name: 1 }`, or the field where `P` declares it.
+            let (first, last, open) = lookup::record_of(&tokens, index)?;
+            let from = tokens[first].span.start();
+            let field = |(module, item): (std::rc::Rc<lookup::Module>, String)| decl_in(&module.uri, &module.src, &format!("{item}.{name}"), false);
+            let by_name = match look.path_at(from, tokens[last].span.end()) {
+                Some(At::Item(module, item)) => field((module, item)),
+                _ => None,
+            };
+            // `type P = other.P` has no fields of its own: those of what is made.
+            let found = by_name.or_else(|| field(look.type_of(typed(from, tokens[lookup::closed(&tokens, open)?].span.end())?)?));
+            Some(found.map(of_decl).unwrap_or_default())
+        }
         _ => {
-            if let Some(found) = decl_in(uri, src, name, false) {
+            // A variant in an arm, `Red =>`: of the type of what is matched.
+            let variant = lookup::matched_at(&tokens, index)
+                .and_then(|(first, last)| look.type_of(typed(tokens[first].span.start(), tokens[last].span.end())?))
+                .and_then(|(module, of)| decl_in(&module.uri, &module.src, &format!("{of}.{name}"), false));
+            if let Some(found) = variant.or_else(|| decl_in(uri, src, name, false)) {
                 return Some(of_decl(found));
             }
             // An item brought in by itself (`use a.b.item`), perhaps under another name.
             match look.named_in(&look.here, name, false) {
                 Some(At::Item(module, item)) => return Some(decl_in(&module.uri, &module.src, &item, false).map(of_decl).unwrap_or_default()),
-                Some(At::Module(_)) => return Some(Answer::default()),
+                Some(At::Module(module)) => {
+                    let parts = look.here.uses.iter().find(|u| u.given == name).map(|u| u.parts.clone()).unwrap_or_default();
+                    return Some(of_module(module.uri.clone(), &module.src, &parts));
+                }
                 None => {}
             }
             let others: HashMap<String, String> = docs.iter().filter(|(u, _)| u.as_str() != uri).map(|(u, s)| (u.clone(), s.clone())).collect();
@@ -1416,9 +1474,8 @@ fn build_definition(
     docs: &HashMap<String, String>,
     facts: Option<&crate::lint::Facts>,
 ) -> Option<String> {
-    match answer_at(uri, src, line, character, docs, facts) {
-        Some(answer) => return answer.decl.map(|(uri, place)| Decl { uri, place, sig: String::new() }.location()),
-        None => {}
+    if let Some(answer) = answer_at(uri, src, line, character, docs, facts) {
+        return answer.decl.map(|(uri, place)| Decl { uri, place, sig: String::new() }.location());
     }
     let ident = ident_at_position(src, line, character)?;
     if let Some(loc) = find_item_definition(uri, src, &ident, false) {
@@ -1546,9 +1603,9 @@ fn member_completions(
     if bytes.get(dot) != Some(&b'.') {
         return None;
     }
-    let chain = chain_start(bytes, dot);
-    src.get(chain..dot).filter(|r| !r.is_empty() && !r.starts_with('.') && !r.as_bytes()[0].is_ascii_digit())?;
     let look = Lookup::new(uri, src, docs, facts);
+    let chain = look.receiver(dot);
+    src.get(chain..dot).filter(|r| !r.is_empty() && !r.starts_with('.') && !r.as_bytes()[0].is_ascii_digit())?;
     let mut seen = crate::quick::HashSet::default();
     let mut items = Vec::new();
     let mut offer = |label: &str, kind: u8, detail: &str| {
@@ -1560,50 +1617,95 @@ fn member_completions(
     let functions = |module: &lookup::Module, ty: &str, value: bool, offer: &mut dyn FnMut(&str, u8, &str)| {
         for f in &module.functions {
             let first = || f.params.first().and_then(|p| p.split_once(": ")).map(|(_, of)| of.trim_start_matches(['*', '^']));
-            if let Some((owner, name)) = f.name.split_once('.')
-                && owner == ty
-                && look.sees(module, f.up)
-                && (!value || first().is_some_and(|of| of.split('[').next() == Some(ty)))
-            {
-                offer(name, 2, &format!("method of {ty}"));
+            let takes_it = || first().and_then(|of| of.split('[').next()?.rsplit('.').next()) == Some(ty);
+            match f.name.split_once('.') {
+                Some((owner, name)) if owner == ty && (value || !f.asked) && look.sees(module, f.up) && (!value || takes_it()) => offer(name, 2, &format!("method of {ty}")),
+                // `a.add(b)`, of `fn add(a: Vec2, b: Vec2)`.
+                None if value && look.sees(module, f.up) && takes_it() => offer(&f.name, 3, &f.label),
+                _ => {}
             }
         }
     };
     match look.path_at(chain, dot) {
         Some(At::Module(module)) => {
-            for u in module.uses.iter().filter(|u| u.up) {
-                offer_use(&look, &module, u, &mut offer);
+            // Its own items, what it hands on by name, and all of each module it hands on.
+            let mut left = vec![module];
+            let mut read: Vec<String> = Vec::new();
+            while let Some(module) = left.pop() {
+                if read.contains(&module.uri) {
+                    continue;
+                }
+                read.push(module.uri.clone());
+                if !collect_ast_completions(&module.uri, &module.src, true, false, prefix, &mut seen, &mut items)
+                    && let Some(facts) = facts.filter(|_| module.uri == uri)
+                {
+                    collect_ast_completions(uri, &facts.src, true, false, prefix, &mut seen, &mut items);
+                }
+                let mut offer = |label: &str, kind: u8, detail: &str| {
+                    if label.starts_with(prefix) && seen.insert(label.to_string()) {
+                        items.push(completion(label, kind, detail));
+                    }
+                };
+                for u in module.uses.iter().filter(|u| u.up) {
+                    match look.named_in(&module, &u.given, false) {
+                        Some(At::Module(whole)) => left.push(whole),
+                        _ => offer_use(&look, &module, u, &mut offer),
+                    }
+                }
             }
-            collect_ast_completions(&module.uri, &module.src, true, false, prefix, &mut seen, &mut items);
             // A method is reached through its type, not the module.
             items.retain(|item| !item.split("\"label\":\"").nth(1).and_then(|rest| rest.split('"').next()).is_some_and(|label| label.contains('.')));
             return Some(items);
         }
         Some(At::Item(module, ty)) if look.is_type(&module, &ty) => {
-            // While a line is being typed its text does not parse: as it was when it last did.
-            let text = facts.filter(|_| module.uri == uri).map_or(module.src.as_str(), |f| f.src.as_str());
-            if let Ok(tokens) = Lexer::new(text, 0, uri).tokenize()
-                && let Ok(ast) = Parser::new(tokens, uri).parse_module()
-            {
-                for item in &ast.items {
-                    if let ItemKind::TypeDef { name, body: TypeDefBody::Union(variants, _), .. } = &item.kind
-                        && *name == ty
-                    {
-                        variants.iter().for_each(|v| offer(&v.name, 20, &format!("variant of {ty}")));
-                    }
-                }
-            }
+            let body = look.body(&module, &ty);
+            offer_variants(&ty, body.as_deref(), &mut offer);
             functions(&module, &ty, false, &mut offer);
+            if let Some(TypeDefBody::Union(variants, _)) = body.as_deref() {
+                offer_of_a_choice(&ty, variants.iter().all(|v| v.payload.is_empty()), &mut offer);
+            }
             return Some(items);
         }
         _ => {}
     }
-    let kind = look.kind(chain, dot)?;
-    kind.fields.iter().for_each(|(field, ty)| offer(field, 5, ty));
-    if let Some((module, record)) = look.type_of(kind) {
-        functions(&module, &record, true, &mut offer);
+    // `T.count`, of a type parameter.
+    let index = look.here.tokens.partition_point(|t| t.span.start() < chain);
+    let name = src.get(chain..dot)?;
+    if look.is_local(chain) && lookup::type_parameter(&look.here.tokens, index, name).is_some() {
+        offer_of_a_choice(name, true, &mut offer);
+        return Some(items);
     }
-    (!items.is_empty() || kind.record.is_some()).then_some(items)
+    let Some((module, record, fields)) = look.record(chain, dot) else {
+        look.kind(chain, dot)?.fields.iter().for_each(|(field, ty)| offer(field, 5, ty));
+        return (!items.is_empty()).then_some(items);
+    };
+    fields.iter().for_each(|(field, ty)| offer(field, 5, ty));
+    functions(&module, &record, true, &mut offer);
+    if module.uri != look.here.uri {
+        functions(&look.here, &record, true, &mut offer);
+    }
+    if matches!(look.body(&module, &record).as_deref(), Some(TypeDefBody::Union(..))) {
+        offer("name", 2, "the variant's name, as it is declared");
+        offer("text", 2, "the variant's text: its name, where it is given no other");
+    }
+    Some(items)
+}
+
+/// Offer what the language gives a choice `ty`, by its name: more of one that is `plain`, whose variants carry
+/// nothing.
+fn offer_of_a_choice(ty: &str, plain: bool, offer: &mut dyn FnMut(&str, u8, &str)) {
+    offer("count", 21, "how many variants it has");
+    if plain {
+        offer("from", 2, &format!("{ty}.from(n) -> ?{ty}"));
+        offer("parse", 2, &format!("{ty}.parse(s) -> ?{ty}"));
+    }
+}
+
+/// Offer the variants of `ty`, if it is a choice.
+fn offer_variants(ty: &str, body: Option<&TypeDefBody>, offer: &mut dyn FnMut(&str, u8, &str)) {
+    if let Some(TypeDefBody::Union(variants, _)) = body {
+        variants.iter().for_each(|v| offer(&v.name, 20, &format!("variant of {ty}")));
+    }
 }
 
 fn completion(label: &str, kind: u8, detail: &str) -> String {
@@ -1649,8 +1751,15 @@ fn build_completions(
             }
         };
         let look = Lookup::new(uri, src, docs, facts);
-        for name in lookup::locals_at_end(uri, &src[..offset_at_position(src, line, character) - prefix.len()]) {
-            offer(&name, 6, "local");
+        let start = offset_at_position(src, line, character) - prefix.len();
+        // Where a pattern begins, the variants of what is matched.
+        let tokens = &look.here.tokens;
+        let matched = lookup::matched_before(tokens, tokens.partition_point(|t| t.span.start() < start));
+        if let Some((module, ty, _)) = matched.and_then(|(first, last)| look.record(tokens[first].span.start(), tokens[last].span.end())) {
+            offer_variants(&ty, look.body(&module, &ty).as_deref(), &mut offer);
+        }
+        for (name, of_type) in lookup::locals_at_end(uri, &src[..start]) {
+            if of_type { offer(&name, 25, "type parameter") } else { offer(&name, 6, "local") }
         }
         for u in &look.here.uses {
             offer_use(&look, &look.here, u, &mut offer);
@@ -1683,12 +1792,7 @@ fn build_completions(
                 ));
             }
         }
-        const KEYWORDS: &[&str] = &[
-            "fn", "type", "let", "var", "up", "use", "extern", "if", "else", "loop",
-            "match", "return", "defer", "errdefer", "threadlocal", "break", "continue", "try", "catch", "as",
-            "interface", "packed", "union", "test", "bench", "true", "false", "null", "snode", "ok", "err",
-        ];
-        for kw in KEYWORDS {
+        for kw in crate::lexer::WORDS {
             if kw.starts_with(&prefix) && seen.insert((*kw).to_string()) {
                 items.push(format!(
                     "{{\"label\":\"{}\",\"kind\":14,\"detail\":\"keyword\"}}",
@@ -1735,9 +1839,12 @@ fn place_of(lines: &Lines, tok: &crate::lexer::Token, len: usize) -> Place {
     (line0, col0, col0 + len)
 }
 
+/// The libraries a file in a folder sees, and its project's import root.
+type OfFolder = (Option<crate::locate::Libraries>, Option<std::path::PathBuf>);
+
 /// Where a file's imports are looked for, asked once for each folder in one answer.
 #[derive(Default)]
-struct Kits(std::cell::RefCell<HashMap<std::path::PathBuf, (Option<crate::locate::Libraries>, Option<std::path::PathBuf>)>>);
+struct Kits(std::cell::RefCell<HashMap<std::path::PathBuf, OfFolder>>);
 
 impl Kits {
     /// The places a build looks for the module `parts`, imported by the file at `importer`, in the
@@ -1880,10 +1987,19 @@ fn project_sources(path: &std::path::Path) -> Vec<std::path::PathBuf> {
 fn declared_item(tokens: &[crate::lexer::Token], name: &str) -> Option<bool> {
     use crate::lexer::TokenKind as K;
     let mut depth = 0i32;
+    // What an interface asks for is no item.
+    let mut asked = false;
     for (i, tok) in tokens.iter().enumerate() {
         match &tok.kind {
-            K::LBrace => depth += 1,
-            K::RBrace => depth -= 1,
+            K::LBrace => {
+                asked |= depth == 0 && i > 0 && matches!(&tokens[i - 1].kind, K::Ident(word) if word == "interface");
+                depth += 1;
+            }
+            K::RBrace => {
+                depth -= 1;
+                asked &= depth > 0;
+            }
+            _ if asked => {}
             K::Fn | K::Type | K::Let | K::Var if depth <= 1 => {
                 let named = matches!(tokens.get(i + 1).map(|t| &t.kind), Some(K::Ident(n)) if n == name);
                 let method = matches!(tokens.get(i + 2).map(|t| &t.kind), Some(K::Dot));
@@ -2109,7 +2225,17 @@ fn rename_clash(uri: &str, src: &str, places: &[Place], found: &Found, new_name:
     let clash = (0..tokens.len()).find(|&i| {
         let was = names[i].map(|name| if let Name::Local(by) = name { Name::Local(at[by]) } else { name });
         let taken = bare && !renamed[i] && was == Some(Name::Global) && crate::names::word(&tokens[i]).is_some_and(|(n, _)| n == new_name);
-        taken || then[at[i]] != was
+        // Beside another that is declared there under that name, `(a: i64, b: i64)` or `loop i, x in`: nothing
+        // need read either.
+        let beside = names[i] == Some(Name::Local(i))
+            && !renamed[i]
+            && crate::names::word(&tokens[i]).is_some_and(|(n, _)| n == new_name)
+            && (0..tokens.len()).any(|j| {
+                let one_list = || lookup::opened(&tokens, i).filter(|&at| matches!(tokens[at].kind, K::LParen | K::LBracket)).is_some_and(|at| lookup::opened(&tokens, j) == Some(at));
+                let in_a_row = || i != j && tokens[i.min(j) + 1..i.max(j)].iter().all(|t| matches!(t.kind, K::Comma | K::Amp));
+                renamed[j] && names[j] == Some(Name::Local(j)) && (one_list() || in_a_row())
+            });
+        taken || beside || then[at[i]] != was
     })?;
     let file = uri.rsplit('/').next().unwrap_or(uri);
     Some(format!("with '{}' renamed to '{new_name}', the code at {file}:{} would mean something else", found.name, tokens[clash].span.line()))
@@ -2236,9 +2362,8 @@ fn offset_at_position(src: &str, line: usize, character: usize) -> usize {
 struct Call {
     name: String,
     start: usize,
-    /// What comes before the name's `.`, where it has one, and where: `lib` in `lib.f(`, `Set` in
-    /// `Set.make(`; nothing for what is not a chain of names, as in `f().g(`.
-    receiver: Option<(usize, usize)>,
+    /// Where what comes before the name's `.` ends, if it has one: `lib` in `lib.f(`, `f()` in `f().g(`.
+    receiver: Option<usize>,
     /// How many arguments come before the cursor's.
     at: usize,
 }
@@ -2371,7 +2496,7 @@ fn find_call_context(src: &str, line: usize, character: usize) -> Option<Call> {
     if matches!(callee, "if" | "loop" | "match" | "fn" | "return") {
         return None;
     }
-    let receiver = (pos > 0 && bytes[pos - 1] == b'.').then(|| (chain_start(bytes, pos - 1), pos - 1));
+    let receiver = (pos > 0 && bytes[pos - 1] == b'.').then(|| pos - 1);
     Some(Call { name: callee.to_string(), start: pos, receiver, at: commas })
 }
 
@@ -2385,7 +2510,8 @@ fn build_signature_help(
 ) -> Option<String> {
     let Call { name, start, receiver, at } = find_call_context(src, line, character)?;
     // `v.push(x)`: `v` is the first parameter's, and `x` the second's.
-    let (module, index, passed) = Lookup::new(uri, src, docs, facts).called(&name, start, receiver)?;
+    let look = Lookup::new(uri, src, docs, facts);
+    let (module, index, passed) = look.called(&name, start, receiver.map(|end| (look.receiver(end), end)))?;
     let lookup::Header { label, params, .. } = &module.functions[index];
     let active_param = at + passed;
     let params_json: Vec<String> = params

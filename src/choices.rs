@@ -132,6 +132,14 @@ fn and_or(f: &mut IrFn) {
         // a copy of.
         let mut constant: HashMap<VReg, i64> = HashMap::default();
         let mut copy_of: HashMap<VReg, VReg> = HashMap::default();
+        // All that has been copied: most values are not, and are not looked for among those that are.
+        let mut copied: HashSet<VReg> = HashSet::default();
+        let written = |copy_of: &mut HashMap<VReg, VReg>, copied: &mut HashSet<VReg>, d: VReg| {
+            if copied.remove(&d) {
+                copy_of.retain(|_, &mut v| v != d);
+            }
+            copy_of.remove(&d);
+        };
         for ins in &mut b.instrs {
             if let Instr::Select { dst, cond, yes, no } = *ins
                 && f.vreg_types[dst] == IrTy::I64
@@ -141,9 +149,11 @@ fn and_or(f: &mut IrFn) {
                 let (yes, no) = (if is(yes) == is(cond) { cond } else { yes }, if is(no) == is(cond) { cond } else { no });
                 if let (Some(1), Some(0)) = (constant.get(&yes), constant.get(&no)) {
                     *ins = Instr::Copy { dst, src: cond };
-                    copy_of.retain(|&k, &mut v| k != dst && v != dst);
+                    written(&mut copy_of, &mut copied, dst);
                     constant.remove(&dst);
-                    copy_of.insert(dst, copy_of.get(&cond).copied().unwrap_or(cond));
+                    let to = copy_of.get(&cond).copied().unwrap_or(cond);
+                    copied.insert(to);
+                    copy_of.insert(dst, to);
                     continue;
                 }
                 let found = match (constant.get(&yes), constant.get(&no)) {
@@ -159,7 +169,7 @@ fn and_or(f: &mut IrFn) {
             }
             if let Some(d) = instr_def(ins) {
                 constant.remove(&d);
-                copy_of.retain(|&k, &mut v| k != d && v != d);
+                written(&mut copy_of, &mut copied, d);
             }
             match *ins {
                 Instr::ConstInt { dst, val } => {
@@ -167,6 +177,7 @@ fn and_or(f: &mut IrFn) {
                 }
                 Instr::Copy { dst, src } => {
                     let to = copy_of.get(&src).copied().unwrap_or(src);
+                    copied.insert(to);
                     copy_of.insert(dst, to);
                 }
                 _ => {}
@@ -206,8 +217,16 @@ fn truths(f: &IrFn) -> HashSet<VReg> {
         out.insert(d);
     }
     // What is copied from one that is not is not either.
-    while let Some(&(d, _)) = copied.iter().find(|(d, src)| !not.contains(d) && (not.contains(src) || !out.contains(src))) {
-        not.insert(d);
+    loop {
+        let known = not.len();
+        for &(d, src) in &copied {
+            if not.contains(&src) || !out.contains(&src) {
+                not.insert(d);
+            }
+        }
+        if not.len() == known {
+            break;
+        }
     }
     out.retain(|v| !not.contains(v));
     out

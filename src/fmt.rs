@@ -216,7 +216,7 @@ fn exposes_struct_lit(e: &Expr) -> bool {
                 || matches!(catch_leaving(handler), Some(Stmt { kind: StmtKind::Return(Some(e)), .. }) if exposes_struct_lit(e))
         }
         ExprKind::AddrOf(inner) | ExprKind::RowAt(inner) | ExprKind::Deref(inner) | ExprKind::Try(inner) => exposes_struct_lit(inner),
-        ExprKind::Field { base, .. } | ExprKind::Index { base, .. } | ExprKind::SliceExpr { base, .. } => {
+        ExprKind::Field { base, .. } | ExprKind::Index { base, .. } | ExprKind::SliceExpr { base, .. } | ExprKind::Instantiate { base, .. } => {
             exposes_struct_lit(base)
         }
         ExprKind::Call { callee, .. } => exposes_struct_lit(callee),
@@ -443,10 +443,10 @@ impl Formatter {
     }
 
     /// `fn name(params, ...) -> ret` of a foreign declaration.
-    fn fmt_extern_signature(&mut self, name: &str, params: &[Param], variadic: bool, ret: Option<&TypeExpr>) {
+    fn fmt_extern_signature(&mut self, item: &Item, name: &str, params: &[Param], variadic: bool, ret: Option<&TypeExpr>) {
         self.out.push_str(&format!("fn {name}("));
-        let end = ret.map_or(params.last().map_or(0, |p| p.span.end()), |r| r.span.start());
-        self.fmt_params(params, end, variadic.then_some("..."));
+        let end = ret.map_or(item.span.end(), |r| r.span.start());
+        self.fmt_params((item.span.start(), end), None, params, variadic.then_some("..."));
         self.out.push(')');
         if let Some(r) = ret {
             self.out.push_str(" -> ");
@@ -487,7 +487,7 @@ impl Formatter {
                     }
                     match &member.kind {
                         ItemKind::ExternFn { name, params, variadic, ret, .. } => {
-                            self.fmt_extern_signature(name, params, *variadic, ret.as_ref());
+                            self.fmt_extern_signature(member, name, params, *variadic, ret.as_ref());
                         }
                         ItemKind::ExternVar { name, ty, .. } => self.fmt_extern_var(name, ty),
                         _ => {}
@@ -584,7 +584,7 @@ impl Formatter {
                     self.out.push_str(conv.name());
                     self.out.push(' ');
                 }
-                self.fmt_extern_signature(name, params, *variadic, ret.as_ref());
+                self.fmt_extern_signature(item, name, params, *variadic, ret.as_ref());
             }
             ItemKind::ExternVar { dll, name, ty } => {
                 self.out.push_str("extern ");
@@ -639,17 +639,11 @@ impl Formatter {
                             self.out.push_str("fn ");
                             self.out.push_str(&m.name);
                             self.out.push('(');
-                            if m.names_self {
-                                self.out.push_str("self");
-                            }
-                            for (pi, p) in m.params.iter().enumerate() {
-                                if pi > 0 || m.names_self {
-                                    self.out.push_str(", ");
-                                }
-                                self.out.push_str(&p.name);
-                                self.out.push_str(": ");
-                                self.fmt_type(&p.ty);
-                            }
+                            let end = m.ret.as_ref().map_or(m.span.end(), |r| r.span.start());
+                            // Where its `self` is, which the syntax tree does not say.
+                            let first = m.params.first().map_or(end, |p| p.span.start());
+                            let own = self.src.get(m.span.start()..first).and_then(|text| text.rfind("self")).map_or(first, |at| m.span.start() + at);
+                            self.fmt_params((m.span.start(), end), m.names_self.then_some(own), &m.params, None);
                             self.out.push(')');
                             if let Some(rt) = &m.ret {
                                 self.out.push_str(" -> ");
@@ -701,12 +695,7 @@ impl Formatter {
                             self.out.push_str(&v.name);
                             if !v.payload.is_empty() {
                                 self.out.push('(');
-                                for (pi, pt) in v.payload.iter().enumerate() {
-                                    if pi > 0 {
-                                        self.out.push_str(", ");
-                                    }
-                                    self.fmt_type(pt);
-                                }
+                                self.fmt_types(&v.payload, (v.span.start(), v.span.end()));
                                 self.out.push(')');
                             }
                             // As it is written, so that `0x10` stays `0x10`.
@@ -770,7 +759,7 @@ impl Formatter {
                     self.out.push(']');
                 }
                 self.out.push('(');
-                self.fmt_params(params, ret.as_ref().map_or(body.span.start(), |r| r.span.start()), None);
+                self.fmt_params((item.span.start(), ret.as_ref().map_or(body.span.start(), |r| r.span.start())), None, params, None);
                 self.out.push(')');
                 if let Some(r) = ret {
                     self.out.push_str(" -> ");
@@ -798,22 +787,54 @@ impl Formatter {
         }
     }
 
-    /// A function's parameters, between its parentheses; `end` is where in the source the
-    /// list is known to be over (the result type, the body), and `tail` a foreign
-    /// function's `...`.
-    fn fmt_params(&mut self, params: &[Param], end: usize, tail: Option<&'static str>) {
-        let start = params.first().map_or(end, |p| p.span.start());
-        let list = List { span: (start, end.max(start)), pad: false, fill: false, tail };
-        self.fmt_list(params.len(), list, &|i| (params[i].span.start(), params[i].span.end(), false), &|f, i| {
-            f.out.push_str(&params[i].name);
-            f.out.push_str(": ");
-            f.fmt_type(&params[i].ty);
+    /// A function's parameters, between its parentheses; `span` is from where the function
+    /// begins in the source to where the list is known to be over (the result type, the body),
+    /// `own` where an interface's method has its `self`, and `tail` a foreign function's `...`.
+    fn fmt_params(&mut self, span: (usize, usize), own: Option<usize>, params: &[Param], tail: Option<&'static str>) {
+        let list = List { span, pad: false, fill: false, tail };
+        // The parameter an item of the list is: none for `self`, the first where there is one.
+        let param = |i: usize| if own.is_some() { i.checked_sub(1).map(|i| &params[i]) } else { Some(&params[i]) };
+        let bounds = |i: usize| match param(i) {
+            Some(p) => (p.span.start(), p.span.end(), false),
+            None => own.map_or((0, 0, false), |at| (at, at + "self".len(), false)),
+        };
+        self.fmt_list(params.len() + own.is_some() as usize, list, &bounds, &|f, i| match param(i) {
+            Some(p) => {
+                f.out.push_str(&p.name);
+                f.out.push_str(": ");
+                f.fmt_type(&p.ty);
+            }
+            None => f.out.push_str("self"),
         });
+    }
+
+    /// The types in a tuple's, a function type's or a variant's parentheses, as `fmt_plain_list`.
+    fn fmt_types(&mut self, types: &[TypeExpr], span: (usize, usize)) -> bool {
+        self.fmt_plain_list(types.len(), span, &|i| (types[i].span.start(), types[i].span.end(), false), &|f, i| f.fmt_type(&types[i]))
+    }
+
+    /// Write the items of a list that stays on one line whatever its length, but for a comment
+    /// among them, which keeps its place there as in any list. An item that `bounds` says is an
+    /// expression places those inside it itself. True if the items went one to a line.
+    fn fmt_plain_list(&mut self, n: usize, span: (usize, usize), bounds: &dyn Fn(usize) -> (usize, usize, bool), each: &dyn Fn(&mut Self, usize)) -> bool {
+        let mut inside = self.comments[self.next_comment..].iter().map(|c| c.start).skip_while(|&at| at < span.0).take_while(|&at| at < span.1);
+        let own = |at: usize| (0..n).map(bounds).any(|(start, end, expression)| expression && (start..end).contains(&at));
+        if n > 0 && self.flat == 0 && inside.any(|at| !own(at)) {
+            self.fmt_list(n, List { span, pad: false, fill: false, tail: None }, bounds, each);
+            return true;
+        }
+        for i in 0..n {
+            if i > 0 {
+                self.out.push_str(", ");
+            }
+            each(self, i);
+        }
+        false
     }
 
     /// Whether a comment not yet written sits in the source between `start` and `end`.
     fn comment_inside(&self, start: usize, end: usize) -> bool {
-        self.comments.get(self.next_comment).is_some_and(|c| c.start >= start && c.start < end)
+        self.comments[self.next_comment..].iter().find(|c| c.start >= start).is_some_and(|c| c.start < end)
     }
 
     /// How many characters the output's last line has so far.
@@ -852,7 +873,7 @@ impl Formatter {
                 f.out.push(' ');
             }
         };
-        let commented = self.comment_inside(list.span.0, list.span.1);
+        let mut commented = self.comment_inside(list.span.0, list.span.1);
         // Inside a list being tried on one line, and for a formatter with no source to
         // measure against (a lone type), there is one way to write it.
         if self.flat > 0 || self.src.is_empty() {
@@ -878,13 +899,16 @@ impl Formatter {
                 Some(i) => (mark + i, 0),
                 None => (self.out.len(), 1),
             };
-            if self.out[line_start..first_end].chars().count() + closes <= MAX_WIDTH {
+            // A comment that stood outside the list may have been put in a block inside it: from now
+            // on it is one inside, as it will be for whoever formats this again.
+            commented = self.next_comment != comment;
+            if !commented && self.out[line_start..first_end].chars().count() + closes <= MAX_WIDTH {
                 return;
             }
             // A few short items at the end of a line that is long for another reason (a
             // chain of `&&`, a long string before them) stay on it: a line each would make
             // the text longer and the line hardly shorter.
-            if closes == 1 && self.out[mark..].chars().count() <= SHORT_LIST {
+            if !commented && closes == 1 && self.out[mark..].chars().count() <= SHORT_LIST {
                 return;
             }
             self.out.truncate(mark);
@@ -1005,17 +1029,14 @@ impl Formatter {
             TypeExprKind::Fn { params, ret, conv, variadic } => {
                 self.out.push_str(conv.prefix());
                 self.out.push_str("fn(");
-                for (i, p) in params.iter().enumerate() {
-                    if i > 0 {
-                        self.out.push_str(", ");
-                    }
-                    self.fmt_type(p);
-                }
                 if *variadic {
-                    if !params.is_empty() {
+                    for p in params {
+                        self.fmt_type(p);
                         self.out.push_str(", ");
                     }
                     self.out.push_str("...");
+                } else {
+                    self.fmt_types(params, (ty.span.start(), ret.as_ref().map_or(ty.span.end(), |r| r.span.start())));
                 }
                 self.out.push(')');
                 if let Some(r) = ret {
@@ -1025,14 +1046,9 @@ impl Formatter {
             }
             TypeExprKind::Tuple(elems) => {
                 self.out.push('(');
-                for (i, e) in elems.iter().enumerate() {
-                    if i > 0 {
-                        self.out.push_str(", ");
-                    }
-                    self.fmt_type(e);
-                }
+                let broken = self.fmt_types(elems, (ty.span.start(), ty.span.end()));
                 // Without its comma a one-element tuple is the element in parentheses.
-                if elems.len() == 1 {
+                if elems.len() == 1 && !broken {
                     self.out.push(',');
                 }
                 self.out.push(')');
@@ -1730,14 +1746,10 @@ impl Formatter {
             }
             ExprKind::TupleLit(elems) => {
                 self.out.push('(');
-                for (i, el) in elems.iter().enumerate() {
-                    if i > 0 {
-                        self.out.push_str(", ");
-                    }
-                    self.fmt_expr(el);
-                }
+                let bounds = |i: usize| (elems[i].span.start(), elems[i].span.end(), true);
+                let broken = self.fmt_plain_list(elems.len(), (e.span.start(), e.span.end()), &bounds, &|f, i| f.fmt_expr(&elems[i]));
                 // Without its comma a one-element tuple is the element in parentheses.
-                if elems.len() == 1 {
+                if elems.len() == 1 && !broken {
                     self.out.push(',');
                 }
                 self.out.push(')');
@@ -1858,7 +1870,7 @@ impl Formatter {
             }
             ExprKind::FnLit { params, ret, body } => {
                 self.out.push_str("fn(");
-                self.fmt_params(params, ret.as_ref().map_or(body.span.start(), |r| r.span.start()), None);
+                self.fmt_params((e.span.start(), ret.as_ref().map_or(body.span.start(), |r| r.span.start())), None, params, None);
                 self.out.push(')');
                 if let Some(r) = ret {
                     self.out.push_str(" -> ");

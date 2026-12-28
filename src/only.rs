@@ -2,9 +2,11 @@
 //! and `push` and `pop` call what is there; where nothing in the whole program puts anything else in that
 //! field, they call `near`, and may have it written in. The same for a parameter every call gives the same.
 //!
-//! What a field holds is what a record written out or an assignment puts there. A field somebody else may
-//! write is left alone: one whose address is taken, one of a record a global holds or foreign code sees,
-//! and every one of a foreign convention, as a COM object's are.
+//! What a field holds is what a record written out or an assignment puts there, or its default by way of
+//! `std.reflect`. A field somebody else may write is left alone: one whose address is taken, by `&` or by a
+//! pattern's `&name`, one of a record a global holds or foreign code sees, one of a record that is ever seen
+//! as something else, as bytes or as another record, and every one of a foreign convention, as a COM
+//! object's are.
 
 use crate::escape::{Seen, visit_block};
 use crate::quick::{HashMap, HashSet};
@@ -133,8 +135,8 @@ enum Told<'a> {
     Taken(FnId),
     /// Of a type somebody outside sees.
     Seen(&'a Ty),
-    /// One record seen as another, which may be written under the other's names.
-    Renamed(&'a Ty),
+    /// A pointer to one, by a pattern: which record's it is, the pattern does not say.
+    Pointed(&'a Ty),
 }
 
 enum From {
@@ -149,7 +151,9 @@ fn read(f: &TypedFn) -> (HashMap<&str, usize>, Vec<Told<'_>>) {
     if !own.is_empty() {
         // A name written to, pointed to or used again is not looked into.
         let mut again: HashSet<String> = HashSet::default();
-        names(&f.body, &mut again);
+        bindings(&f.body, &mut |n, _| {
+            again.insert(n.to_string());
+        });
         visit_block(&f.body, &mut |seen| match seen {
             Seen::Assigned(TypedExpr { kind: TypedExprKind::Local(n), .. }) => {
                 again.insert(n.clone());
@@ -163,13 +167,21 @@ fn read(f: &TypedFn) -> (HashMap<&str, usize>, Vec<Told<'_>>) {
         });
         own.retain(|n, _| !again.contains(*n));
     }
-    let of = |e: &TypedExpr| match &e.kind {
-        TypedExprKind::FnRef(id) => From::Way(vec![*id]),
-        TypedExprKind::MakeInterface { method_fn_ids, .. } => From::Way(method_fn_ids.clone()),
-        TypedExprKind::Local(n) if own.contains_key(&**n) => From::Place(Place::Param(f.id, own[&**n])),
-        _ => field(e).map_or(From::Any, |(s, o)| From::Place(Place::Field(s, o))),
-    };
     let mut told = Vec::new();
+    // `match f { &g => g.* = other }` writes the parameter itself, and `S { f: &g }` a field.
+    bindings(&f.body, &mut |_, pointed| {
+        if let Some(t) = pointed.filter(|t| own_fn(t)) {
+            told.push(Told::Pointed(t));
+        }
+    });
+    if !told.is_empty() {
+        own.clear();
+    }
+    let untyped = is_mem(&f.file);
+    let of = |e: &TypedExpr| match &e.kind {
+        TypedExprKind::Local(n) if own.contains_key(&**n) => From::Place(Place::Param(f.id, own[&**n])),
+        _ => from(e),
+    };
     // What an assignment gives comes with its target.
     visit_values(&f.body, &mut |to, value| {
         if own_fn(&to.ty)
@@ -181,9 +193,7 @@ fn read(f: &TypedFn) -> (HashMap<&str, usize>, Vec<Told<'_>>) {
     visit_block(&f.body, &mut |seen| {
         let Seen::Expr(e) = seen else { return };
         match &e.kind {
-            TypedExprKind::StructLit { struct_id, fields } => {
-                told.extend(fields.iter().filter(|(_, x)| own_fn(&x.ty)).map(|(o, x)| Told::Given(Place::Field(*struct_id, *o), of(x))));
-            }
+            TypedExprKind::StructLit { struct_id, fields } => written_out(*struct_id, fields, &of, &mut told),
             TypedExprKind::Call { fn_id, args } => {
                 told.extend(args.iter().enumerate().filter(|(_, x)| own_fn(&x.ty)).map(|(i, x)| Told::Given(Place::Param(*fn_id, i), of(x))));
             }
@@ -192,20 +202,43 @@ fn read(f: &TypedFn) -> (HashMap<&str, usize>, Vec<Told<'_>>) {
             }
             TypedExprKind::FnRef(id) => told.push(Told::Taken(*id)),
             TypedExprKind::MakeInterface { method_fn_ids, .. } => told.extend(method_fn_ids.iter().map(|&id| Told::Taken(id))),
-            TypedExprKind::Cast { target_ty: Ty::Ptr(to), expr: x, .. } => {
-                if let (Ty::Struct(a), Ty::Ptr(from)) = (&**to, &x.ty)
-                    && let Ty::Struct(b) = &**from
-                    && a != b
-                {
-                    told.extend([Told::Renamed(to), Told::Renamed(from)]);
-                }
+            // What is written under one name may be read under another, and a function found by name in a
+            // library is given what its type says.
+            TypedExprKind::Cast { target_ty: to, expr: x } if !untyped && behind(to) != behind(&x.ty) => {
+                told.extend([to, &x.ty].into_iter().filter(|t| matches!(behind(t), Ty::Struct(_) | Ty::Union(_) | Ty::Array { .. } | Ty::ErrorUnion { .. } | Ty::Fn { .. })).map(Told::Seen));
             }
-            // A function found by name in a library is given what its type says.
-            TypedExprKind::Cast { target_ty: t @ Ty::Fn { .. }, .. } => told.push(Told::Seen(t)),
             _ => {}
         }
     });
     (own, told)
+}
+
+/// What `e` puts where it is given, outside a function that has it as a parameter.
+fn from(e: &TypedExpr) -> From {
+    match &e.kind {
+        TypedExprKind::FnRef(id) => From::Way(vec![*id]),
+        TypedExprKind::MakeInterface { method_fn_ids, .. } => From::Way(method_fn_ids.clone()),
+        _ => field(e).map_or(From::Any, |(s, o)| From::Place(Place::Field(s, o))),
+    }
+}
+
+fn written_out<'a>(id: StructId, fields: &'a [(usize, TypedExpr)], of: &dyn Fn(&'a TypedExpr) -> From, told: &mut Vec<Told<'a>>) {
+    told.extend(fields.iter().filter(|(_, x)| own_fn(&x.ty)).map(|(o, x)| Told::Given(Place::Field(id, *o), of(x))));
+}
+
+/// What `ty` is an address of, or `ty` itself.
+fn behind(ty: &Ty) -> &Ty {
+    match ty {
+        Ty::Ptr(t) | Ty::Row(t) | Ty::Slice(t) | Ty::Optional(t) => behind(t),
+        _ => ty,
+    }
+}
+
+/// Whether `file` is `std.mem`, which gives out memory and takes it back as bytes, and looks at none as
+/// what it is not.
+fn is_mem(file: &str) -> bool {
+    let mut parts = file.rsplit(['/', '\\']);
+    parts.next() == Some("mem.str") && parts.next() == Some("std")
 }
 
 pub(crate) fn find(p: &TypedProgram) -> Only {
@@ -245,8 +278,24 @@ pub(crate) fn find(p: &TypedProgram) -> Only {
             f.params.iter().map(|x| &x.1).chain([&f.ret]).for_each(|t| w.seen_outside(t, &mut met));
         }
     }
-    let read = crate::share::each(p.functions.iter().collect(), crate::escape::size, read);
+    let mut read = crate::share::each(p.functions.iter().collect(), crate::escape::size, read);
+    // What `std.reflect` starts a record as.
+    let mut started = Vec::new();
+    for ((id, name), e) in p.defaults.iter().filter(|_| p.reflect.is_some()) {
+        if own_fn(&e.ty) {
+            let at = p.types.structs[*id].fields.iter().find(|f| f.name == *name).expect("it has a default").offset;
+            started.push(Told::Given(Place::Field(*id, at), from(e)));
+        }
+        crate::escape::visit_expr(e, &mut |seen| match seen {
+            Seen::Expr(TypedExpr { kind: TypedExprKind::StructLit { struct_id, fields }, .. }) => written_out(*struct_id, fields, &from, &mut started),
+            Seen::Expr(TypedExpr { kind: TypedExprKind::FnRef(id), .. }) => started.push(Told::Taken(*id)),
+            Seen::Expr(TypedExpr { kind: TypedExprKind::MakeInterface { method_fn_ids, .. }, .. }) => started.extend(method_fn_ids.iter().map(|&id| Told::Taken(id))),
+            _ => {}
+        });
+    }
+    read.push((HashMap::default(), started));
     let mut params: Vec<HashMap<&str, usize>> = Vec::with_capacity(p.functions.len());
+    let mut pointed: HashSet<&Ty> = HashSet::default();
     for (own, told) in read {
         params.push(own);
         for told in told {
@@ -266,8 +315,13 @@ pub(crate) fn find(p: &TypedProgram) -> Only {
                     taken.insert(id);
                 }
                 Told::Seen(t) => w.seen_outside(t, &mut met),
-                Told::Renamed(t) => w.seen_outside(t, &mut HashSet::default()),
+                Told::Pointed(t) => pointed.extend([t]),
             }
+        }
+    }
+    for (id, s) in p.types.structs.iter().enumerate().filter(|_| !pointed.is_empty()) {
+        for f in s.fields.iter().filter(|f| pointed.contains(&f.ty)) {
+            w.put(Place::Field(id, f.offset), Holds::Any);
         }
     }
     for &id in &taken {
@@ -320,7 +374,7 @@ pub(crate) fn find(p: &TypedProgram) -> Only {
 }
 
 /// Every assignment of a value whole: what is written to, and the value.
-fn visit_values(b: &TypedBlock, f: &mut dyn FnMut(&TypedExpr, &TypedExpr)) {
+fn visit_values<'a>(b: &'a TypedBlock, f: &mut dyn FnMut(&'a TypedExpr, &'a TypedExpr)) {
     each_stmt(b, &mut |s| {
         if let TypedStmt::Assign { target, value, .. } = s {
             f(target, value)
@@ -328,48 +382,43 @@ fn visit_values(b: &TypedBlock, f: &mut dyn FnMut(&TypedExpr, &TypedExpr)) {
     });
 }
 
-/// Every name the block declares.
-fn names(b: &TypedBlock, out: &mut HashSet<String>) {
-    let of = |p: &TypedPattern, out: &mut HashSet<String>| {
+/// Every name the block declares, and for one that a pattern makes a pointer, what it points to.
+fn bindings<'a>(b: &'a TypedBlock, out: &mut dyn FnMut(&str, Option<&'a Ty>)) {
+    fn of<'a>(p: &'a TypedPattern, out: &mut dyn FnMut(&str, Option<&'a Ty>)) {
         p.each(&mut |p| {
             if let TypedPattern::Bind(b) = p {
-                out.insert(b.name.clone());
+                let to = if let Ty::Ptr(to) = &b.ty { Some(&**to) } else { None };
+                out(&b.name, to.filter(|_| b.view));
             }
         })
-    };
+    }
     each_stmt(b, &mut |s| match s {
-        TypedStmt::Let { name, .. } => {
-            out.insert(name.clone());
-        }
+        TypedStmt::Let { name, .. } => out(name, None),
         TypedStmt::LetPattern { pattern, .. } => of(pattern, out),
         TypedStmt::Loop { kind, .. } => match &**kind {
-            TypedLoopKind::Range { var, .. } => {
-                out.insert(var.clone());
-            }
+            TypedLoopKind::Range { var, .. } => out(var, None),
             TypedLoopKind::Each { var, index_var, .. } => {
-                out.insert(var.clone());
-                out.extend(index_var.clone());
+                out(var, None);
+                index_var.iter().for_each(|n| out(n, None));
             }
             _ => {}
         },
         TypedStmt::Match { arms, .. } => arms.iter().for_each(|a| of(&a.pattern, out)),
         _ => {}
     });
-    crate::escape::walk_block(b, &mut |e| match &e.kind {
-        TypedExprKind::MatchExpr { arms, .. } => arms.iter().for_each(|a| of(&a.pattern, out)),
-        TypedExprKind::Catch { err_binding: Some(b), .. } => {
-            out.insert(b.0.clone());
-        }
+    visit_block(b, &mut |seen| match seen {
+        Seen::Expr(TypedExpr { kind: TypedExprKind::MatchExpr { arms, .. }, .. }) => arms.iter().for_each(|a| of(&a.pattern, out)),
+        Seen::Expr(TypedExpr { kind: TypedExprKind::Catch { err_binding: Some(b), .. }, .. }) => out(&b.0, None),
         _ => {}
     });
 }
 
 /// Every statement of the block, those inside others and inside expressions too.
-fn each_stmt(b: &TypedBlock, f: &mut dyn FnMut(&TypedStmt)) {
-    fn inner(b: &TypedBlock, f: &mut dyn FnMut(&TypedStmt)) {
+fn each_stmt<'a>(b: &'a TypedBlock, f: &mut dyn FnMut(&'a TypedStmt)) {
+    fn inner<'a>(b: &'a TypedBlock, f: &mut dyn FnMut(&'a TypedStmt)) {
         b.stmts.iter().for_each(|s| one(s, f));
     }
-    fn one(s: &TypedStmt, f: &mut dyn FnMut(&TypedStmt)) {
+    fn one<'a>(s: &'a TypedStmt, f: &mut dyn FnMut(&'a TypedStmt)) {
         f(s);
         match s {
             TypedStmt::If { then_block, else_block, .. } => {
@@ -384,10 +433,10 @@ fn each_stmt(b: &TypedBlock, f: &mut dyn FnMut(&TypedStmt)) {
         }
     }
     inner(b, f);
-    crate::escape::walk_block(b, &mut |e| match &e.kind {
-        TypedExprKind::Block { body, .. } => body.stmts.iter().for_each(|s| one(s, f)),
-        TypedExprKind::Catch { handler, .. } => handler.stmts.iter().for_each(|s| one(s, f)),
-        _ => {}
+    visit_block(b, &mut |seen| {
+        if let Seen::Expr(TypedExpr { kind: TypedExprKind::Block { body: b, .. } | TypedExprKind::Catch { handler: b, .. }, .. }) = seen {
+            inner(b, f);
+        }
     });
 }
 

@@ -1,0 +1,679 @@
+//! The curves P-256 and P-384, for what others chose: signatures (ECDSA) and exchanges (ECDH), as certificates, tokens and TLS want them.
+//! Whoever may choose takes `kit.crypto.sign` and `kit.crypto.box`.
+//!
+//!     let key = nist.Key.new[nist.P256]()                          // or `nist.Key.read[nist.P256](text)`, a file's
+//!     defer key.free()
+//!     let s = key.sign(message)                                    // 64 bytes; of P-384 96
+//!
+//!     let theirs = nist.Public.read[nist.P256](text) catch { ... }
+//!     defer theirs.free()
+//!     if !theirs.right(message, s[..]) { ... }
+//!
+//!     let mine = nist.Exchange.new[nist.P256]()                    // to come to one secret with somebody
+//!     defer mine.free()
+//!     let point = mine.point()                                     // send them this, 65 bytes
+//!     let secret = mine.shared(their_point) ...                    // null: what they sent is no point; else 32 bytes for `raw/hkdf`
+//!
+//! A message is summed by SHA-256 for P-256 and by SHA-384 for P-384, as all do; where a protocol says another, `sign_sum` and `right_sum` take the sum itself. A
+//! signature is its two numbers side by side, as tokens have it. Certificates and OpenSSL have the same as DER: `der_of` and `of_der`.
+//!
+//! **Files** are read as PEM or DER in all their forms: PKCS#8, `EC PRIVATE KEY` and `PUBLIC KEY`. They are written as PKCS#8 and `PUBLIC KEY`.
+//!
+//! The reckoning is Windows' (CNG), whose care it is that time tells nothing of a key. A key is held by Windows until `free`. For everyone a signature has a second form that is right,
+//! too: never take one for a name of what it signs.
+//! Windows refuses a few signatures that are right: those whose sum of two points comes to nothing on the way. They are made on purpose; by chance nobody comes on one.
+//!
+//! i5-9600K, 100 bytes: P-256 signs in 152 us and looks at one in 166, P-384 in 466 and 517; an exchange of P-256 is 173, reading a key 144 and a public half 35.
+//! OpenSSL's P-256 is three to eight times faster, its P-384 slower.
+
+use std.mem
+use std.sha2
+use kit.crypto.raw.cng
+use kit.crypto.raw.der
+use kit.crypto.raw.wipe
+
+/// Which curve, by how many bytes its numbers have.
+up let P256: i64 = 32
+
+up let P384: i64 = 48
+
+up type KeyErr = der.KeyErr
+
+let PUBLIC: [24]u16 = cng.name("ECCPUBLICBLOB")
+
+let PRIVATE: [24]u16 = cng.name("ECCPRIVATEBLOB")
+
+let RAW: [24]u16 = cng.name("TRUNCATE")
+
+// 1.2.840.10045.2.1, and the two curves' own.
+let ANY: [7]u8 = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]
+
+let OF_256: [8]u8 = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]
+
+let OF_384: [5]u8 = [0x2b, 0x81, 0x04, 0x00, 0x22]
+
+// How many points each has: a secret number is less.
+let COUNT_256: [32]u8 = [
+    0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84, 0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63, 0x25, 0x51,
+]
+
+let COUNT_384: [48]u8 = [
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xc7, 0x63, 0x4d, 0x81, 0xf4, 0x37, 0x2d, 0xdf,
+    0x58, 0x1a, 0x0d, 0xb2, 0x48, 0xb0, 0xa7, 0x7a, 0xec, 0xec, 0x19, 0x6a, 0xcc, 0xc5, 0x29, 0x73,
+]
+
+// Whether `secret` is such a number; Windows takes a larger one for what is left of it. Time does not tell where they differ.
+fn is_less(secret: []u8, n: i64) -> bool {
+    let count = if n == P256 { COUNT_256[..] } else { COUNT_384[..] }
+    var under: u32 = 0
+    loop k in 1..n + 1 {
+        under = (secret[n - k] as u32 -% count[n - k] as u32 -% under) >> 31
+    }
+    return under == 1
+}
+
+fn curve_name(n: i64) -> []u8 {
+    return if n == P256 { OF_256[..] } else { OF_384[..] }
+}
+
+fn algorithm(n: i64, signs: bool) -> cng.Handle {
+    let h = (if signs { 0x2e1 } else { 0x2a1 }) + (if n == P256 { 0 } else { 0x10 })
+    return h as cng.Handle
+}
+
+// Has Windows hold a key: `point` are its two numbers, and `secret` the third or nothing. Without `point` Windows works it out. Null where they are none.
+fn hold(n: i64, signs: bool, point: []u8, secret: []u8) -> cng.Handle {
+    if n != P256 && n != P384 {
+        panic("nist: the curves are P256 and P384")
+    }
+    if secret.len > 0 && !is_less(secret, n) {
+        return null
+    }
+    var b: [152]u8 = [0; 152]
+    // "ECS1" to "ECS4" and "ECK1" to "ECK4".
+    let kind = (if signs { 0x31534345 } else { 0x314b4345 }) + (if n == P256 { 0 } else { 2 << 24 }) + (if secret.len == 0 { 0 } else { 1 << 24 })
+    (^b[0] as ^u32)[0] = kind as u32
+    (^b[0] as ^u32)[1] = n as u32
+    mem.copy_bytes(^b[8], point.ptr, point.len)
+    mem.copy_bytes(^b[8 + 2 * n], secret.ptr, secret.len)
+    var h: cng.Handle = null
+    let name = if secret.len == 0 { ^PUBLIC[0] } else { ^PRIVATE[0] }
+    let r = cng.BCryptImportKeyPair(
+        algorithm(n, signs),
+        null,
+        name,
+        &h,
+        ^b[0],
+        (8 + 2 * n + secret.len) as u32,
+        0,
+    )
+    wipe.bytes(b[..])
+    return if r == 0 { h } else { null }
+}
+
+fn made(n: i64, signs: bool) -> cng.Handle {
+    if n != P256 && n != P384 {
+        panic("nist: the curves are P256 and P384")
+    }
+    var h: cng.Handle = null
+    if cng.BCryptGenerateKeyPair(algorithm(n, signs), &h, (8 * n) as u32, 0) != 0 || cng.BCryptFinalizeKeyPair(h, 0) != 0 {
+        panic("nist: Windows made no key")
+    }
+    return h
+}
+
+// The point's two numbers and, where it is asked for, the secret one: all that Windows has of a key, behind 8 bytes that say what it is.
+fn told(h: cng.Handle, secret: bool) -> [152]u8 {
+    var b: [152]u8 = [0; 152]
+    var got: u32 = 0
+    if cng.BCryptExportKey(
+        h,
+        null,
+        if secret { ^PRIVATE[0] } else { ^PUBLIC[0] },
+        ^b[0],
+        152,
+        &got,
+        0,
+    ) != 0 {
+        panic("nist: Windows did not tell a key")
+    }
+    return b
+}
+
+type Parts = {
+    point: []u8,
+    secret: []u8,
+}
+
+// Behind the name of the algorithm the curve's, which has to be ours.
+fn is_ours(r: *der.Reader, n: i64) -> ?KeyErr {
+    var names = der.Reader { left: r.part(der.LIST) }
+    let any = names.part(der.NAME)
+    if names.bad {
+        return KeyErr.Unreadable
+    }
+    if any as str != ANY[..] as str {
+        return KeyErr.Unsupported
+    }
+    let curve = names.part(der.NAME)
+    return if names.bad { KeyErr.Unsupported } else if curve as str != curve_name(n) as str { KeyErr.Unsupported } else { null }
+}
+
+// The two numbers of a point as all write it: 4 and then both. The form with one number and a sign is not taken.
+fn numbers(b: []u8, n: i64) -> []u8 ! KeyErr {
+    if b.len == n + 1 && (b[0] == 2 || b[0] == 3) {
+        return err(KeyErr.Unsupported)
+    }
+    if b.len != 2 * n + 1 || b[0] != 4 {
+        return err(KeyErr.Unreadable)
+    }
+    return ok(b[1..])
+}
+
+// `EC PRIVATE KEY`, by itself or in a PKCS#8.
+fn inner(b: []u8, n: i64) -> []u8 ! KeyErr {
+    var all = der.Reader { left: b }
+    var r = der.Reader { left: all.part(der.LIST) }
+    let version = r.number()
+    if r.bad || version.len != 1 || version[0] != 1 {
+        return err(KeyErr.Unreadable)
+    }
+    let secret = r.part(der.BYTES)
+    if r.bad || secret.len == 0 {
+        return err(KeyErr.Unreadable)
+    }
+    if r.is_next(0xa0) {
+        var c = der.Reader { left: r.part(0xa0) }
+        if c.part(der.NAME) as str != curve_name(n) as str {
+            return err(if c.bad { KeyErr.Unreadable } else { KeyErr.Unsupported })
+        }
+    }
+    return if secret.len == n { ok(secret) } else { err(KeyErr.Unreadable) }
+}
+
+fn secret_of(b: []u8, n: i64) -> []u8 ! KeyErr {
+    var all = der.Reader { left: b }
+    var r = der.Reader { left: all.part(der.LIST) }
+    let version = r.number()
+    if r.bad {
+        return err(KeyErr.Unreadable)
+    }
+    if version.len == 1 && version[0] == 1 && r.is_next(der.BYTES) {
+        return inner(b, n)
+    }
+    let e = is_ours(&r, n)
+    if e != null {
+        return err(e)
+    }
+    let own = r.part(der.BYTES)
+    if r.bad {
+        return err(KeyErr.Unreadable)
+    }
+    return inner(own, n)
+}
+
+fn read_secret(text: []u8, n: i64, signs: bool) -> cng.Handle ! KeyErr {
+    var room: [600]u8 = [0; 600]
+    defer wipe.bytes(room[..])
+    let secret = try secret_of(der.bytes_of(text, room[..]), n)
+    let h = hold(n, signs, "", secret)
+    return if h == null { err(KeyErr.Unreadable) } else { ok(h) }
+}
+
+fn write_secret(h: cng.Handle, n: i64, alloc: mem.Allocator) -> str {
+    var b = told(h, true)
+    var w = der.Writer {}
+    w.put(b[8..8 + 2 * n])
+    w.put([0 as u8, 4][..])
+    w.close(der.BITS, 0)
+    w.close(0xa1, 0)
+    w.part(der.BYTES, b[8 + 2 * n..8 + 3 * n])
+    w.number([1 as u8][..])
+    w.close(der.LIST, 0)
+    w.close(der.BYTES, 0)
+    let before = w.len()
+    w.part(der.NAME, curve_name(n))
+    w.part(der.NAME, ANY[..])
+    w.close(der.LIST, before)
+    w.number([0 as u8][..])
+    w.close(der.LIST, 0)
+    let out = der.pem(w.all(), "PRIVATE KEY", alloc)
+    w.wipe()
+    wipe.bytes(b[..])
+    return out
+}
+
+// By `N` and not by a number given to it, so that a program with one curve has one sum.
+fn sum_of[N: i64](message: []u8, room: *[48]u8) -> []u8 {
+    if N == P256 {
+        let d = sha2.sha256(message)
+        mem.copy_bytes(^room[0], ^d[0], 32)
+    } else {
+        let d = sha2.sha384(message)
+        mem.copy_bytes(^room[0], ^d[0], 48)
+    }
+    return room[0..N]
+}
+
+/// The half that everybody may have, to see who signed.
+up type Public[N: i64] = {
+    handle: cng.Handle,
+}
+
+/// From a point: 4 and then its two numbers, 65 bytes or 97.
+up fn Public.of[N: i64](point: []u8) -> Public[N] ! KeyErr {
+    let h = hold(N, true, try numbers(point, N), "")
+    return if h == null { err(KeyErr.Unreadable) } else { ok(Public[N] { handle: h }) }
+}
+
+/// From a file's text or bytes, `PUBLIC KEY`.
+up fn Public.read[N: i64](text: []u8) -> Public[N] ! KeyErr {
+    var room: [600]u8 = [0; 600]
+    var all = der.Reader { left: der.bytes_of(text, room[..]) }
+    var r = der.Reader { left: all.part(der.LIST) }
+    if r.left.len == 0 {
+        return err(KeyErr.Unreadable)
+    }
+    let e = is_ours(&r, N)
+    if e != null {
+        return err(e)
+    }
+    let b = r.part(der.BITS)
+    if r.bad || b.len == 0 || b[0] != 0 {
+        return err(KeyErr.Unreadable)
+    }
+    return Public.of[N](b[1..])
+}
+
+/// 4 and then its two numbers.
+up fn Public.point[N: i64](p: *Public[N]) -> [2 * N + 1]u8 {
+    var b = told(p.handle, false)
+    b[7] = 4
+    var out: [2 * N + 1]u8 = [0; 2 * N + 1]
+    mem.copy_bytes(^out[0], ^b[7], 2 * N + 1)
+    return out
+}
+
+/// As a file has it, `PUBLIC KEY`, in memory of `alloc`.
+up fn Public.pem[N: i64](p: *Public[N], alloc: mem.Allocator) -> str {
+    let b = p.point()
+    var w = der.Writer {}
+    w.put(b[..])
+    w.put([0 as u8][..])
+    w.close(der.BITS, 0)
+    let before = w.len()
+    w.part(der.NAME, curve_name(N))
+    w.part(der.NAME, ANY[..])
+    w.close(der.LIST, before)
+    w.close(der.LIST, 0)
+    return der.pem(w.all(), "PUBLIC KEY", alloc)
+}
+
+/// Whether the other half signed what has this sum.
+up fn Public.right_sum[N: i64](p: *Public[N], sum: []u8, signature: []u8) -> bool {
+    return signature.len == 2 * N && cng.BCryptVerifySignature(
+        p.handle,
+        null,
+        sum.ptr,
+        sum.len as u32,
+        signature.ptr,
+        signature.len as u32,
+        0,
+    ) == 0
+}
+
+/// Whether the other half signed `message`.
+up fn Public.right[N: i64](p: *Public[N], message: []u8, signature: []u8) -> bool {
+    var room: [48]u8 = [0; 48]
+    return p.right_sum(sum_of[N](message, &room), signature)
+}
+
+up fn Public.free[N: i64](p: *Public[N]) {
+    if p.handle != null {
+        let _ = cng.BCryptDestroyKey(p.handle)
+    }
+    p.handle = null
+}
+
+/// The half that signs.
+up type Key[N: i64] = {
+    handle: cng.Handle,
+}
+
+/// A new one, which nobody can guess.
+up fn Key.new[N: i64]() -> Key[N] {
+    return Key[N] { handle: made(N, true) }
+}
+
+/// From its secret number, 32 bytes or 48, the highest first.
+up fn Key.of[N: i64](secret: *[N]u8) -> Key[N] ! KeyErr {
+    let h = hold(N, true, "", secret[..])
+    return if h == null { err(KeyErr.Unreadable) } else { ok(Key[N] { handle: h }) }
+}
+
+/// From a file's text or bytes: `PRIVATE KEY` or `EC PRIVATE KEY`, not under a password.
+up fn Key.read[N: i64](text: []u8) -> Key[N] ! KeyErr {
+    return ok(Key[N] { handle: try read_secret(text, N, true) })
+}
+
+/// As a file has it, `PRIVATE KEY`, in memory of `alloc`, which whoever sees has the key.
+up fn Key.pem[N: i64](k: *Key[N], alloc: mem.Allocator) -> str {
+    return write_secret(k.handle, N, alloc)
+}
+
+up fn Key.public[N: i64](k: *Key[N]) -> Public[N] {
+    let b = told(k.handle, false)
+    let h = hold(N, true, b[8..8 + 2 * N], "")
+    if h == null {
+        panic("nist: Windows did not take its own key")
+    }
+    return Public[N] { handle: h }
+}
+
+/// Signs what has this sum.
+up fn Key.sign_sum[N: i64](k: *Key[N], sum: []u8) -> [2 * N]u8 {
+    var out: [2 * N]u8 = [0; 2 * N]
+    var n: u32 = 0
+    if cng.BCryptSignHash(k.handle, null, sum.ptr, sum.len as u32, ^out[0], (2 * N) as u32, &n, 0) != 0 || n as i64 != 2 * N {
+        panic("nist: Windows did not sign")
+    }
+    return out
+}
+
+up fn Key.sign[N: i64](k: *Key[N], message: []u8) -> [2 * N]u8 {
+    var room: [48]u8 = [0; 48]
+    return k.sign_sum(sum_of[N](message, &room))
+}
+
+up fn Key.free[N: i64](k: *Key[N]) {
+    if k.handle != null {
+        let _ = cng.BCryptDestroyKey(k.handle)
+    }
+    k.handle = null
+}
+
+/// A key to come to a secret with somebody. It does not sign.
+up type Exchange[N: i64] = {
+    handle: cng.Handle,
+}
+
+/// A new one, which nobody can guess: best for each time anew.
+up fn Exchange.new[N: i64]() -> Exchange[N] {
+    return Exchange[N] { handle: made(N, false) }
+}
+
+/// From its secret number, 32 bytes or 48, the highest first.
+up fn Exchange.of[N: i64](secret: *[N]u8) -> Exchange[N] ! KeyErr {
+    let h = hold(N, false, "", secret[..])
+    return if h == null { err(KeyErr.Unreadable) } else { ok(Exchange[N] { handle: h }) }
+}
+
+/// From a file's text or bytes: `PRIVATE KEY` or `EC PRIVATE KEY`, not under a password.
+up fn Exchange.read[N: i64](text: []u8) -> Exchange[N] ! KeyErr {
+    return ok(Exchange[N] { handle: try read_secret(text, N, false) })
+}
+
+/// As a file has it, `PRIVATE KEY`, in memory of `alloc`, which whoever sees has the key.
+up fn Exchange.pem[N: i64](k: *Exchange[N], alloc: mem.Allocator) -> str {
+    return write_secret(k.handle, N, alloc)
+}
+
+/// What the other side is sent: 4 and then the two numbers of its point.
+up fn Exchange.point[N: i64](k: *Exchange[N]) -> [2 * N + 1]u8 {
+    var p = Public[N] { handle: k.handle }
+    return p.point()
+}
+
+/// What only both sides know, of what they sent: a secret, but no key yet, which `raw/hkdf` makes of it. Null where they sent what is no point of the curve.
+up fn Exchange.shared[N: i64](k: *Exchange[N], theirs: []u8) -> ?[N]u8 {
+    let point = numbers(theirs, N) catch {
+        return null
+    }
+    var other = hold(N, false, point, "")
+    if other == null {
+        return null
+    }
+    defer {
+        let _ = cng.BCryptDestroyKey(other)
+    }
+    var secret: cng.Handle = null
+    if cng.BCryptSecretAgreement(k.handle, other, &secret, 0) != 0 {
+        return null
+    }
+    // Windows gives it with the lowest byte first.
+    var turned: [N]u8 = [0; N]
+    var n: u32 = 0
+    let r = cng.BCryptDeriveKey(secret, ^RAW[0], null, ^turned[0], N as u32, &n, 0)
+    let _ = cng.BCryptDestroySecret(secret)
+    if r != 0 || n as i64 != N {
+        panic("nist: Windows did not tell a secret")
+    }
+    var out: [N]u8 = [0; N]
+    loop i in 0..N {
+        out[i] = turned[N - 1 - i]
+    }
+    wipe.bytes(turned[..])
+    return out
+}
+
+up fn Exchange.free[N: i64](k: *Exchange[N]) {
+    if k.handle != null {
+        let _ = cng.BCryptDestroyKey(k.handle)
+    }
+    k.handle = null
+}
+
+/// A signature as certificates and OpenSSL have it, put to the front of `out`, for which 72 bytes are enough, or 104 of P-384: how many.
+up fn der_of(signature: []u8, out: []u8) -> i64 {
+    let n = signature.len / 2
+    var w = der.Writer {}
+    w.number(signature[n..])
+    w.number(signature[0..n])
+    w.close(der.LIST, 0)
+    let b = w.all()
+    if out.len < b.len {
+        panic("nist: no room for a signature")
+    }
+    mem.copy_bytes(out.ptr, b.ptr, b.len)
+    return b.len
+}
+
+/// The two numbers of such a signature, or null where it is none.
+up fn of_der[N: i64](b: []u8) -> ?[2 * N]u8 {
+    var all = der.Reader { left: b }
+    var r = der.Reader { left: all.part(der.LIST) }
+    let x = r.number()
+    let y = r.number()
+    if r.bad || all.left.len > 0 || r.left.len > 0 || x.len > N || y.len > N {
+        return null
+    }
+    var out: [2 * N]u8 = [0; 2 * N]
+    mem.copy_bytes(^out[N - x.len], x.ptr, x.len)
+    mem.copy_bytes(^out[2 * N - y.len], y.ptr, y.len)
+    return out
+}
+
+test use kit.crypto.steady
+test use std.hex
+test use std.str
+
+test fn is(b: []u8, h: str) -> bool {
+    var room: [240]u8 = [0; 240]
+    hex.encode_into(b, room[..])
+    return room[0..2 * b.len] as str == h
+}
+
+// OpenSSL's, made for this test alone: one key in its three forms, the public half, somebody else's point, what the two come to, and a signature of `a message`.
+test type Theirs = {
+    ec: str,
+    pkcs8: str,
+    public: str,
+    point: str,
+    other: str,
+    shared: str,
+    signature: str,
+}
+
+test let OF_256_THEIRS: Theirs = Theirs {
+    ec: "-----BEGIN EC PARAMETERS-----\nBggqhkjOPQMBBw==\n-----END EC PARAMETERS-----\n-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEIOCIV1xWtlBzKWGX8aM0wSDbwGEDiwv2k4bdz6CfRA+noAoGCCqGSM49\nAwEHoUQDQgAEjqiNgl2hK/5v0QRB62hACPcsSxe69/d59O5IJK5bL/D8vm7bsoWX\nhVJWnUJa9bekOOSDinkljmsKF5xW616R2w==\n-----END EC PRIVATE KEY-----",
+    pkcs8: "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg4IhXXFa2UHMpYZfx\nozTBINvAYQOLC/aTht3PoJ9ED6ehRANCAASOqI2CXaEr/m/RBEHraEAI9yxLF7r3\n93n07kgkrlsv8Py+btuyhZeFUladQlr1t6Q45IOKeSWOawoXnFbrXpHb\n-----END PRIVATE KEY-----",
+    public: "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEjqiNgl2hK/5v0QRB62hACPcsSxe6\n9/d59O5IJK5bL/D8vm7bsoWXhVJWnUJa9bekOOSDinkljmsKF5xW616R2w==\n-----END PUBLIC KEY-----",
+    point: "048ea88d825da12bfe6fd10441eb684008f72c4b17baf7f779f4ee4824ae5b2ff0fcbe6edbb285978552569d425af5b7a438e4838a79258e6b0a179c56eb5e91db",
+    other: "04a9ce96d3b67ceb32e98cced6ec16136a721ca0b71d8c1d033ed9f3c5c91671e8fac3e202639ebe59a2245fb5045547d91a55d734d54aaf18253ee43b6a475791",
+    shared: "cb27beabd1a8f932c4190c4d8b976daad545c581f6f70c75d9b1e9c1c5ec53a1",
+    signature: "30450220635f4034a7407c5815bd162967494ced5b1e72aa1fc9d5c1fa3964017e1f5bc4022100e077c56088d17e9d0e12243f2c8397db4cdc74056d935a36ef2b14b2094ee80e",
+}
+
+test let OF_384_THEIRS: Theirs = Theirs {
+    ec: "-----BEGIN EC PARAMETERS-----\nBgUrgQQAIg==\n-----END EC PARAMETERS-----\n-----BEGIN EC PRIVATE KEY-----\nMIGkAgEBBDA+YUbtGgCiaGsbZbRFCdjiIom+a9MtpMOI2aXLgsaGLk+OQhlOs7f+\n3LgIvGgje/OgBwYFK4EEACKhZANiAARgUFavheIseaKnydGGK9rm7msW0IhbtHVr\nBAzNpsFJka1BB2au2rkVmOV2mQcL6Naa5U1TusE0RcQ8F5Kj7jZkqe948xDDXWDn\n9jTOPZiViRSXsltwUez7I0lhUJERM+c=\n-----END EC PRIVATE KEY-----",
+    pkcs8: "-----BEGIN PRIVATE KEY-----\nMIG2AgEAMBAGByqGSM49AgEGBSuBBAAiBIGeMIGbAgEBBDA+YUbtGgCiaGsbZbRF\nCdjiIom+a9MtpMOI2aXLgsaGLk+OQhlOs7f+3LgIvGgje/OhZANiAARgUFavheIs\neaKnydGGK9rm7msW0IhbtHVrBAzNpsFJka1BB2au2rkVmOV2mQcL6Naa5U1TusE0\nRcQ8F5Kj7jZkqe948xDDXWDn9jTOPZiViRSXsltwUez7I0lhUJERM+c=\n-----END PRIVATE KEY-----",
+    public: "-----BEGIN PUBLIC KEY-----\nMHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEYFBWr4XiLHmip8nRhiva5u5rFtCIW7R1\nawQMzabBSZGtQQdmrtq5FZjldpkHC+jWmuVNU7rBNEXEPBeSo+42ZKnvePMQw11g\n5/Y0zj2YlYkUl7JbcFHs+yNJYVCRETPn\n-----END PUBLIC KEY-----",
+    point: "04605056af85e22c79a2a7c9d1862bdae6ee6b16d0885bb4756b040ccda6c14991ad410766aedab91598e57699070be8d69ae54d53bac13445c43c1792a3ee3664a9ef78f310c35d60e7f634ce3d9895891497b25b7051ecfb23496150911133e7",
+    other: "047ff3353cda1562f90b635bbf5ba9746ceef7a81be4748aa67dac2ef35046d4daa52cfdf1aa6f12450696948a4513ab907691839a9a97ecb8cccaf40109e6c1d5cd3a3e33e3f6685efcc5e26ce1cde53bacc75d6f3763fe4c9edd97dc16904229",
+    shared: "86b3a8ac0ffdf1bc204a2a2bcf8e5fad72e63794b2c41703188b13557b98d11264d2366e00ea23b049b700ea834ae956",
+    signature: "306402301e3b2671493e6f69babd943ec59f623308d2e58f3442384ee38ee8dda90cdbf374719eb476ac67ba74c19fc85972398c02302b22c4c828dec9e3cb1ba024fdc69d1af21c4f103d4a3cbb508152a1a6966d2d6ca1b7003d4e41cc44d8e2cac0bff3fd",
+}
+
+test fn refused[N: i64](secret: *[N]u8) -> bool {
+    var k = Key.of[N](secret) catch {
+        return true
+    }
+    k.free()
+    return false
+}
+
+test fn all_of[N: i64](t: Theirs) -> bool ! KeyErr {
+    var arena = mem.Arena.pages(8192)
+    defer arena.destroy()
+    var theirs = try Public.read[N](^t.public[..])
+    defer theirs.free()
+    let point = theirs.point()
+    assert(is(point[..], t.point))
+    assert(str.trim(theirs.pem(&arena)) == t.public)
+    let der_sig = hex.decode(t.signature, &arena) catch {
+        return ok(false)
+    }
+    let sig = of_der[N](der_sig)
+    if sig == null {
+        return ok(false)
+    }
+    assert(theirs.right("a message", sig[..]))
+    assert(!theirs.right("a messagf", sig[..]))
+    var back: [104]u8 = [0; 104]
+    assert(is(back[0..der_of(sig[..], back[..])], t.signature))
+    loop text in [t.ec, t.pkcs8][..] {
+        var key = try Key.read[N](^text[..])
+        defer key.free()
+        assert(str.trim(key.pem(&arena)) == t.pkcs8)
+        var public = key.public()
+        defer public.free()
+        assert(public.point() == point)
+        var mine = key.sign("mine")
+        assert(theirs.right("mine", mine[..]))
+        loop i in 0..2 * N {
+            mine[i] ^= 1
+            assert(!theirs.right("mine", mine[..]))
+            mine[i] ^= 1
+        }
+        assert(!theirs.right("mine", mine[1..]) && !theirs.right("mine", ""))
+        var side = try Exchange.read[N](^text[..])
+        defer side.free()
+        assert(side.point() == point)
+        var other = hex.decode(t.other, &arena) catch {
+            return ok(false)
+        }
+        let got = side.shared(other)
+        if got == null {
+            return ok(false)
+        }
+        assert(is(got[..], t.shared))
+        // Off the curve, of another form, too short.
+        other[N] ^= 1
+        assert(side.shared(other) == null)
+        other[N] ^= 1
+        other[0] = 5
+        assert(side.shared(other) == null)
+        assert(side.shared(other[1..]) == null)
+    }
+    var (a, b) = (Exchange.new[N](), Exchange.new[N]())
+    defer a.free()
+    defer b.free()
+    let (to_a, to_b) = (b.point(), a.point())
+    let one = a.shared(to_a[..])
+    let two = b.shared(to_b[..])
+    if one == null || two == null {
+        return ok(false)
+    }
+    assert(one == two)
+    // No secret is 0, nor as large as there are points; one less is.
+    var secret: [N]u8 = [0; N]
+    assert(refused[N](&secret))
+    mem.copy_bytes(^secret[0], if N == P256 { ^COUNT_256[0] } else { ^COUNT_384[0] }, N)
+    assert(refused[N](&secret))
+    secret[N - 1] -= 1
+    assert(!refused[N](&secret))
+    secret = [255; N]
+    assert(refused[N](&secret))
+    return ok(true)
+}
+
+test "P-256 and P-384: OpenSSL's keys in all their forms, its signatures and its exchange" {
+    assert(try all_of[P256](OF_256_THEIRS))
+    assert(try all_of[P384](OF_384_THEIRS))
+}
+
+test "a key with no public half in it, as Java writes them" {
+    var arena = mem.Arena.pages(8192)
+    defer arena.destroy()
+    let text = "-----BEGIN PRIVATE KEY-----\nMEECAQAwEwYHKoZIzj0CAQYIKoZIzj0DAQcEJzAlAgEBBCDgiFdcVrZQcylhl/Gj\nNMEg28BhA4sL9pOG3c+gn0QPpw==\n-----END PRIVATE KEY-----"
+    var key = try Key.read[P256](^text[..])
+    defer key.free()
+    assert(str.trim(key.pem(&arena)) == OF_256_THEIRS.pkcs8)
+}
+
+test fn why(text: []u8) -> ?KeyErr {
+    var k = Key.read[P256](text) catch |e| {
+        return e
+    }
+    k.free()
+    return null
+}
+
+test "a key of the other curve is another kind, and half a key is none" {
+    let e = why(^OF_384_THEIRS.pkcs8[..])
+    assert(e != null && e == KeyErr.Unsupported)
+    let e = why(^OF_384_THEIRS.ec[..])
+    assert(e != null && e == KeyErr.Unsupported)
+    loop text in [
+        OF_256_THEIRS.public,
+        OF_256_THEIRS.pkcs8[0..100],
+        "",
+        "\x30\x00",
+        "-----BEGIN PRIVATE KEY-----\n-----END PRIVATE KEY-----",
+    ][..] {
+        let e = why(^text[..])
+        assert(e != null)
+    }
+}
+
+test "a signature as DER that is none" {
+    loop b in [
+        "", "\x30\x06\x02\x01\x01\x02\x01", "\x30\x07\x02\x01\x01\x02\x01\x01\x00",
+        "\x30\x06\x02\x01\xff\x02\x01\x01",
+    ][..] {
+        assert(of_der[P256](^b[..]) == null)
+    }
+}
+
+test var seen: u8 = 0
+
+test fn looked_at(k: *[48]u8) {
+    seen ^= is_less(k[..], P384) as u8 ^ is_less(k[0..32], P256) as u8
+}
+
+test "how a secret number compares tells nothing by time" {
+    let keys = steady.some[48]()
+    assert(steady.same(looked_at, keys[..]))
+}

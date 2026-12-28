@@ -372,6 +372,7 @@ pub(crate) fn writes_memory(ins: &Instr) -> bool {
         ins,
         Instr::Store { .. }
             | Instr::WideStore { .. }
+            | Instr::StoreWhere { .. }
             | Instr::MemCopy { .. }
             | Instr::MemZero { .. }
             | Instr::Call { .. }

@@ -236,7 +236,7 @@ enum Written {
 
 fn written_to(ins: &Instr, pure_call: &dyn Fn(FnId) -> bool) -> Written {
     match *ins {
-        Instr::Store { addr, .. } => Written::Through(addr),
+        Instr::Store { addr, .. } | Instr::WideStore { addr, .. } | Instr::StoreWhere { addr, .. } => Written::Through(addr),
         Instr::MemCopy { dst, .. } | Instr::MemZero { dst, .. } => Written::Through(dst),
         Instr::Call { fn_id, .. } if pure_call(fn_id) => Written::Nothing,
         // A prefetch changes nothing a program can see.
@@ -548,7 +548,7 @@ impl Walk<'_> {
                     self.remember(Key::Held(place, mem_size_tag(size), None, version), val, b, undo);
                 }
             }
-            Instr::MemCopy { .. } | Instr::MemZero { .. } | Instr::CallExtern { .. } | Instr::CallIndirect { .. } | Instr::Intrinsic { .. } => {
+            Instr::MemCopy { .. } | Instr::MemZero { .. } | Instr::WideStore { .. } | Instr::StoreWhere { .. } | Instr::CallExtern { .. } | Instr::CallIndirect { .. } | Instr::Intrinsic { .. } => {
                 match written_to(ins, self.pure_call) {
                     Written::Nothing => {}
                     Written::Through(addr) => match self.place(addr).0 {

@@ -118,7 +118,8 @@ def mistake(r):
         call = f'mem.zero_bytes(got, at + {n * size + 1 + past})' if kind == 'zero over' else f'mem.{r.choice(["copy", "move"])}_bytes(' + r.choice(['got, ^FAR[0]', '^FAR[0], got']) + f', at + {n * size + 1 + past})'
         body = heap + ['    ' + call] + give
     elif kind == 'other size':
-        body = heap + [f'    mem.heap.free(got, (at + {n * size + r.choice([-1, 1, 8])}) as u64, {size})']
+        # (Of nothing `free` does nothing: that is a leak.)
+        body = heap + [f'    mem.heap.free(got, (at + {n * size + r.choice([-1 if n * size > 1 else 1, 1, 8])}) as u64, {size})']
     elif kind == 'other place':
         body = heap + [f'    mem.heap.free(^got[at + 1], {n * size}, {size})']
     elif kind == 'threads':
@@ -132,13 +133,19 @@ def mistake(r):
     return f'{kind}, {how}, [{n}]{ty}, {past} past', '\n'.join(text), by
 
 
+# (`fuzz_small` goes over 40,000 numbers dozens of times: minutes, an instruction at a time.)
+SOUND = [s for s in SOURCES if s != 'fuzz_small']
+MAIN = re.compile(r'^(?:up )?fn main\(\).*\{\n', re.M)
+
+
 def sound(r, k, strata, work):
     path = os.path.join(work, 'sound.str')
     while True:
-        make = importlib.import_module(r.choice(SOURCES)).program
+        make = importlib.import_module(r.choice(SOUND)).program
         src = make(*[random.Random(r.getrandbits(64)), k][:len(inspect.signature(make).parameters)])
         src = src[0] if isinstance(src, tuple) else src
-        if len(src) > 40000:
+        # (A mistake is put in at the start of `main`.)
+        if len(src) > 40000 or not MAIN.search(src):
             continue
         with open(path, 'w', newline='\n', encoding='utf-8') as f:
             f.write(src)
@@ -157,7 +164,7 @@ def check(strata, rails, r, k):
     with tempfile.TemporaryDirectory(prefix='strata_check_', ignore_cleanup_errors=True) as work:
         src = sound(r, k, strata, work)
         what, by = 'nothing', ()
-        main = re.search(r'^(?:up )?fn main\(\).*\{\n', src, re.M)
+        main = MAIN.search(src)
         if r.random() < .7:
             what, text, by = mistake(r)
             uses = ''.join(f'use std.{m}\n' for m in ('mem', 'sync', 'atomic') if m + '.' in text and not re.search(rf'^use std\.{m}\b', src, re.M))

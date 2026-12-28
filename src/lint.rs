@@ -222,6 +222,7 @@ impl Facts {
                         (Some(bare(&def.name)), def.fields.iter().map(|f| (f.name.clone(), types.display_ty(&f.ty))).collect())
                     }
                     Ty::Union(id) => (Some(bare(&types.unions[*id].name)), Vec::new()),
+                    Ty::Interface(id) => (Some(bare(&types.interfaces[*id].name)), Vec::new()),
                     Ty::Slice(_) => (None, of_items(inner)),
                     _ => (None, Vec::new()),
                 };

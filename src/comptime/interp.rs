@@ -33,7 +33,7 @@ const DEPTH_LIMIT: usize = 1_000;
 /// Memory one constant may use.
 const MEMORY_LIMIT: usize = 256 << 20;
 
-/// The tag of an address of a Strata function, and of a foreign one.
+/// The tag of an address of a Strata function, and of a foreign one: as the number of a region, past any there is.
 const FN_TAG: u64 = 0xFFFF_0000_0000_0000;
 const EXTERN_TAG: u64 = 0xFFFE_0000_0000_0000;
 const TAG_MASK: u64 = 0xFFFF_0000_0000_0000;
@@ -149,12 +149,16 @@ pub struct Machine<'a> {
     /// The results of earlier builds; and one found there, which ends the run that was to make it.
     kept: &'a Kept,
     found: Option<Value>,
+    /// A function was asked for that is still being checked.
+    unready: bool,
     /// The memory in use when the value being worked out was begun.
     used_before: usize,
     /// How many types the descriptions held when last copied in.
     described: usize,
     /// Where what the headers of the descriptions point at is.
     described_rest: u64,
+    /// Where what each type described starts as is, or 0; for as many as were worked out so far.
+    started: Vec<u64>,
     steps: u64,
     /// The step at which to look for a kept result, or to give up.
     stop_at: u64,
@@ -189,9 +193,11 @@ impl<'a> Machine<'a> {
             working: Vec::new(),
             kept,
             found: None,
+            unready: false,
             used_before: 0,
             described: 0,
             described_rest: 0,
+            started: Vec::new(),
             steps: 0,
             stop_at: STEP_LIMIT,
             frames: Vec::new(),
@@ -211,18 +217,14 @@ impl<'a> Machine<'a> {
             return Err(EvalError::Fault(format!("{} is needed to work itself out", pending.what)));
         }
         self.working.push(gid);
-        let frames = std::mem::take(&mut self.frames);
-        let steps = std::mem::take(&mut self.steps);
-        let used_before = std::mem::replace(&mut self.used_before, self.used);
         // A mutable one is no other value's to read, but is made in the same way.
         let place = pending.place.as_ref();
         let look = place.is_some() && !self.kept.compare;
-        let stop_at = std::mem::replace(&mut self.stop_at, if look { kept::LOOK_AFTER } else { STEP_LIMIT });
-        let mut result = self.eval(&pending.expr);
+        let (mut result, steps) = self.eval_apart(&pending.expr, if look { kept::LOOK_AFTER } else { STEP_LIMIT });
         let types = self.view.types;
         if let Some(value) = self.found.take() {
             result = Ok(value);
-        } else if self.steps >= kept::KEEP_AFTER
+        } else if steps >= kept::KEEP_AFTER
             && let (Ok(value), Some(place)) = (&result, place)
         {
             if !self.kept.compare {
@@ -231,10 +233,6 @@ impl<'a> Machine<'a> {
                 result = Err(EvalError::Fault(why));
             }
         }
-        self.stop_at = stop_at;
-        self.used_before = used_before;
-        self.steps = steps;
-        self.frames = frames;
         self.working.pop();
         match result {
             Ok(value) => {
@@ -244,6 +242,33 @@ impl<'a> Machine<'a> {
             }
             Err(e @ EvalError::Of(..)) => Err(e),
             Err(e) => Err(EvalError::Of(gid, Box::new(e))),
+        }
+    }
+
+    /// The value of `e`, with steps and memory of its own, whatever is being run now; and the steps it took.
+    fn eval_apart(&mut self, e: &TypedExpr, stop_at: u64) -> (Result<Value, EvalError>, u64) {
+        let frames = std::mem::take(&mut self.frames);
+        let steps = std::mem::take(&mut self.steps);
+        let used_before = std::mem::replace(&mut self.used_before, self.used);
+        let stop_at = std::mem::replace(&mut self.stop_at, stop_at);
+        let result = self.eval(e);
+        self.stop_at = stop_at;
+        self.used_before = used_before;
+        self.frames = frames;
+        (result, std::mem::replace(&mut self.steps, steps))
+    }
+
+    /// What `e`, a field's default, gives; `None` of one that cannot be known when compiling. An error only of
+    /// one that uses a function still being checked, which may be known later.
+    pub fn default(&mut self, e: &TypedExpr) -> Result<Option<Init>, EvalError> {
+        self.unready = false;
+        // Asked for while the program is being checked, it is still as the checker has it.
+        let mut e = e.clone();
+        e.made_ready();
+        match self.eval_apart(&e, STEP_LIMIT).0 {
+            Ok(v) => Ok(Some(Init::of(&v, &e.ty, self.view.types, self.view.functions.len()))),
+            Err(e) if self.unready => Err(e),
+            Err(_) => Ok(None),
         }
     }
 
@@ -303,13 +328,24 @@ impl<'a> Machine<'a> {
             None
         };
         let args: Vec<u64> = sret.into_iter().collect();
-        let ret = self.call(f, &args)?;
+        let result = self.call(f, &args).and_then(|ret| self.value_of(ty, sret, ret));
+        if let Some(addr) = sret {
+            self.release(addr);
+        }
+        result
+    }
+
+    /// The value of type `ty` that a wrapper gave as `ret`, or wrote at `sret`.
+    fn value_of(&self, ty: &Ty, sret: Option<u64>, ret: Option<u64>) -> Run<Value> {
+        let types = self.view.types;
         let fault = |m: &str| Stop { chain: Vec::new(), error: EvalError::NotConstant(m.to_string()) };
         if let Some(addr) = sret {
             // A string is copied out; any other address would point into memory that is gone.
             if ty.is_byte_run() {
                 let (ptr, len) = (self.read_u64(addr).map_err(|e| self.stop(e))?, self.read_u64(addr + 8).map_err(|e| self.stop(e))?);
-                let bytes = self.read_bytes(ptr, len as usize).map_err(|e| self.stop(e))?;
+                // One that nobody has filled may be any: it is empty.
+                let len = if ptr == UNFILLED { 0 } else { len as usize };
+                let bytes = self.read_bytes(ptr, len).map_err(|e| self.stop(e))?;
                 return Ok(Value::Str(bytes.iter().map(|&b| b as char).collect()));
             }
             let mut bytes = self.read_bytes(addr, types.size_of(ty)).map_err(|e| self.stop(e))?;
@@ -414,7 +450,7 @@ impl<'a> Machine<'a> {
             return Err(EvalError::Fault("reads or writes through a null pointer".into()));
         }
         match self.regions.get(n) {
-            Some(r) if n != 0 && addr & TAG_MASK == 0 && off + len <= r.bytes.len() => {
+            Some(r) if n != 0 && off + len <= r.bytes.len() => {
                 if write && !r.writable {
                     return Err(EvalError::Fault("writes to a constant".into()));
                 }
@@ -521,6 +557,59 @@ impl<'a> Machine<'a> {
     /// type, and what they point at are each a region that grows, so a description stays where it
     /// is and a type has one address, by which types are compared (BUG 475).
     fn descriptions(&mut self, gid: GlobalId) -> Result<u64, EvalError> {
+        let first = self.described(gid)?;
+        if self.lowerer.asks_starts() && self.started.len() < self.described {
+            while self.started.len() < self.described {
+                let index = self.started.len();
+                // A default that asks for its own record's start finds none.
+                self.started.push(0);
+                match self.start(index) {
+                    Ok(a) => self.started[index] = a,
+                    Err(e) => {
+                        self.started.truncate(index);
+                        return Err(e);
+                    }
+                }
+            }
+            self.point_to_starts(first);
+        }
+        Ok(first)
+    }
+
+    /// Where what the type described as number `index` starts as is, made now; 0 for one with no default.
+    fn start(&mut self, index: usize) -> Result<u64, EvalError> {
+        let Some(id) = self.lowerer.record_described(index) else { return Ok(0) };
+        let mut unready = None;
+        let start = crate::starts::of(self.view, id, &mut |e| self.default(e).unwrap_or_else(|e| {
+            unready = Some(e);
+            None
+        }));
+        if let Some(e) = unready {
+            return Err(e);
+        }
+        let Some(mut start) = start else { return Ok(0) };
+        for (at, text) in start.strs {
+            let sid = self.lowerer.intern_string(&text);
+            start.bytes[at..at + 8].copy_from_slice(&self.string_addr(sid)?.to_le_bytes());
+        }
+        for (at, f) in start.fns {
+            start.bytes[at..at + 8].copy_from_slice(&(FN_TAG | f as u64).to_le_bytes());
+        }
+        let a = self.alloc(start.bytes.len(), false)?;
+        self.regions[(a >> 32) as usize].bytes = start.bytes;
+        Ok(a)
+    }
+
+    /// Write where each start is into the descriptions, whose headers are at `first`.
+    fn point_to_starts(&mut self, first: u64) {
+        for (index, a) in self.started.iter().enumerate().filter(|(_, a)| **a != 0) {
+            let at = self.lowerer.start_word(index);
+            self.regions[(first >> 32) as usize].bytes[at..at + 8].copy_from_slice(&a.to_le_bytes());
+        }
+    }
+
+    /// The descriptions without what each type starts as, but for those worked out before.
+    fn described(&mut self, gid: GlobalId) -> Result<u64, EvalError> {
         if let Some(&a) = self.globals.get(&gid)
             && self.lowerer.type_info_count() == self.described
         {
@@ -549,6 +638,7 @@ impl<'a> Machine<'a> {
         self.globals.insert(gid, first);
         self.described_rest = rest;
         self.described = self.lowerer.type_info_count();
+        self.point_to_starts(first);
         Ok(first)
     }
 
@@ -576,11 +666,13 @@ impl<'a> Machine<'a> {
             return Err(EvalError::NotConstant(format!("`{}`, a function for foreign code", crate::diag::readable(&tf.name))));
         }
         if !(self.ready)(id) {
+            self.unready = true;
             return Err(EvalError::NotConstant(format!(
                 "`{}`, which is still being checked: a function cannot run at compile time from inside itself or its group",
                 crate::diag::readable(&tf.name)
             )));
         }
+        let asked = self.lowerer.asks_starts();
         let f = Rc::new(match tf.instead {
             Some(crate::builtins::Instead::WhenCompiling(n)) => {
                 let number = TypedExpr { ty: tf.ret.clone(), kind: TypedExprKind::Int(n), at: NOWHERE };
@@ -591,12 +683,22 @@ impl<'a> Machine<'a> {
             _ => self.lowerer.lower_fn(tf),
         });
         self.fns.insert(id, f.clone());
+        // The first that reads what a record starts as: the descriptions at hand have none yet.
+        if !asked && self.lowerer.asks_starts()
+            && let Some(gid) = self.lowerer.type_info_global().filter(|gid| self.globals.contains_key(gid))
+        {
+            self.descriptions(gid)?;
+        }
         Ok(f)
     }
 
     fn call(&mut self, f: &Rc<IrFn>, args: &[u64]) -> Run<Option<u64>> {
         if self.frames.len() >= DEPTH_LIMIT {
             return Err(self.stop(EvalError::Fault(format!("goes more than {DEPTH_LIMIT} calls deep"))));
+        }
+        // A value worked out for another, in the midst of its calls, has a count of its own.
+        if crate::stack::nesting_too_deep() {
+            return Err(self.stop(EvalError::Fault("goes too deep: it needs values that need others in turn, each some way into its calls".into())));
         }
         // The wrapper the constant runs in is not a call the programmer wrote.
         let named = f.id < self.view.functions.len();
@@ -700,7 +802,7 @@ impl<'a> Machine<'a> {
         }
         match ins {
             Instr::Lanes { .. } | Instr::Below { .. } | Instr::Ended { .. } | Instr::Filled { .. } => {}
-            Instr::WideLoad { .. } | Instr::WideStore { .. } | Instr::WideOp { .. } | Instr::WideMath { .. } | Instr::Splat { .. } | Instr::Shuffle { .. } | Instr::WideSelect { .. } | Instr::WideMask { .. } => {
+            Instr::WideLoad { .. } | Instr::WideStore { .. } | Instr::LoadWhere { .. } | Instr::StoreWhere { .. } | Instr::WideOp { .. } | Instr::WideMath { .. } | Instr::Splat { .. } | Instr::Shuffle { .. } | Instr::WideSelect { .. } | Instr::WideMask { .. } => {
                 unreachable!("lanes are made by the optimizer, after which nothing is interpreted")
             }
             Instr::Pos { line, .. } => {
@@ -913,23 +1015,26 @@ pub fn fn_words(ty: &Ty, bytes: &[u8], at: usize, types: &crate::types::TypeTabl
     }
 }
 
+/// What `mem.unfilled` leaves in each word of a checked build; in another, 0.
+const UNFILLED: u64 = 0xAAAA_AAAA_AAAA_AAAA;
+
 /// Whether the value of `ty` at `bytes[at..]` holds an address into compile-time memory, which a
 /// constant cannot keep. Every such address is at least `1 << 32` (region 0 is never handed
-/// out), so a null pointer, or the aligned pointer of an empty slice or `Vec`, is not one. An
-/// interface value always is. A choice or a result holds what its tag says it carries. A function's
+/// out), so a null pointer, or the aligned pointer of an empty slice or `Vec`, is not one; nor is a word that
+/// nobody has filled. An interface value is one, unless nobody has filled it. A choice or a result holds what its tag says it carries. A function's
 /// address is not one: it is the function's number under a mark, which the linker makes its
 /// address (`fn_words`).
 fn value_holds_address(ty: &Ty, bytes: &[u8], at: usize, types: &crate::types::TypeTable) -> bool {
     let word = |o: usize| bytes.get(o..o + 8).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap()));
+    let address = |word: u64| word >> 32 != 0 && word != UNFILLED;
     match ty.base() {
         // A string kept by its text is no address (`seal`).
-        Ty::Slice(elem) if *elem.base() == Ty::U8 => word(at) >> 32 != 0 && word(at) & TAG_MASK != STR_TAG,
-        Ty::Ptr(_) | Ty::Row(_) | Ty::Slice(_) => word(at) >> 32 != 0,
-        Ty::Fn { .. } => fn_of(word(at)).is_none(),
-        Ty::Interface(_) => true,
+        Ty::Slice(elem) if *elem.base() == Ty::U8 => address(word(at)) && word(at) & TAG_MASK != STR_TAG,
+        Ty::Ptr(_) | Ty::Row(_) | Ty::Slice(_) => address(word(at)),
+        Ty::Fn { .. } => ![0, UNFILLED].contains(&word(at)) && fn_of(word(at)).is_none(),
+        Ty::Interface(_) => [at, at + 8].iter().any(|&at| ![0, UNFILLED].contains(&word(at))),
         Ty::Optional(inner) => match inner.base() {
-            Ty::Ptr(_) | Ty::Row(_) => word(at) >> 32 != 0,
-            Ty::Fn { .. } => word(at) != 0 && fn_of(word(at)).is_none(),
+            Ty::Ptr(_) | Ty::Row(_) | Ty::Fn { .. } => value_holds_address(inner, bytes, at, types),
             // A `?T` that holds nothing holds no address, whatever `T` could hold.
             _ => {
                 let has = bytes.get(at + types.opt_flag_offset(ty.base())).copied().unwrap_or(1);
@@ -948,150 +1053,161 @@ fn value_holds_address(ty: &Ty, bytes: &[u8], at: usize, types: &crate::types::T
 
 /// A local variable `e` reads that is declared outside it, if there is one.
 pub fn outside_local(e: &TypedExpr) -> Option<String> {
-    let (mut used, mut declared) = (crate::quick::HashSet::default(), crate::quick::HashSet::default());
-    locals_in_expr(e, &mut used, &mut declared);
-    used.difference(&declared).min().cloned()
+    let mut names = Names::default();
+    names.expr(e);
+    names.outside
 }
 
-/// Collect the locals `e` reads into `used`, and the names it declares (with `let`, loop
-/// variables, match and `catch` bindings) into `declared`.
-fn locals_in_expr(e: &TypedExpr, used: &mut crate::quick::HashSet<String>, declared: &mut crate::quick::HashSet<String>) {
-    use crate::typed_ast::TypedExprKind as K;
-    let mut go = |x: &TypedExpr| locals_in_expr(x, used, declared);
-    match &e.kind {
-        K::Local(n) => {
-            used.insert(n.clone());
-        }
-        K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_) | K::TypeInfo(_) | K::Char(_) | K::Null | K::Left | K::Global(_) | K::FnRef(_) | K::ExternRef(_) => {}
-        K::Unary { expr, .. } | K::Cast { expr, .. } | K::OptWrap(expr) | K::OptHas(expr) | K::OptValue(expr) => go(expr),
-        K::Binary { left, right, .. } => {
-            go(left);
-            go(right);
-        }
-        K::Call { args, .. } | K::CallExtern { args, .. } | K::Intrinsic { args, .. } => args.iter().for_each(go),
-        K::CallIndirect { callee, args } => {
-            go(callee);
-            args.iter().for_each(go);
-        }
-        K::MakeInterface { data_ptr, .. } => go(data_ptr),
-        K::InterfaceCall { receiver, args, .. } => {
-            go(receiver);
-            args.iter().for_each(go);
-        }
-        K::Field { base, .. } | K::BitField { base, .. } | K::SlicePtr(base) | K::SliceLen(base) | K::Deref(base) | K::AddrOf(base) | K::Try(base) | K::Err(base) => go(base),
-        K::Index { base, index } => {
-            go(base);
-            go(index);
-        }
-        K::SliceExpr { base, start, end } => {
-            go(base);
-            start.iter().for_each(|x| go(x));
-            end.iter().for_each(|x| go(x));
-        }
-        K::StructLit { fields, .. } | K::UnionLit { payloads: fields, .. } => fields.iter().for_each(|(_, x)| go(x)),
-        K::ArrayLit(items) => items.iter().for_each(go),
-        K::ArrayRepeat { val, .. } => go(val),
-        K::Ok(inner) => inner.iter().for_each(|x| go(x)),
-        K::Catch { expr, err_binding, handler } => {
-            go(expr);
-            if let Some((n, _)) = err_binding.as_deref() {
-                declared.insert(n.clone());
-            }
-            locals_in_block(handler, used, declared);
-        }
-        K::IfExpr { cond, then_expr, else_expr } => {
-            go(cond);
-            go(then_expr);
-            go(else_expr);
-        }
-        K::MatchExpr { scrutinee, arms } => {
-            locals_in_expr(scrutinee, used, declared);
-            for arm in arms {
-                locals_in_pattern(&arm.pattern, used, declared);
-                if let Some(g) = &arm.guard {
-                    locals_in_expr(g, used, declared);
+/// The names in scope at a place in an expression, which are those declared in it before that place.
+#[derive(Default)]
+struct Names<'e> {
+    declared: Vec<&'e str>,
+    /// The first by name of those read where no one in scope declares them.
+    outside: Option<String>,
+}
+
+impl<'e> Names<'e> {
+    /// What `walk` declares ends with it.
+    fn within(&mut self, walk: impl FnOnce(&mut Self)) {
+        let open = self.declared.len();
+        walk(self);
+        self.declared.truncate(open);
+    }
+
+    fn expr(&mut self, e: &'e TypedExpr) {
+        use crate::typed_ast::TypedExprKind as K;
+        match &e.kind {
+            K::Local(n) => {
+                if !self.declared.contains(&n.as_str()) && self.outside.as_ref().is_none_or(|first| n < first) {
+                    self.outside = Some(n.clone());
                 }
-                locals_in_expr(&arm.body, used, declared);
             }
-        }
-        K::Bits { x, n, .. } => {
-            go(x);
-            go(n);
-        }
-        K::Block { body, value } => {
-            locals_in_block(body, used, declared);
-            locals_in_expr(value, used, declared);
+            K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_) | K::TypeInfo(_) | K::Char(_) | K::Null | K::Left | K::Global(_) | K::FnRef(_) | K::ExternRef(_) => {}
+            K::Unary { expr, .. } | K::Cast { expr, .. } | K::OptWrap(expr) | K::OptHas(expr) | K::OptValue(expr) => self.expr(expr),
+            K::Binary { left, right, .. } => {
+                self.expr(left);
+                self.expr(right);
+            }
+            K::Call { args, .. } | K::CallExtern { args, .. } | K::Intrinsic { args, .. } => args.iter().for_each(|x| self.expr(x)),
+            K::CallIndirect { callee: first, args } | K::InterfaceCall { receiver: first, args, .. } => {
+                self.expr(first);
+                args.iter().for_each(|x| self.expr(x));
+            }
+            K::MakeInterface { data_ptr, .. } => self.expr(data_ptr),
+            K::Field { base, .. } | K::BitField { base, .. } | K::SlicePtr(base) | K::SliceLen(base) | K::Deref(base) | K::AddrOf(base) | K::Try(base) | K::Err(base) => self.expr(base),
+            K::Index { base, index } => {
+                self.expr(base);
+                self.expr(index);
+            }
+            K::SliceExpr { base, start, end } => {
+                self.expr(base);
+                start.iter().chain(end).for_each(|x| self.expr(x));
+            }
+            K::StructLit { fields, .. } | K::UnionLit { payloads: fields, .. } => fields.iter().for_each(|(_, x)| self.expr(x)),
+            K::ArrayLit(items) => items.iter().for_each(|x| self.expr(x)),
+            K::ArrayRepeat { val, .. } => self.expr(val),
+            K::Ok(inner) => inner.iter().for_each(|x| self.expr(x)),
+            K::Catch { expr, err_binding, handler } => {
+                self.expr(expr);
+                self.within(|names| {
+                    names.declared.extend(err_binding.as_deref().map(|(n, _)| n.as_str()));
+                    names.block(handler);
+                });
+            }
+            K::IfExpr { cond, then_expr, else_expr } => {
+                self.expr(cond);
+                self.expr(then_expr);
+                self.expr(else_expr);
+            }
+            K::MatchExpr { scrutinee, arms } => {
+                self.expr(scrutinee);
+                for arm in arms {
+                    self.within(|names| {
+                        names.pattern(&arm.pattern);
+                        arm.guard.iter().for_each(|g| names.expr(g));
+                        names.expr(&arm.body);
+                    });
+                }
+            }
+            K::Bits { x, n, .. } => {
+                self.expr(x);
+                self.expr(n);
+            }
+            // The value reads the names the statements before it declared.
+            K::Block { body, value } => self.within(|names| {
+                body.stmts.iter().for_each(|s| names.stmt(s));
+                names.expr(value);
+            }),
         }
     }
-}
 
-fn locals_in_pattern(p: &crate::typed_ast::TypedPattern, used: &mut crate::quick::HashSet<String>, declared: &mut crate::quick::HashSet<String>) {
-    use crate::typed_ast::TypedPattern;
-    declared.extend(p.bindings().iter().map(|b| b.name.clone()));
-    p.each(&mut |p| {
-        if let TypedPattern::Held(h) = p {
-            declared.insert(h.name.clone());
-        }
-    });
-    p.exprs(&mut |e| locals_in_expr(e, used, declared));
-}
+    /// The names a pattern gives are in scope for what it compares with.
+    fn pattern(&mut self, p: &'e crate::typed_ast::TypedPattern) {
+        self.declared.extend(p.bindings().iter().map(|b| b.name.as_str()));
+        p.each(&mut |p| {
+            if let crate::typed_ast::TypedPattern::Held(h) = p {
+                self.declared.push(&h.name);
+            }
+        });
+        p.exprs(&mut |e| self.expr(e));
+    }
 
-fn locals_in_block(b: &TypedBlock, used: &mut crate::quick::HashSet<String>, declared: &mut crate::quick::HashSet<String>) {
-    use crate::typed_ast::TypedLoopKind;
-    for st in &b.stmts {
-        match st {
+    fn block(&mut self, b: &'e TypedBlock) {
+        self.within(|names| b.stmts.iter().for_each(|s| names.stmt(s)));
+    }
+
+    fn stmt(&mut self, s: &'e TypedStmt) {
+        use crate::typed_ast::TypedLoopKind;
+        match s {
+            // The value is read before the name is in scope.
             TypedStmt::Let { name, init, .. } => {
-                declared.insert(name.clone());
-                locals_in_expr(init, used, declared);
+                self.expr(init);
+                self.declared.push(name);
             }
             TypedStmt::LetPattern { pattern, init, .. } => {
-                locals_in_pattern(pattern, used, declared);
-                locals_in_expr(init, used, declared);
+                self.expr(init);
+                self.pattern(pattern);
             }
             TypedStmt::Assign { target, value, .. } => {
-                locals_in_expr(target, used, declared);
-                locals_in_expr(value, used, declared);
+                self.expr(target);
+                self.expr(value);
             }
-            TypedStmt::Expr(e) | TypedStmt::Assert { cond: e, .. } | TypedStmt::Return(Some(e)) | TypedStmt::Panic { msg: Some(e), .. } => {
-                locals_in_expr(e, used, declared)
-            }
+            TypedStmt::Expr(e) | TypedStmt::Assert { cond: e, .. } | TypedStmt::Return(Some(e)) | TypedStmt::Panic { msg: Some(e), .. } => self.expr(e),
             TypedStmt::Return(None) | TypedStmt::Break(_) | TypedStmt::Continue(_) | TypedStmt::Panic { msg: None, .. } => {}
             TypedStmt::If { cond, then_block, else_block } => {
-                locals_in_expr(cond, used, declared);
-                locals_in_block(then_block, used, declared);
-                if let Some(e) = else_block {
-                    locals_in_block(e, used, declared);
-                }
+                self.expr(cond);
+                self.block(then_block);
+                else_block.iter().for_each(|b| self.block(b));
             }
-            TypedStmt::Loop { kind, body, .. } => {
+            TypedStmt::Loop { kind, body, .. } => self.within(|names| {
                 match &**kind {
                     TypedLoopKind::Infinite => {}
-                    TypedLoopKind::While(c) => locals_in_expr(c, used, declared),
+                    TypedLoopKind::While(c) => names.expr(c),
                     TypedLoopKind::Range { var, start, end, .. } => {
-                        declared.insert(var.clone());
-                        locals_in_expr(start, used, declared);
-                        locals_in_expr(end, used, declared);
+                        names.expr(start);
+                        names.expr(end);
+                        names.declared.push(var);
                     }
                     TypedLoopKind::Each { index_var, var, iterable, .. } => {
-                        declared.insert(var.clone());
-                        declared.extend(index_var.iter().cloned());
-                        locals_in_expr(iterable, used, declared);
+                        names.expr(iterable);
+                        names.declared.push(var);
+                        names.declared.extend(index_var.as_deref());
                     }
                 }
-                locals_in_block(body, used, declared);
-            }
+                names.block(body);
+            }),
             TypedStmt::Match { scrutinee, arms } => {
-                locals_in_expr(scrutinee, used, declared);
+                self.expr(scrutinee);
                 for arm in arms {
-                    locals_in_pattern(&arm.pattern, used, declared);
-                    if let Some(g) = &arm.guard {
-                        locals_in_expr(g, used, declared);
-                    }
-                    locals_in_block(&arm.body, used, declared);
+                    self.within(|names| {
+                        names.pattern(&arm.pattern);
+                        arm.guard.iter().for_each(|g| names.expr(g));
+                        names.block(&arm.body);
+                    });
                 }
             }
-            TypedStmt::Defer(inner) | TypedStmt::ErrDefer(inner) => locals_in_block(&TypedBlock::made(vec![(**inner).clone()]), used, declared),
-            TypedStmt::Block(inner) => locals_in_block(inner, used, declared),
+            TypedStmt::Defer(inner) | TypedStmt::ErrDefer(inner) => self.within(|names| names.stmt(inner)),
+            TypedStmt::Block(inner) => self.block(inner),
         }
     }
 }

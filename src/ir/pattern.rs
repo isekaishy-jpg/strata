@@ -118,7 +118,7 @@ struct Arm<'p> {
     /// Where that block goes on once its names are bound.
     after: BlockId,
     /// Its names, and whether each that is bound to something in memory is read where that lies.
-    scope: HashMap<String, (Home, Ty)>,
+    scope: Names,
     /// Each of its rows binds the same names to the same parts, which its own block does.
     alike: bool,
     reached: bool,
@@ -447,7 +447,7 @@ fn may_change(body: &dyn Body, of: Option<&str>, viewed: &HashSet<String>) -> bo
         changed |= match (seen, own) {
             (crate::escape::Seen::Assigned(to), Some(name)) => part_of(to) == Some(name),
             (crate::escape::Seen::Assigned(to), None) => part_of(to).is_none_or(|name| viewed.contains(name)),
-            (crate::escape::Seen::Expr(_), Some(_)) => false,
+            (crate::escape::Seen::Expr(_), Some(_)) | (crate::escape::Seen::Stops, _) => false,
             (crate::escape::Seen::Expr(e), None) => {
                 matches!(e.kind, K::Call { .. } | K::CallExtern { .. } | K::CallIndirect { .. } | K::InterfaceCall { .. } | K::Intrinsic { .. })
             }
@@ -482,7 +482,7 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
             // What lies behind a pointer is no part of what is matched, nor of a copy of it.
             let behind = arm.pattern.bound_behind();
             let stays_behind = !behind.is_empty() && !may_change(&arm.body, None, &self.viewed);
-            let mut scope = HashMap::default();
+            let mut scope = Names::default();
             for b in bindings {
                 let stays = if behind.contains(&b.name.as_str()) { stays_behind } else { stays };
                 let home = if stays && !self.shows_locals() && b.ty.is_aggregate() && !b.view && !self.viewed.contains(&b.name) { Home::At(self.new_vreg(IrTy::I64)) } else { self.home_of(b) };
@@ -493,7 +493,7 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
         }
         let end = self.new_block();
         let patterns: Vec<&TypedPattern> = arms.iter().map(|a| &a.pattern).collect();
-        self.var_scopes.push(HashMap::default());
+        self.var_scopes.push(Names::default());
         let texts = if arms.iter().all(|a| a.guard.is_none() && a.body.is_constant()) { FEWEST_OF_CONSTANTS } else { FEWEST };
         let chosen = self.lower_tree(whole, &scrutinee.ty, &patterns, chosen, end, texts);
         self.var_scopes.pop();
@@ -504,9 +504,10 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
             }
             self.cur_bb = to.after;
             self.var_scopes.push(std::mem::take(&mut to.scope));
-            if self.marks_ends() {
+            if self.marks_ends() || self.lowerer.debug_checks {
                 let depth = self.open_handler_scope();
                 self.mark_ends(&arm.pattern);
+                self.hold_bound(&arm.pattern, super::Kept::Bound);
                 on_body(self, &arm.body);
                 self.close_handler_scope(depth);
             } else {
@@ -554,20 +555,29 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
     /// `let` or `var` with a pattern, which cannot fail: its names are bound in the scope it is in.
     pub(super) fn lower_let_pattern(&mut self, pattern: &TypedPattern, init: &TypedExpr, fixed: bool) {
         let whole = self.place_matched(init, pattern.points_in(), false);
-        let scope: HashMap<_, _> = pattern.bindings().iter().map(|b| (b.name.clone(), (self.home_of(b), b.ty.clone()))).collect();
+        let mut scope = Names::default();
+        for b in pattern.bindings() {
+            let home = self.home_of(b);
+            scope.insert(b.name.clone(), (home, b.ty.clone()));
+        }
         let on = self.new_block();
         let arm = Arm { guard: None, block: on, after: on, scope, alike: false, reached: false };
-        self.var_scopes.push(HashMap::default());
+        self.var_scopes.push(Names::default());
         let mut arms = self.lower_tree(whole, &init.ty, &[pattern], vec![arm], on, FEWEST);
         self.var_scopes.pop();
         self.cur_bb = arms[0].after;
         self.var_scopes.last_mut().unwrap().extend(std::mem::take(&mut arms[0].scope));
         self.mark_ends(pattern);
         if fixed {
-            for b in pattern.bindings() {
-                if let (Home::Slot(slot), _) = self.lookup_local(&b.name) {
-                    self.hold(&b.name, &b.ty, slot, super::Kept::Let);
-                }
+            self.hold_bound(pattern, super::Kept::Let);
+        }
+    }
+
+    /// [`super::FnBuilder::hold`] for each name `pattern` just bound.
+    fn hold_bound(&mut self, pattern: &TypedPattern, kept: super::Kept) {
+        for b in pattern.bindings() {
+            if let (Home::Slot(slot), _) = self.lookup_local(&b.name) {
+                self.hold(&b.name, &b.ty, slot, kept);
             }
         }
     }
@@ -947,7 +957,7 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
                 Bound::Text(part, h) => (part, &h.rest.as_ref().unwrap().0),
             };
             let place = self.place_of(&tree.parts, part, read);
-            let home = tree.arms[row.arm].scope[&b.name].0;
+            let home = tree.arms[row.arm].scope.by_name[&b.name].0;
             match *bound {
                 Bound::Part(..) => match home {
                     Home::At(name) => self.emit(Instr::Copy { dst: name, src: place.addr.expect("it is in memory") }),
@@ -1041,7 +1051,7 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
             }
             // Alternatives too many to write out: tried one after another, as a `match` of their own.
             TypedPattern::Or(all) => {
-                let arm = Arm { guard: None, block: yes, after: yes, scope: HashMap::default(), alike: true, reached: false };
+                let arm = Arm { guard: None, block: yes, after: yes, scope: Names::default(), alike: true, reached: false };
                 let mut parts = Parts::of(&ty);
                 let row = || Row { arm: 0, tests: Vec::new(), later: Vec::new(), binds: Vec::new() };
                 let rows: Vec<Rc<Row>> =

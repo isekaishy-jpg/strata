@@ -132,6 +132,13 @@ pub struct Comment {
     pub text: String,
 }
 
+/// The words of the language: those that are reserved, and those that mean something in one place only.
+pub const WORDS: &[&str] = &[
+    "fn", "type", "let", "var", "up", "use", "extern", "if", "else", "loop",
+    "in", "match", "return", "defer", "errdefer", "threadlocal", "break", "continue", "try", "catch", "as",
+    "interface", "packed", "union", "distinct", "align", "test", "bench", "true", "false", "null", "snode", "ok", "err",
+];
+
 pub struct Lexer<'a> {
     comments: Vec<Comment>,
     src: &'a [u8],

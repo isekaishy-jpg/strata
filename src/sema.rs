@@ -249,6 +249,16 @@ fn type_arg_as_expr(te: &TypeExpr) -> Option<Expr> {
     Some(Expr { kind, span: te.span })
 }
 
+/// Whether `e` can only be a value: an item, what a pointer points to, what a call gives, or a field of one. A
+/// name, and a name after a dot, may be a function's.
+fn gives_a_value(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Index { .. } | ExprKind::Deref(_) | ExprKind::Call { .. } => true,
+        ExprKind::Field { base, .. } => gives_a_value(base),
+        _ => false,
+    }
+}
+
 /// An index read back as the type argument it would be if the brackets gave one (M323): a name,
 /// a module-qualified name, a generic type given its own arguments, a tuple of these, or a value.
 fn expr_as_type_arg(e: &Expr) -> Option<TypeExpr> {
@@ -509,6 +519,8 @@ pub struct Sema<'a> {
     in_loop: bool,
     /// Whether the statement being checked is a `defer` or inside one.
     in_defer: bool,
+    /// Checking what `$` marks.
+    in_fixed: bool,
     /// The function whose body is being checked, by the name it was declared with.
     checking: Option<String>,
     /// In the body of a generic function: the methods its bounds ask of the types it is made for, by type
@@ -545,6 +557,8 @@ pub struct Sema<'a> {
     /// The generic functions and types whose bodies are being checked, each inside the one before: its types, and
     /// where it was asked for.
     asked: Vec<(String, Vec<Ty>, Diagnostic)>,
+    /// The module of the generic function whose body is being checked, and how many of its names that sees.
+    limited: Option<(ModuleId, usize)>,
     /// Parallel to `loop_labels`: whether some `break` targets that loop.
     loop_broken: Vec<bool>,
     /// `loop { }` statements no `break` leaves, keyed by (module, span start, span end), and calls
@@ -671,6 +685,7 @@ impl<'lint> Sema<'lint> {
             loop_labels: Vec::new(),
             in_loop: false,
             in_defer: false,
+            in_fixed: false,
             checking: None,
             promised: Vec::new(),
             is_branch: false,
@@ -684,6 +699,7 @@ impl<'lint> Sema<'lint> {
             no_narrowing: false,
             block_exit: None,
             asked: Vec::new(),
+            limited: None,
             loop_broken: Vec::new(),
             endless_loops: HashSet::default(),
             exhaustive_matches: HashSet::default(),
@@ -813,6 +829,11 @@ impl<'lint> Sema<'lint> {
                 }
             }
         }
+        // What the functions had done to them already.
+        let mut defaults = if sema.reflect.is_some() { std::mem::take(&mut sema.struct_defaults) } else { Default::default() };
+        for e in defaults.values_mut() {
+            e.made_ready();
+        }
         let sent = |id: &&FnId| sema.sent_out.contains(&as_called(&sema.fn_sigs[**id].0, &sema.fn_sigs[**id].1));
         sema.handed_out.extend(sema.fn_values.iter().filter(sent));
         let of_trace = |name: &str| {
@@ -826,6 +847,7 @@ impl<'lint> Sema<'lint> {
             _ => None,
         });
         let (trace_stop, trace_stop_from) = (of_trace("stop"), of_trace("stop_from"));
+        let trace_tell = of_trace("tell");
         let reports = of_trace("crashed")
             .zip(of_trace("panicked"))
             .zip(of_trace("show"))
@@ -845,12 +867,13 @@ impl<'lint> Sema<'lint> {
             tests: sema.test_fns,
             trace_stop,
             trace_stop_from,
+            trace_tell,
             reports,
             load,
             dlls: std::mem::take(&mut sema.program.dlls),
             module_names: sema.mod_envs.iter().map(|m| m.name.clone()).collect(),
             test_error,
-            defaults: if sema.reflect.is_some() { std::mem::take(&mut sema.struct_defaults) } else { Default::default() },
+            defaults,
             reflect: sema.reflect,
             debug_build: sema.program.debug_build,
             worked: sema.constants.into_inner(),
@@ -1132,6 +1155,17 @@ impl<'lint> Sema<'lint> {
             Ty::Optional(_) => MAY_BE_NULL,
             _ => "",
         }
+    }
+
+    /// Where `ty` is a type of its own made from a record that has the field `name`: how it is read.
+    fn field_of_what_it_is_made_from(&self, ty: &Ty, name: &str) -> Option<String> {
+        let (own, of) = match ty {
+            Ty::Ptr(to) => (&**to, Ty::Ptr(Box::new(to.base().clone()))),
+            _ => (ty, ty.base().clone()),
+        };
+        let (Ty::Distinct(..), Ty::Struct(id)) = (own, own.base()) else { return None };
+        self.types.structs[*id].fields.iter().find(|f| f.name == name)?;
+        Some(format!("; it is a type of its own, made from a record: the fields are read from that, `(x as {}).{name}`", self.types.display_ty(&of)))
     }
 
     fn a_type_no_value(name: &str) -> String {
@@ -1461,15 +1495,7 @@ impl<'lint> Sema<'lint> {
                     };
                     let mut crossing = param_tys.clone();
                     crossing.push(ret_ty.clone());
-                    self.refuse_unsized_choice(mod_id, &crossing, item.span)?;
-                    // C has pointers that may be null, and nothing else that may be missing.
-                    if let Some(t) = param_tys.iter().chain(std::iter::once(&ret_ty)).find(|t| matches!(t, Ty::Optional(_)) && !t.is_optional_pointer()) {
-                        return Err(self.err(
-                            mod_id,
-                            item.span,
-                            format!("a `{}` has no C equivalent, so it cannot cross into foreign code; only `?*T` and `?fn` can", self.types.display_ty(t)),
-                        ));
-                    }
+                    self.refuse_what_c_has_not(mod_id, &crossing, item.span)?;
                     let id = self.externs.len();
                     if conv == CallConv::Com && !matches!(param_tys.first(), Some(Ty::Ptr(_))) {
                         return Err(self.err(
@@ -1697,7 +1723,7 @@ impl<'lint> Sema<'lint> {
         if let Some(r) = ret {
             crossing.push(self.resolve_type(mod_id, r, &HashMap::default())?);
         }
-        self.refuse_unsized_choice(mod_id, &crossing, span)?;
+        self.refuse_what_c_has_not(mod_id, &crossing, span)?;
         if name == "main" && mod_id == self.program.entry_id {
             return Err(self.err(mod_id, span, "'main' is called by the program's startup and cannot be 'extern'"));
         }
@@ -1709,6 +1735,20 @@ impl<'lint> Sema<'lint> {
             ));
         }
         Ok(())
+    }
+
+    /// What the parameters and the result of a foreign signature cannot be: a choice whose size only Strata
+    /// knows, and what may be missing and is no pointer, for C has pointers that may be null and nothing else.
+    fn refuse_what_c_has_not(&mut self, mod_id: ModuleId, tys: &[Ty], span: Span) -> Result<(), Diagnostic> {
+        self.refuse_unsized_choice(mod_id, tys, span)?;
+        match tys.iter().find(|t| matches!(t.base(), Ty::Optional(_)) && !t.base().is_optional_pointer()) {
+            None => Ok(()),
+            Some(t) => Err(self.err(
+                mod_id,
+                span,
+                format!("a `{}` has no C equivalent, so it cannot cross into foreign code; only `?*T`, `?^T` and `?fn` can", self.types.display_ty(t)),
+            )),
+        }
     }
 
     /// A choice whose variants carry nothing crosses into foreign code only with its size
@@ -2468,7 +2508,7 @@ impl<'lint> Sema<'lint> {
                     return Err(self.err(
                         mod_id,
                         span,
-                        format!("unknown receiver type '{ty_name}' for method '{name}'"),
+                        format!("unknown receiver type '{ty_name}' for method '{name}'{}", did_you_mean(ty_name, self.types_here(mod_id))),
                     ));
                 }
             }
@@ -2730,7 +2770,7 @@ impl<'lint> Sema<'lint> {
                 is_ptr_auto_deref: false,
                 ..
             } => self.immutable_assignment_root(base, scopes),
-            TypedExprKind::Index { base, .. } if matches!(base.ty, Ty::Array { .. }) => {
+            TypedExprKind::Index { base, .. } if matches!(base.ty.base(), Ty::Array { .. }) => {
                 self.immutable_assignment_root(base, scopes)
             }
             _ => None,
@@ -2782,7 +2822,7 @@ impl<'lint> Sema<'lint> {
                 is_ptr_auto_deref: false,
                 ..
             } => Self::lvalue_root_local(base),
-            TypedExprKind::Index { base, .. } if matches!(base.ty, Ty::Array { .. }) => {
+            TypedExprKind::Index { base, .. } if matches!(base.ty.base(), Ty::Array { .. }) => {
                 Self::lvalue_root_local(base)
             }
             _ => None,
@@ -2792,7 +2832,7 @@ impl<'lint> Sema<'lint> {
     fn local_escape_name(te: &TypedExpr) -> Option<&str> {
         match &te.kind {
             TypedExprKind::AddrOf(inner) => Self::lvalue_root_local(inner),
-            TypedExprKind::SliceExpr { base, .. } if matches!(base.ty, Ty::Array { .. }) => {
+            TypedExprKind::SliceExpr { base, .. } if matches!(base.ty.base(), Ty::Array { .. }) => {
                 Self::lvalue_root_local(base)
             }
             TypedExprKind::Cast { expr, .. } if te.ty.is_ptr() => {
@@ -3059,7 +3099,7 @@ impl<'lint> Sema<'lint> {
                 return Err(self.err(mod_id, v.span, format!("`{}` has the value {value}, as `{}` already does", v.name, other.name)));
             }
             tags.push(value);
-            let last = if past_signed(value) || written == Some(Ty::U64) { u64::MAX as i128 } else { i64::MAX as i128 };
+            let last = if past_signed(value) || written.as_ref().is_some_and(|ty| *ty.base() == Ty::U64) { u64::MAX as i128 } else { i64::MAX as i128 };
             next = (value < last).then_some(value + 1);
         }
         // A `u64` above the signed range is kept from here on as its bits.
@@ -3412,11 +3452,13 @@ impl<'lint> Sema<'lint> {
         let ex = |kind: ExprKind| Expr { kind, span: sp };
         // A `u64` is compared as one; anything else as an `i64`, which holds all its values.
         let wide = *arg.ty.base() == Ty::U64;
+        let number = Box::new(args[0].clone());
+        let checked = &*number as *const Expr as usize;
         let scrutinee = if wide {
-            args[0].clone()
+            number
         } else {
             let i64_ty = TypeExpr { kind: TypeExprKind::Named { module: None, name: "i64".to_string(), args: Vec::new() }, span: sp };
-            ex(ExprKind::Cast { expr: Box::new(args[0].clone()), ty: Box::new(i64_ty) })
+            Box::new(ex(ExprKind::Cast { expr: number, ty: Box::new(i64_ty) }))
         };
         let mut arms = Vec::new();
         for v in &udef.variants {
@@ -3434,11 +3476,14 @@ impl<'lint> Sema<'lint> {
             });
         }
         arms.push(MatchExprArm { pattern: Pattern::Wildcard, guard: None, value: ex(ExprKind::Null), span: sp });
-        let m = ex(ExprKind::MatchExpr { scrutinee: Box::new(scrutinee), arms });
+        let m = ex(ExprKind::MatchExpr { scrutinee, arms });
         let want = Ty::Optional(Box::new(Ty::Union(uid)));
         let mut type_subst = type_subst.clone();
         type_subst.insert(KIND.to_string(), Ty::Union(uid));
-        self.check_expr(mod_id, &m, Some(&want), scopes, ret_ty, &type_subst)
+        self.prechecked.push((checked, arg));
+        let made = self.check_expr(mod_id, &m, Some(&want), scopes, ret_ty, &type_subst);
+        self.prechecked.retain(|(at, _)| *at != checked);
+        made
     }
 
     fn define_concrete_type(
@@ -3924,6 +3969,11 @@ impl<'lint> Sema<'lint> {
                         "an 'extern com' function takes the object it is called on ('this') as a pointer first",
                     ));
                 }
+                if conv.is_foreign() {
+                    ptys.push(rty.clone());
+                    self.refuse_what_c_has_not(mod_id, &ptys, te.span)?;
+                    ptys.pop();
+                }
                 Ok(Ty::Fn {
                     params: ptys,
                     ret: Box::new(rty),
@@ -3957,7 +4007,7 @@ impl<'lint> Sema<'lint> {
                         return Err(self.err(
                             mod_id,
                             te.span,
-                            format!("unknown module '{}'", m_alias),
+                            self.no_module(mod_id, m_alias),
                         ));
                     };
                     self.lookup_up_export(mod_id, target_mod, name, te.span)?
@@ -3982,9 +4032,9 @@ impl<'lint> Sema<'lint> {
                             ),
                         ));
                     }
-                    self.lookup_local_symbol(mod_id, name, te.span)?
+                    self.type_symbol(mod_id, name, te.span, type_subst)?
                 } else {
-                    self.lookup_local_symbol(mod_id, name, te.span)?
+                    self.type_symbol(mod_id, name, te.span, type_subst)?
                 };
 
                 match sym {
@@ -4236,7 +4286,7 @@ impl<'lint> Sema<'lint> {
 
         // The module's names as they were when the function was declared, so that bottom-up
         // declaration order holds inside its body.
-        let saved_limit = std::mem::replace(&mut self.mod_envs[tmpl_mod].symbols.limit, tmpl.visible);
+        let outer = self.see_names_of(Some((tmpl_mod, tmpl.visible)));
 
         let res = (|| -> Result<FnId, Diagnostic> {
             let mut param_pairs = Vec::new();
@@ -4311,8 +4361,32 @@ impl<'lint> Sema<'lint> {
             Ok(fn_id)
         })();
 
-        self.mod_envs[tmpl_mod].symbols.limit = saved_limit;
+        self.see_names_of(outer);
         res
+    }
+
+    /// The body to be checked is of this module and sees so many of its names; what it did before. Every
+    /// other module is seen whole: one whose own function led here, and was hidden in part, too.
+    fn see_names_of(&mut self, limited: Option<(ModuleId, usize)>) -> Option<(ModuleId, usize)> {
+        let before = std::mem::replace(&mut self.limited, limited);
+        if let Some((mod_id, _)) = before {
+            self.mod_envs[mod_id].symbols.limit = usize::MAX;
+        }
+        if let Some((mod_id, visible)) = limited {
+            self.mod_envs[mod_id].symbols.limit = visible;
+        }
+        before
+    }
+
+    /// `lookup_local_symbol` for a type's name: a slip is for another type, or one of the type parameters.
+    fn type_symbol(&self, mod_id: ModuleId, name: &str, span: Span, type_subst: &HashMap<String, Ty>) -> Result<Symbol, Diagnostic> {
+        self.lookup_local_symbol(mod_id, name, span).map_err(|mut told| {
+            if told.message.starts_with("undefined symbol") {
+                let types = self.types_here(mod_id).chain(Ty::NAMES).chain(type_subst.keys().map(|k| k.as_str()));
+                told.message = format!("undefined symbol '{name}'{}", instead_of(name, types));
+            }
+            told
+        })
     }
 
     fn lookup_local_symbol(
@@ -4344,8 +4418,72 @@ impl<'lint> Sema<'lint> {
         if Ty::named(name).is_some() {
             return Err(self.err(mod_id, span, format!("`{name}` is a type of the language, which nothing in brackets follows; an array of three is `[3]{name}`")));
         }
-        let hint = instead_of(name, self.mod_envs[mod_id].symbols.keys().map(|s| s.as_str()));
+        let hint = instead_of(name, self.names_here(mod_id));
         Err(self.err(mod_id, span, format!("undefined symbol '{}'{}", name, hint)))
+    }
+
+    /// Every name that may stand alone in module `mod_id`, but for what is local to a function: for finding the one meant.
+    fn names_here(&self, mod_id: ModuleId) -> impl Iterator<Item = &str> {
+        let env = &self.mod_envs[mod_id];
+        let language = Ty::NAMES.iter().copied().chain(crate::builtins::TABLE.iter().filter(|d| d.module.is_none()).map(|d| d.name));
+        env.symbols.keys().map(|k| k.as_str()).chain(self.modules_here(mod_id)).chain(language)
+    }
+
+    fn types_here(&self, mod_id: ModuleId) -> impl Iterator<Item = &str> {
+        self.mod_envs[mod_id].symbols.map.iter().filter(|s| matches!(s.1.0, Symbol::Type(_) | Symbol::GenericType { .. })).map(|s| s.0.as_str())
+    }
+
+    /// The modules brought in, but for what the compiler brings in itself.
+    fn modules_here(&self, mod_id: ModuleId) -> impl Iterator<Item = &str> {
+        self.mod_envs[mod_id].imports.keys().map(|k| k.as_str()).filter(|k| !k.starts_with('$'))
+    }
+
+    fn no_module(&self, mod_id: ModuleId, alias: &str) -> String {
+        format!("unknown module '{alias}'{}", instead_of(alias, self.modules_here(mod_id)))
+    }
+
+    /// What is wrong with `base.name`, called or as a value, where `base` is a type and no function of its own was found: it is
+    /// declared further down, or not at all, or is not for this module, or the type's arguments stand before its name.
+    fn no_function_of_a_type(&self, mod_id: ModuleId, base: &Expr, name: &str, scopes: &[HashMap<String, LocalVar>], span: Span) -> Option<Diagnostic> {
+        let (of, bracketed) = match &base.kind {
+            ExprKind::Index { base, .. } | ExprKind::Instantiate { base, .. } => (&**base, true),
+            _ => (base, false),
+        };
+        let (at, t) = match &of.kind {
+            ExprKind::Ident(t) if Self::lookup_var(scopes, t).is_none() => (mod_id, t),
+            ExprKind::Field { base: m, name: t } => match &m.kind {
+                ExprKind::Ident(m) if Self::lookup_var(scopes, m).is_none() => (*self.mod_envs[mod_id].imports.get(m)?, t),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let shown = dotted(of)?;
+        let env = &self.mod_envs[at];
+        let known = if at == mod_id { env.symbols.get(t) } else { env.up_exports.get(t) };
+        let built_in = at == mod_id && !bracketed && !env.all_declared_names.contains_key(t) && Ty::named(t).is_some();
+        if !built_in && !matches!(known, Some(Symbol::Type(_) | Symbol::GenericType { .. })) {
+            return None;
+        }
+        let whole = format!("{t}.{name}");
+        let found = if at != mod_id && env.symbols.contains_key(&whole) {
+            self.lookup_up_export(mod_id, at, &whole, span).map(|_| ())
+        } else if at == mod_id && env.all_declared_names.contains_key(&whole) {
+            self.lookup_local_symbol(mod_id, &whole, span).map(|_| ())
+        } else {
+            if let Some(Symbol::GenericType { mod_id: from, name: generic }) = known
+                && self.variant_of_generic(mod_id, span, &shown, (*from, generic), name, None).is_err()
+            {
+                return Some(self.err(mod_id, span, format!("the types in brackets are written where the value goes, as in `let x: {shown}[...] = {shown}.{name}(...)`")));
+            }
+            let there = env.symbols.keys().filter(|k| at == mod_id || env.up_exports.contains_key(*k));
+            let hint = did_you_mean(name, there.filter_map(|k| k.strip_prefix(t.as_str())?.strip_prefix('.')));
+            return Some(self.err(mod_id, span, format!("the type `{shown}` has no function `{name}`{hint}")));
+        };
+        match found {
+            Err(told) => Some(told),
+            Ok(()) if bracketed => Some(self.err(mod_id, span, format!("the types in brackets are written after the function's name: `{shown}.{name}[...](...)`"))),
+            Ok(()) => None,
+        }
     }
 
     fn not_a_function(&self, mod_id: ModuleId, span: Span, what: &str, ty: &Ty) -> Diagnostic {
@@ -4385,9 +4523,12 @@ impl<'lint> Sema<'lint> {
 
     /// The error for using a `?T` as the `T` it may not hold: dereferencing, indexing or calling
     /// it, or reading a field through it, before a check.
-    fn maybe_null(&self, mod_id: ModuleId, span: Span, what: &TypedExpr) -> Diagnostic {
+    fn maybe_null(&self, mod_id: ModuleId, span: Span, what: &TypedExpr, scopes: &[HashMap<String, LocalVar>]) -> Diagnostic {
         let ty = self.types.display_ty(&what.ty);
         let msg = match &what.kind {
+            TypedExprKind::Local(n) if self.narrowed_at(mod_id, n, scopes).is_some_and(|(depth, _)| self.addr_taken.contains(&(n.clone(), depth))) => format!(
+                "`{n}` is a `{ty}`, which may be null, and checking it does not help: its address is taken, so it may change by that; copy it with `let` and check the copy"
+            ),
             TypedExprKind::Local(n) => format!(
                 "`{n}` is a `{ty}`, which may be null; check it first (`if {n} == null {{ return }}`, or `if {n} != null {{ ... }}`)"
             ),
@@ -4401,9 +4542,9 @@ impl<'lint> Sema<'lint> {
 
     /// A `?T` used as the `T` it may not hold, which only narrowing or `match` can unwrap: an
     /// error. Anything else is passed back as it is.
-    fn unchecked_use(&mut self, mod_id: ModuleId, span: Span, te: TypedExpr) -> Result<TypedExpr, Diagnostic> {
+    fn unchecked_use(&mut self, mod_id: ModuleId, span: Span, te: TypedExpr, scopes: &[HashMap<String, LocalVar>]) -> Result<TypedExpr, Diagnostic> {
         if matches!(te.ty, Ty::Optional(_)) {
-            return Err(self.maybe_null(mod_id, span, &te));
+            return Err(self.maybe_null(mod_id, span, &te, scopes));
         }
         Ok(te)
     }
@@ -4500,15 +4641,27 @@ impl<'lint> Sema<'lint> {
             }
             ExprKind::Unary { op: UnaryOp::Not, expr } => Self::narrowing_facts(expr, !when, out),
             ExprKind::Binary { op: BinaryOp::And, left, right, .. } if when => {
-                Self::narrowing_facts(left, true, out);
-                Self::narrowing_facts(right, true, out);
+                Self::facts_in_turn(left, right, true, out);
             }
             ExprKind::Binary { op: BinaryOp::Or, left, right, .. } if !when => {
-                Self::narrowing_facts(left, false, out);
-                Self::narrowing_facts(right, false, out);
+                Self::facts_in_turn(left, right, false, out);
             }
             _ => {}
         }
+    }
+
+    /// What `left` and then `right` show, when both are `when`: of what `left` shows, only what `right`, worked
+    /// out after it, does not write.
+    fn facts_in_turn(left: &Expr, right: &Expr, when: bool, out: &mut Vec<String>) {
+        let mut shown = Vec::new();
+        Self::narrowing_facts(left, when, &mut shown);
+        if !shown.is_empty() {
+            let (mut written, mut addressed) = (Names::default(), Names::default());
+            expr_names_written(right, &mut written, &mut addressed);
+            shown.retain(|name| !written.contains(name));
+        }
+        out.append(&mut shown);
+        Self::narrowing_facts(right, when, out);
     }
 
     /// The variable `e` is may now change through a pointer, so nothing is known of it.
@@ -4744,7 +4897,9 @@ impl<'lint> Sema<'lint> {
             return Err(self.err(mod_id, sp, format!("`next` of `{}` can fail with {}, and this loop has no `try`", self.types.display_ty(ty), self.types.display_ty(err))));
         }
         if tried && self.has_method(mod_id, ty, "next") && let Err(why) = checked {
-            return Err(why);
+            // An iterator whose `next` gives a `?T`.
+            let sure = why.message.starts_with("try expects T ! E, found ?");
+            return Err(if sure { self.err(mod_id, sp, Self::nothing_fails(&format!("a `{}`", self.types.display_ty(ty)))) } else { why });
         }
         if !matches!(&checked, Ok(t) if matches!(t.ty, Ty::Optional(_))) {
             // A collection gives its iterators by method: point at one.
@@ -4811,6 +4966,22 @@ impl<'lint> Sema<'lint> {
         res
     }
 
+    /// `why` for the statement at `span`. A length and a generic value are worked out when compiling, where no
+    /// local variable is seen: one written there is not a name nothing has, and is told as what it is.
+    fn of_a_local(&self, mod_id: ModuleId, span: Span, scopes: &[HashMap<String, LocalVar>], mut why: Diagnostic) -> Diagnostic {
+        if let Some(name) = self.local_not_seen(mod_id, span, scopes, &why) {
+            why.message = format!("`{name}` is a local variable, which has no value yet when this is worked out, in compiling: a type, a number or a constant (`let N = 4` outside every function) can stand here");
+        }
+        why
+    }
+
+    /// The local variable that `why`, told of a place in `span`, takes for a name nothing has.
+    fn local_not_seen<'a>(&self, mod_id: ModuleId, span: Span, scopes: &[HashMap<String, LocalVar>], why: &'a Diagnostic) -> Option<&'a str> {
+        let name = why.message.strip_prefix("undefined symbol '")?.split('\'').next()?;
+        let here = why.file_name == self.mod_envs[mod_id].file_name && (span.start()..=span.end()).contains(&why.span.start());
+        (here && Self::lookup_var(scopes, name).is_some()).then_some(name)
+    }
+
     fn check_stmt(
         &mut self,
         mod_id: ModuleId,
@@ -4828,8 +4999,18 @@ impl<'lint> Sema<'lint> {
         if self.in_defer && matches!(stmt.kind, StmtKind::Return(_)) {
             return Err(self.err(mod_id, stmt.span, "'return' is not allowed inside 'defer'"));
         }
+        if self.in_fixed
+            && let (StmtKind::Return(_), _) | (StmtKind::Break(_) | StmtKind::Continue(_), false) = (&stmt.kind, in_loop)
+        {
+            let word = match stmt.kind {
+                StmtKind::Return(_) => "return",
+                StmtKind::Break(_) => "break",
+                _ => "continue",
+            };
+            return Err(self.err(mod_id, stmt.span, format!("'{word}' cannot leave a `$`, whose value is worked out when compiling")));
+        }
         let outer_in_loop = std::mem::replace(&mut self.in_loop, in_loop);
-        let res = self.check_stmt_inner(mod_id, stmt, scopes, ret_ty, type_subst, in_loop);
+        let res = self.check_stmt_inner(mod_id, stmt, scopes, ret_ty, type_subst, in_loop).map_err(|why| self.of_a_local(mod_id, stmt.span, scopes, why));
         self.in_loop = outer_in_loop;
         // An assigned variable holds what was assigned: what was known of it ends, after its
         // new value (which may read the old, as `node = node.next` does) was checked.
@@ -4849,6 +5030,7 @@ impl<'lint> Sema<'lint> {
         let broken = std::mem::take(&mut self.loop_broken);
         let in_loop = std::mem::replace(&mut self.in_loop, false);
         let in_defer = std::mem::replace(&mut self.in_defer, false);
+        let in_fixed = std::mem::replace(&mut self.in_fixed, false);
         let in_test = std::mem::replace(&mut self.in_test, false);
         let bench = self.bench.take();
         let checking = self.checking.take();
@@ -4864,6 +5046,7 @@ impl<'lint> Sema<'lint> {
         self.loop_broken = broken;
         self.in_loop = in_loop;
         self.in_defer = in_defer;
+        self.in_fixed = in_fixed;
         self.in_test = in_test;
         self.bench = bench;
         self.checking = checking;
@@ -4995,7 +5178,7 @@ impl<'lint> Sema<'lint> {
         let ty = Ty::Struct(id);
         let home = self.type_origin.get(&ty).copied().unwrap_or(mod_id);
         let method = self.type_base_name(&ty).is_some_and(|of| self.mod_envs[home].symbols.contains_key(&format!("{of}.{name}")));
-        let hint = if method { format!("; it is a method, which is called: `x.{name}(...)`") } else { did_you_mean(name, sdef.fields.iter().map(|f| f.name.as_str())) };
+        let hint = if method { format!("; it is a method, which is called: `x.{name}(...)`") } else { near_or_all(name, "fields", sdef.fields.iter().map(|f| f.name.as_str())) };
         self.err(mod_id, span, format!("struct '{}' has no field '{}'{}", sdef.name, name, hint))
     }
 
@@ -5038,7 +5221,7 @@ impl<'lint> Sema<'lint> {
                 ..
             } => *is_ptr_auto_deref || Self::is_place(base),
             TypedExprKind::Index { base, .. } => {
-                !matches!(base.ty, Ty::Array { .. }) || Self::is_place(base)
+                !matches!(base.ty.base(), Ty::Array { .. }) || Self::is_place(base)
             }
             _ => false,
         }
@@ -5191,7 +5374,7 @@ impl<'lint> Sema<'lint> {
                 }
                 if is_shift && typed_target.ty.is_int() && typed_val.ty.is_int() {
                     self.check_shift_amount(mod_id, &typed_target.ty, &typed_val, value.span)?;
-                } else if typed_target.ty != typed_val.ty {
+                } else if typed_target.ty != typed_val.ty && compound_binary_op(*op).is_none_or(|bop| operator_accepts(bop, &typed_target.ty).0) {
                     return Err(self.err(
                         mod_id,
                         stmt.span,
@@ -5413,12 +5596,11 @@ impl<'lint> Sema<'lint> {
                             ret_ty,
                             type_subst,
                         )?;
-                        if ts.ty != Ty::I64 || te.ty != Ty::I64 {
-                            return Err(self.err(
-                                mod_id,
-                                stmt.span,
-                                "range loop bounds must be i64",
-                            ));
+                        for (bound, at) in [(&ts, start.span), (&te, end.span)] {
+                            if bound.ty != Ty::I64 {
+                                let (found, note) = (self.types.display_ty(&bound.ty), self.types_note(&Ty::I64, &bound.ty));
+                                return Err(self.err(mod_id, at, format!("a range counts in i64, and this bound is {found}{note}")));
+                            }
                         }
                         // What is written out is known to run backwards, or to have a last number that cannot be counted past. (`5..5`
                         // has no turn and is let be: what writes code for every size comes to it.)
@@ -5580,25 +5762,9 @@ impl<'lint> Sema<'lint> {
             }
             StmtKind::Match { scrutinee, arms } => {
                 let heads: Vec<_> = arms.iter().map(|a| (&a.pattern, a.guard.as_ref(), a.span)).collect();
-                // Each arm starts from what was known before the `match`; after it, a fact
-                // holds only if every arm kept it.
-                let before: Vec<usize> = self.narrowed.iter().map(|n| n.levels).collect();
-                let mut kept = before.clone();
-                let checked =
-                    self.check_match(mod_id, scrutinee, &heads, scopes, ret_ty, type_subst, &mut |this, i, scopes| {
-                        for (n, &l) in this.narrowed.iter_mut().zip(&before) {
-                            n.levels = l;
-                        }
-                        let body = this.check_block(mod_id, &arms[i].body, scopes, ret_ty, type_subst, in_loop);
-                        for (k, n) in kept.iter_mut().zip(&this.narrowed) {
-                            *k = (*k).min(n.levels);
-                        }
-                        body
-                    });
-                for (n, &l) in self.narrowed.iter_mut().zip(&kept) {
-                    n.levels = l;
-                }
-                let (ts, typed_arms) = checked?;
+                let (ts, typed_arms) = self.check_match(mod_id, scrutinee, &heads, scopes, ret_ty, type_subst, &mut |this, i, scopes| {
+                    this.check_block(mod_id, &arms[i].body, scopes, ret_ty, type_subst, in_loop)
+                })?;
                 // A statement may leave numbers and `bool`s out; one that cannot fall through is
                 // noted for `stmt_always_exits`.
                 if self.check_cover(mod_id, &ts.ty, &covers(&typed_arms, arms.iter().map(|a| (&a.pattern, a.span))), false, stmt.span)? {
@@ -5715,7 +5881,7 @@ impl<'lint> Sema<'lint> {
                         return Err(self.err(
                             mod_id,
                             stmt.span,
-                            format!("unknown loop label '{}'", name),
+                            format!("unknown loop label '{name}'{}", did_you_mean(name, self.loop_labels.iter().flatten().map(|l| l.as_str()))),
                         ));
                     }
                 let target = match lbl {
@@ -5750,7 +5916,7 @@ impl<'lint> Sema<'lint> {
                         return Err(self.err(
                             mod_id,
                             stmt.span,
-                            format!("unknown loop label '{}'", name),
+                            format!("unknown loop label '{name}'{}", did_you_mean(name, self.loop_labels.iter().flatten().map(|l| l.as_str()))),
                         ));
                     }
                 let target = match lbl {
@@ -6273,8 +6439,11 @@ impl<'lint> Sema<'lint> {
                             diag.message = format!("undefined symbol '{name}'; the variant is written `{}.{name}`", self.types.display_ty(t));
                         } else if diag.message.starts_with("undefined symbol") {
                             let scope_iter = scopes.iter().flat_map(|s| s.keys().map(|k| k.as_str()));
-                            let mod_iter = self.mod_envs[mod_id].symbols.keys().map(|k| k.as_str());
-                            let hint = instead_of(name, scope_iter.chain(mod_iter));
+                            let mut hint = instead_of(name, scope_iter.chain(self.names_here(mod_id)));
+                            if hint.is_empty() && name.len() > 2 {
+                                // A word of the language is short and near to many a name: one slip only.
+                                hint = did_you_mean(name, crate::lexer::WORDS.iter().copied().filter(|w| edit_distance(name, w) == 1));
+                            }
                             diag.message = format!("undefined symbol '{}'{}", name, hint);
                         }
                         return Err(diag);
@@ -6310,6 +6479,15 @@ impl<'lint> Sema<'lint> {
                     UnaryOp::Neg => {
                         if !element_of(&ti.ty).is_numeric() {
                             return Err(self.err(mod_id, expr.span, "unary '-' requires numeric operand"));
+                        }
+                        // As of two numbers, below: what can only overflow is refused now.
+                        if ti.ty.is_int()
+                            && let Some(a) = self.const_int_in_type(&ti)
+                            && let Some((min, max)) = Self::int_limits(&ti.ty)
+                            && !(min..=max).contains(&-a)
+                        {
+                            let shown = self.types.display_ty(&ti.ty);
+                            return Err(self.err(mod_id, expr.span, format!("`-({a})` is {}, which does not fit in `{shown}` ({min} to {max}); write `0 -% x` if it is meant to wrap", -a)));
                         }
                         Ok(TypedExpr {
                             ty: ti.ty.clone(),
@@ -6537,7 +6715,7 @@ impl<'lint> Sema<'lint> {
                             mod_id,
                             expr.span,
                             format!(
-                                "operator '{}' is not supported on union type {}",
+                                "operator '{}' is not supported on choice {}",
                                 binary_op_symbol(*op),
                                 self.types.display_ty(&tl.ty)
                             ),
@@ -6554,9 +6732,9 @@ impl<'lint> Sema<'lint> {
                             TypedExprKind::UnionLit { tag, payloads, .. } if payloads.is_empty() => Some(*tag),
                             _ => None,
                         };
-                        let (subject, tag) = match (no_values(&tr), no_values(&tl)) {
-                            (Some(tag), _) => (left, tag),
-                            (None, Some(tag)) => (right, tag),
+                        let (subject, typed, tag) = match (no_values(&tr), no_values(&tl)) {
+                            (Some(tag), _) => (left, tl, tag),
+                            (None, Some(tag)) => (right, tr, tag),
                             _ => {
                                 let ty = tl.ty.clone();
                                 return self.equality_call(mod_id, expr.span, *op, (tl, tr), &ty);
@@ -6565,9 +6743,11 @@ impl<'lint> Sema<'lint> {
                         let vname = self.types.unions[uid].variants.iter().find(|v| v.tag == tag).map(|v| v.name.clone()).unwrap_or_default();
                         let sp = expr.span;
                         let is_eq = *op == BinaryOp::Eq;
+                        let scrutinee = subject.clone();
+                        let checked = &*scrutinee as *const Expr as usize;
                         let test = Expr {
                             kind: ExprKind::MatchExpr {
-                                scrutinee: subject.clone(),
+                                scrutinee,
                                 arms: vec![
                                     MatchExprArm {
                                         pattern: Pattern::Named { path: vec![vname], args: Vec::new(), span: expr.span },
@@ -6585,7 +6765,10 @@ impl<'lint> Sema<'lint> {
                             },
                             span: sp,
                         };
-                        return self.check_expr(mod_id, &test, Some(&Ty::Bool), scopes, ret_ty, type_subst);
+                        self.prechecked.push((checked, typed));
+                        let made = self.check_expr(mod_id, &test, Some(&Ty::Bool), scopes, ret_ty, type_subst);
+                        self.prechecked.retain(|(at, _)| *at != checked);
+                        return made;
                     }
                 }
 
@@ -6719,7 +6902,11 @@ impl<'lint> Sema<'lint> {
                 })
             }
             ExprKind::Fixed(inner) => {
-                let typed = self.check_expr(mod_id, inner, expected, scopes, &Ty::Void, type_subst)?;
+                // No statement in it can leave it: neither the loops around it nor the function are running then.
+                let around = (std::mem::take(&mut self.loop_labels), std::mem::take(&mut self.loop_broken), std::mem::take(&mut self.in_loop), std::mem::replace(&mut self.in_fixed, true));
+                let typed = self.check_expr(mod_id, inner, expected, scopes, &Ty::Void, type_subst);
+                (self.loop_labels, self.loop_broken, self.in_loop, self.in_fixed) = around;
+                let typed = typed?;
                 if typed.ty == Ty::Void {
                     return Err(self.err(mod_id, expr.span, "`$` fixes a value into the program, and this gives none"));
                 }
@@ -6751,7 +6938,7 @@ impl<'lint> Sema<'lint> {
                     return Err(self.err(mod_id, expr.span, format!("{what} is not an item of a row, which `^` needs, as in `^a[i]`; {one} is a pointer to it alone")));
                 };
                 let tb = self.check_expr(mod_id, base, None, scopes, ret_ty, type_subst)?;
-                let tb = self.unchecked_use(mod_id, inner.span, tb)?;
+                let tb = self.unchecked_use(mod_id, inner.span, tb, scopes)?;
                 let tb = inside(tb);
                 let ti = self.check_place(mod_id, index, scopes, ret_ty, type_subst)?;
                 if !ti.ty.is_int() {
@@ -6781,7 +6968,7 @@ impl<'lint> Sema<'lint> {
             }
             ExprKind::Deref(inner) => {
                 let ti = self.check_expr(mod_id, inner, None, scopes, ret_ty, type_subst)?;
-                let ti = self.unchecked_use(mod_id, expr.span, ti)?;
+                let ti = self.unchecked_use(mod_id, expr.span, ti, scopes)?;
                 if let Ty::Row(_) = ti.ty.base() {
                     let row = self.types.display_ty(&ti.ty);
                     let first = written(inner).map_or("its first item is at `[0]`".to_string(), |w| format!("its first item is `{w}[0]`"));
@@ -6871,7 +7058,7 @@ impl<'lint> Sema<'lint> {
                 // which only a check can make.
                 let is_opt_addr = |t: &Ty| t.is_optional_pointer();
                 if is_opt_addr(from) && is_addr(&target_ty) {
-                    return Err(self.maybe_null(mod_id, expr.span, &ti));
+                    return Err(self.maybe_null(mod_id, expr.span, &ti, scopes));
                 }
                 let any_addr = |t: &Ty| is_addr(t) || is_opt_addr(t);
                 let allowed = *from != Ty::Void
@@ -7058,9 +7245,13 @@ impl<'lint> Sema<'lint> {
                                 }
                             }
 
+                if let Some(told) = self.no_function_of_a_type(mod_id, base, name, scopes, expr.span) {
+                    return Err(told);
+                }
+
                 // Case 3: Regular field access on struct, *struct (auto-deref), slice (.ptr/.len), or array (.len)
                 let tb = self.check_expr(mod_id, base, None, scopes, ret_ty, type_subst)?;
-                let tb = self.unchecked_use(mod_id, expr.span, tb)?;
+                let tb = self.unchecked_use(mod_id, expr.span, tb, scopes)?;
                 self.star_needed(mod_id, expr.span, base, &tb, &format!(".{name}"))?;
                 let tb = inside(tb);
                 // A distinct array or slice has what its base has.
@@ -7141,7 +7332,7 @@ impl<'lint> Sema<'lint> {
                                     "cannot access field '{}' on type {}{}",
                                     name,
                                     self.types.display_ty(&tb.ty),
-                                    Self::how_to_open(&tb.ty)
+                                    self.field_of_what_it_is_made_from(&tb.ty, name).unwrap_or_default()
                                 ),
                             ))
                         }
@@ -7151,7 +7342,7 @@ impl<'lint> Sema<'lint> {
                         let first = written(base).map_or("its first item is at `[0]`".to_string(), |w| format!("its first item is `{w}[0]`"));
                         Err(self.err(mod_id, expr.span, format!("a {row} is a row, which has no '{name}'; {first}")))
                     }
-                    Ty::Optional(_) => Err(self.maybe_null(mod_id, expr.span, &tb)),
+                    Ty::Optional(_) => Err(self.maybe_null(mod_id, expr.span, &tb, scopes)),
                     _ => Err(self.err(
                         mod_id,
                         expr.span,
@@ -7159,7 +7350,7 @@ impl<'lint> Sema<'lint> {
                             "cannot access field '{}' on type {}{}",
                             name,
                             self.types.display_ty(&tb.ty),
-                            Self::how_to_open(&tb.ty)
+                            self.field_of_what_it_is_made_from(&tb.ty, name).unwrap_or(Self::how_to_open(&tb.ty).to_string())
                         ),
                     )),
                 }
@@ -7173,7 +7364,7 @@ impl<'lint> Sema<'lint> {
                     return self.named_fn_value(mod_id, sym, &written, Some(std::slice::from_ref(&te)), expected, type_subst, expr.span);
                 }
                 let tb = self.check_expr(mod_id, base, None, scopes, ret_ty, type_subst)?;
-                let tb = self.unchecked_use(mod_id, expr.span, tb)?;
+                let tb = self.unchecked_use(mod_id, expr.span, tb, scopes)?;
                 self.star_needed(mod_id, expr.span, base, &tb, "[..]")?;
                 let tb = inside(tb);
                 let ti = self.check_place(mod_id, index, scopes, ret_ty, type_subst)?;
@@ -7184,7 +7375,7 @@ impl<'lint> Sema<'lint> {
                 let elem_ty = match tb.ty.base() {
                     Ty::Row(e) | Ty::Slice(e) | Ty::Array { elem: e, .. } => (**e).clone(),
                     Ty::Ptr(_) => return Err(self.no_items(mod_id, expr.span, base, &tb)),
-                    Ty::Optional(_) => return Err(self.maybe_null(mod_id, expr.span, &tb)),
+                    Ty::Optional(_) => return Err(self.maybe_null(mod_id, expr.span, &tb, scopes)),
                     _ => {
                         return Err(self.err(
                             mod_id,
@@ -7220,7 +7411,7 @@ impl<'lint> Sema<'lint> {
             }
             ExprKind::SliceExpr { base, start, end } => {
                 let tb = self.check_expr(mod_id, base, None, scopes, ret_ty, type_subst)?;
-                let tb = self.unchecked_use(mod_id, expr.span, tb)?;
+                let tb = self.unchecked_use(mod_id, expr.span, tb, scopes)?;
                 self.star_needed(mod_id, expr.span, base, &tb, "[..]")?;
                 let tb = inside(tb);
                 let elem_ty = match tb.ty.base() {
@@ -7259,6 +7450,21 @@ impl<'lint> Sema<'lint> {
                         expr.span,
                         "a row does not know where it ends, so a slice of it says: `p[0..n]`; `^p[i]` is the row from `i` on",
                     ));
+                }
+                // Bounds written as numbers are checked now, as a written index is.
+                if !self.guessing {
+                    let written = |bound: &Option<Box<TypedExpr>>, at: &Option<Box<Expr>>| Some((self.const_int_in_type(bound.as_ref()?)?, at.as_ref()?.span));
+                    let (from, to) = (written(&ts, start), written(&te, end));
+                    if let (Some((a, at)), Some((b, to))) = (from, to)
+                        && a > b
+                    {
+                        return Err(self.err(mod_id, at.merge(to), format!("a slice from {a} to {b} runs backwards: it goes from its first item up to the one after its last")));
+                    }
+                    if let Ty::Array { len, .. } = tb.ty.base()
+                        && let Some((n, at)) = [from, to].into_iter().flatten().find(|b| b.0 < 0 || b.0 > *len as i128)
+                    {
+                        return Err(self.err(mod_id, at, format!("a slice bound of {n} is outside an array of {len} elements, whose bounds are 0 to {len}")));
+                    }
                 }
                 Ok(TypedExpr {
                     // A piece of a run taken as one value is one too.
@@ -7302,7 +7508,7 @@ impl<'lint> Sema<'lint> {
                 let mut typed_fields = Vec::new();
                 for (fname, fexpr) in fields {
                     let Some(sf) = sdef.fields.iter().find(|f| &f.name == fname) else {
-                        let hint = did_you_mean(fname, sdef.fields.iter().map(|f| f.name.as_str()));
+                        let hint = near_or_all(fname, "fields", sdef.fields.iter().map(|f| f.name.as_str()));
                         return Err(self.err(
                             mod_id,
                             fexpr.span,
@@ -7594,6 +7800,11 @@ impl<'lint> Sema<'lint> {
                     at: NOWHERE,
                 })
             }
+            ExprKind::Try(_) if self.in_fixed => Err(self.err(
+                mod_id,
+                expr.span,
+                "'try' cannot leave a `$`, whose value is worked out when compiling; `catch` gives a value in the failure's place",
+            )),
             ExprKind::Try(inner) => {
                 if self.in_defer {
                     return Err(self.err(
@@ -7956,8 +8167,13 @@ impl<'lint> Sema<'lint> {
                 let typed_body = self.with_fresh_fn_context(|sema| {
                     let typed = sema.check_block(mod_id, body, &mut fn_scopes, &fn_ret, type_subst, false)?;
                     sema.require_return(mod_id, body, &fn_ret).map(|()| typed)
+                });
+                self.functions[fn_id].body = typed_body.map_err(|mut why| {
+                    if let Some(name) = self.local_not_seen(mod_id, body.span, scopes, &why) {
+                        why.message = format!("`{name}` is a variable of the function around this one, and a function sees its own only: give it what it needs as a parameter");
+                    }
+                    why
                 })?;
-                self.functions[fn_id].body = typed_body;
                 self.erase_distinct_in(fn_id);
                 self.bodies_done.insert(fn_id);
 
@@ -7982,7 +8198,7 @@ impl<'lint> Sema<'lint> {
             return Err(self.err(
                 mod_id,
                 span,
-                format!("union '{}' has no variant '{}'", udef.name, vname),
+                format!("choice '{}' has no variant '{}'{}", udef.name, vname, near_or_all(vname, "variants", udef.variants.iter().map(|v| v.name.as_str()))),
             ));
         };
         if args.len() != vdef.payload_tys.len() {
@@ -8074,15 +8290,36 @@ impl<'lint> Sema<'lint> {
         // index it, though the parser read them as type arguments (BUGS 182).
         if let [only] = type_args
             && let Some(index) = type_arg_as_expr(only)
-            && self.rooted_in_variable(mod_id, callee, scopes)
         {
-            // Typing the callee only marks its variable used, which the indexed call does too.
-            if let Ok(base) = self.try_reading(scopes, |sema, scopes| sema.check_expr(mod_id, callee, None, scopes, ret_ty, type_subst))
-                && matches!(base.ty.base(), Ty::Array { .. } | Ty::Slice(_) | Ty::Ptr(_) | Ty::Row(_))
-            {
-                let indexed = Expr { kind: ExprKind::Index { base: Box::new(callee.clone()), index: Box::new(index) }, span };
+            let has_items = |ty: &Ty| matches!(ty.base(), Ty::Array { .. } | Ty::Slice(_) | Ty::Ptr(_) | Ty::Row(_));
+            // What the brackets follow, and what of it is checked already.
+            let mut of = Box::new(callee.clone());
+            let mut checked = None;
+            let indexes = match (&callee.kind, &mut of.kind) {
+                // Typing the callee only marks its variable used, which the indexed call does too.
+                _ if self.rooted_in_variable(mod_id, callee, scopes) => {
+                    let read = self.try_reading(scopes, |sema, scopes| sema.check_expr(mod_id, callee, None, scopes, ret_ty, type_subst));
+                    read.is_ok_and(|t| has_items(&t.ty))
+                }
+                // A field or a method of a value, `rows[i].handlers[j](x)` (BUG 897): the value is checked once,
+                // for the reading that is taken.
+                (ExprKind::Field { base, name }, ExprKind::Field { base: copy, .. }) if gives_a_value(base) => {
+                    let typed = self.check_expr(mod_id, base, None, scopes, ret_ty, type_subst)?;
+                    let record = if let Ty::Ptr(to) = &typed.ty { &**to } else { &typed.ty };
+                    let field = matches!(record, Ty::Struct(id) if self.types.structs[*id].fields.iter().any(|f| f.name == *name && has_items(&f.ty)));
+                    let at: &Expr = if field { copy } else { base };
+                    checked = Some(at as *const Expr as usize);
+                    self.prechecked.push((at as *const Expr as usize, typed));
+                    field
+                }
+                _ => gives_a_value(callee),
+            };
+            if indexes {
+                let indexed = Expr { kind: ExprKind::Index { base: of, index: Box::new(index) }, span };
                 let call = Expr { kind: ExprKind::Call { callee: Box::new(indexed), type_args: Vec::new(), args: args.to_vec() }, span };
-                return self.check_expr(mod_id, &call, expected, scopes, ret_ty, type_subst);
+                let made = self.check_expr(mod_id, &call, expected, scopes, ret_ty, type_subst);
+                self.prechecked.retain(|(at, _)| Some(*at) != checked);
+                return made;
             }
         }
         // Resolve explicit generic type arguments if any
@@ -8098,7 +8335,7 @@ impl<'lint> Sema<'lint> {
                 // `let` that a check has shown to hold one.
                 if scopes.iter().any(|s| s.contains_key(name)) || self.is_narrowed(mod_id, name, scopes) {
                     let local = self.check_expr(mod_id, callee, None, scopes, ret_ty, type_subst)?;
-                    let local = self.unchecked_use(mod_id, callee.span, local)?;
+                    let local = self.unchecked_use(mod_id, callee.span, local, scopes)?;
                     if let Ty::Fn { params, ret, variadic, .. } = local.ty.clone() {
                         self.no_type_args(mod_id, type_args)?;
                         let typed_args = self.check_fn_value_args(
@@ -8252,23 +8489,14 @@ impl<'lint> Sema<'lint> {
                                 }
                             }
 
-                // A type's own function, declared further down or not at all.
-                if let ExprKind::Ident(t) = &base.kind
-                    && Self::lookup_var(scopes, t).is_none()
-                    && matches!(self.mod_envs[mod_id].symbols.get(t), Some(Symbol::Type(_) | Symbol::GenericType { .. }))
-                    && !self.mod_envs[mod_id].symbols.contains_key(&format!("{t}.{name}"))
-                {
-                    let whole = format!("{t}.{name}");
-                    if self.mod_envs[mod_id].all_declared_names.contains_key(&whole) {
-                        self.lookup_local_symbol(mod_id, &whole, span)?;
-                    }
-                    return Err(self.err(mod_id, span, format!("the type `{t}` has no function `{name}`")));
+                if let Some(told) = self.no_function_of_a_type(mod_id, base, name, scopes, span) {
+                    return Err(told);
                 }
 
                 // 3. Check if `base.name` is a struct field of function type (`obj.cb(x)`), otherwise UFCS!
                 let trecv = self.check_expr(mod_id, base, None, scopes, ret_ty, type_subst)?;
                 // A method is called on a value: a `?*T` must be checked first.
-                let trecv = self.unchecked_use(mod_id, base.span, trecv)?;
+                let trecv = self.unchecked_use(mod_id, base.span, trecv, scopes)?;
                 // `e.name()` and `e.text()` on a choice: its variant's name as written, and the text
                 // it was given, unless the choice has a method of its own called so.
                 let choice = match &trecv.ty {
@@ -8379,8 +8607,9 @@ impl<'lint> Sema<'lint> {
                 }
                 let sym = match (self.resolve_ufcs_target(mod_id, &trecv.ty, name, callee.span), iface_match) {
                     (Err(_), Some((iid, _))) => {
-                        let of = &self.types.interfaces[iid].name;
-                        return Err(self.err(mod_id, callee.span, format!("interface '{of}' has no method '{name}', and no function of that name is in scope")));
+                        let of = &self.types.interfaces[iid];
+                        let hint = did_you_mean(name, of.methods.iter().map(|m| m.name.as_str()));
+                        return Err(self.err(mod_id, callee.span, format!("interface '{}' has no method '{name}', and no function of that name is in scope{hint}", of.name)));
                     }
                     (found, _) => found?,
                 };
@@ -8399,7 +8628,7 @@ impl<'lint> Sema<'lint> {
             _ => {
                 // Indirect call on arbitrary expression returning a fn pointer, e.g. `get_cb()(1, 2)`
                 let tcallee = self.check_expr(mod_id, callee, None, scopes, ret_ty, type_subst)?;
-                let tcallee = self.unchecked_use(mod_id, callee.span, tcallee)?;
+                let tcallee = self.unchecked_use(mod_id, callee.span, tcallee, scopes)?;
                 if let Ty::Fn { params, ret, variadic, .. } = tcallee.ty.clone() {
                     self.no_type_args(mod_id, type_args)?;
                     let typed_args = self.check_fn_value_args(
@@ -8421,12 +8650,25 @@ impl<'lint> Sema<'lint> {
                         at: NOWHERE,
                     })
                 } else if matches!(tcallee.ty, Ty::Optional(_)) {
-                    Err(self.maybe_null(mod_id, callee.span, &tcallee))
+                    Err(self.maybe_null(mod_id, callee.span, &tcallee, scopes))
                 } else {
                     Err(self.not_a_function(mod_id, callee.span, "this", &tcallee.ty))
                 }
             }
         }
+    }
+
+    /// What to say where the method `m` of interface `iid` is, on `concrete_ty`, the function type `is`.
+    fn other_signature(&self, concrete_ty: &Ty, iid: InterfaceId, m: &InterfaceMethodSig, is: &Ty) -> String {
+        let asked = strata_fn(&[&[Ty::Ptr(Box::new(concrete_ty.clone()))], &m.params[..]].concat(), &m.ret);
+        format!(
+            "method '{}' on type '{}' does not match interface '{}' signature: it is a `{}`, and the interface asks for a `{}`",
+            m.name,
+            self.types.display_ty(concrete_ty),
+            self.types.interfaces[iid].name,
+            self.types.display_ty(is),
+            self.types.display_ty(&asked)
+        )
     }
 
     fn resolve_interface_impl(
@@ -8466,14 +8708,22 @@ impl<'lint> Sema<'lint> {
                 (lookup_by_name(&m.name), m.name.as_str())
             };
             let Some(sym) = sym_opt.or_else(|| self.promised_method(concrete_ty, &m.name).map(Symbol::Fn)) else {
+                // An interface that has one of the name, with other types.
+                if let Ty::Interface(rid) = *concrete_ty
+                    && let Some(own) = self.types.interfaces[rid].methods.iter().find(|own| own.name == m.name)
+                {
+                    let is = strata_fn(&[std::slice::from_ref(&ptr_ty), &own.params].concat(), &own.ret);
+                    return Err(self.err(mod_id, span, self.other_signature(concrete_ty, iid, m, &is)));
+                }
                 return Err(self.err(
                     mod_id,
                     span,
                     format!(
-                        "type '{}' does not implement interface '{}': missing method '{}'",
+                        "type '{}' does not implement interface '{}': missing method '{}'{}",
                         self.types.display_ty(concrete_ty),
                         idef.name,
-                        m.name
+                        m.name,
+                        Self::how_to_open(concrete_ty)
                     ),
                 ));
             };
@@ -8539,14 +8789,7 @@ impl<'lint> Sema<'lint> {
                 return Err(self.err(
                     mod_id,
                     span,
-                    format!(
-                        "method '{}' on type '{}' does not match interface '{}' signature: it is a `{}`, and the interface asks for a `{}`",
-                        m.name,
-                        self.types.display_ty(concrete_ty),
-                        idef.name,
-                        self.types.display_ty(&strata_fn(f_params, f_ret)),
-                        self.types.display_ty(&strata_fn(&[std::slice::from_ref(&ptr_ty), &m.params].concat(), &m.ret))
-                    ),
+                    self.other_signature(concrete_ty, iid, m, &strata_fn(f_params, f_ret)),
                 ));
             }
             fn_ids.push(fid);
@@ -8616,6 +8859,15 @@ impl<'lint> Sema<'lint> {
             let of = self.types.display_ty(base_ty);
             format!("; `{n}` is only another name for `{of}`: for a type of its own, with methods, write `type {n} = distinct {of}`")
         });
+        if let Some(how) = self.field_of_what_it_is_made_from(recv_ty, name) {
+            return Err(self.err(mod_id, span, format!("cannot access field '{name}' on type {shown}{how}")));
+        }
+        if let Ty::Struct(id) = base_ty.base()
+            && let Some(f) = self.types.structs[*id].fields.iter().find(|f| f.name == name)
+            && matches!(&f.ty, Ty::Optional(held) if matches!(**held, Ty::Fn { .. }))
+        {
+            return Err(self.err(mod_id, span, format!("`{name}` of {shown} is a `{}`, which may be null; put it in a local and check it first (`if x == null {{ return }}`)", self.types.display_ty(&f.ty))));
+        }
         let field = match base_ty.base() {
             Ty::Struct(id) => self.types.structs[*id].fields.iter().any(|f| f.name == name),
             Ty::Slice(_) => matches!(name, "len" | "ptr"),
@@ -8624,7 +8876,13 @@ impl<'lint> Sema<'lint> {
         if field {
             return Err(self.err(mod_id, span, format!("`{name}` is a field of {shown}, not a method: it is read with no brackets after it")));
         }
-        Err(self.err(mod_id, span, format!("no method or UFCS function '{name}' found for type {shown}{hint}")))
+        // The type's own functions, by the names its module and this one know them by.
+        let own = |at: ModuleId| self.mod_envs[at].symbols.keys().filter(move |k| at == mod_id || self.mod_envs[at].up_exports.contains_key(*k));
+        let near = match self.type_base_name(base_ty) {
+            Some(t) if hint.is_empty() => did_you_mean(name, own(mod_id).chain(origin_mod.into_iter().flat_map(own)).filter_map(|k| k.strip_prefix(t)?.strip_prefix('.'))),
+            _ => String::new(),
+        };
+        Err(self.err(mod_id, span, format!("no method or UFCS function '{name}' found for type {shown}{hint}{near}")))
     }
 
     /// `bits.shl(x, n)` and the rest: `x` any integer, `n` any integer. A shift by an amount
@@ -8664,7 +8922,7 @@ impl<'lint> Sema<'lint> {
                 let field = field.expect("offsetof names a field");
                 match sdef.fields.iter().find(|f| f.name == field) {
                     Some(f) => Ok(f.offset as i128),
-                    None => Err(self.err(mod_id, span, format!("struct '{}' has no field '{}'", sdef.name, field))),
+                    None => Err(self.err(mod_id, span, format!("struct '{}' has no field '{}'{}", sdef.name, field, near_or_all(field, "fields", sdef.fields.iter().map(|f| f.name.as_str()))))),
                 }
             }
             other => unreachable!("{other:?} does not measure a type"),
@@ -8885,7 +9143,7 @@ impl<'lint> Sema<'lint> {
             };
             let ty = typed.ty.base().clone();
             if ty == Ty::Void {
-                return Err(self.err(mod_id, value.span, format!("value {} gives nothing to write: it is a call of a function that returns nothing", k + 1)));
+                return Err(self.err(mod_id, value.span, format!("value {} gives nothing to write: it is `void`, what a function that returns nothing gives", k + 1)));
             }
             let shown = self.types.display_ty(&typed.ty);
             let number = ty.is_int() || ty.is_float();
@@ -9299,6 +9557,7 @@ impl<'lint> Sema<'lint> {
             Symbol::GenericFn { mod_id: m, name } if name == "mul" && args.len() == 2 && self.of_std_math(&sym) => {
                 let second = self.check_expr(mod_id, &args[1], None, scopes, ret_ty, type_subst)?;
                 let vector = matches!(second.ty.base(), Ty::Array { elem, .. } if elem.base().is_numeric());
+                self.prechecked.push((&args[1] as *const Expr as usize, second));
                 if vector { Symbol::GenericFn { mod_id: *m, name: "mul_vector".to_string() } } else { sym }
             }
             _ => sym,
@@ -9360,13 +9619,7 @@ impl<'lint> Sema<'lint> {
             _ => None,
         };
         if typed.iter().flatten().all(|t| !is_array(t)) && written.is_none() {
-            // What was checked is not checked again, where it is what will be wanted.
-            for (i, arg) in args.iter().enumerate() {
-                let wanted = plain.and_then(|id| self.fn_sigs[id].0.get(first + i).cloned());
-                if let Some(t) = typed[first + i].take_if(|t| plain.is_none() || Some(&t.ty) == wanted.as_ref()) {
-                    self.prechecked.push((arg as *const Expr as usize, t));
-                }
-            }
+            self.hand_on(args, typed.split_off(first));
             return Ok(None);
         }
         // The array the others are held to: one that has a type, or else the first that is written out.
@@ -9384,9 +9637,10 @@ impl<'lint> Sema<'lint> {
                     // A condition written out only where nothing else is.
                     let done = !of_bools(&t);
                     if done || found.is_none() {
-                        found = Some(t.ty);
+                        found = Some(t.ty.clone());
                     }
                     if done {
+                        typed[first + i] = Some(t);
                         break;
                     }
                 }
@@ -9425,6 +9679,7 @@ impl<'lint> Sema<'lint> {
                 let found = self.types.display_ty(&whole);
                 return Err(self.err(mod_id, span_of(at_array), format!("argument {} type mismatch: expected a number or an array of numbers, found {found}", at_array + 1)));
             }
+            self.hand_on(args, typed.split_off(first));
             return Ok(None);
         }
         let fn_id = match sym {
@@ -9432,6 +9687,7 @@ impl<'lint> Sema<'lint> {
             Symbol::GenericFn { mod_id: m, name } => {
                 let params = self.fn_templates[&(*m, name.clone())].type_params.len();
                 if params != 1 {
+                    self.hand_on(args, typed.split_off(first));
                     return Ok(None);
                 }
                 let of = targs.first().cloned().unwrap_or_else(|| elem.clone());
@@ -9452,6 +9708,7 @@ impl<'lint> Sema<'lint> {
                     return Err(self.err(mod_id, span_of(at_array), format!("argument {} type mismatch: expected {wanted}, found {found}", at_array + 1)));
                 }
             }
+            self.hand_on(args, typed.split_off(first));
             return Ok(None);
         }
         let number = &number.expect("a number among them");
@@ -9461,6 +9718,11 @@ impl<'lint> Sema<'lint> {
         for (i, t) in typed.into_iter().enumerate() {
             let flag = params[i] == Ty::Bool;
             let t = match t {
+                // A number read by itself, an `if` that gives one say, is read again as the number wanted.
+                Some(t) if !flag && i >= first && t.ty.is_numeric() && t.ty != *number => {
+                    let again = self.try_reading(scopes, |sema, scopes| sema.check_expr(mod_id, &args[i - first], Some(number), scopes, ret_ty, type_subst));
+                    again.unwrap_or(t)
+                }
                 Some(t) => t,
                 None => {
                     let arg = &args[i - first];
@@ -9491,6 +9753,16 @@ impl<'lint> Sema<'lint> {
             _ => whole,
         };
         Ok(Some(TypedExpr { ty, kind: TypedExprKind::Call { fn_id, args: given }, at: NOWHERE }))
+    }
+
+    /// The readings in `typed`, one for each of `args`, for the check of the call that follows: what was checked
+    /// is not checked again.
+    fn hand_on(&mut self, args: &[Expr], typed: Vec<Option<TypedExpr>>) {
+        for (arg, typed) in args.iter().zip(typed) {
+            if let Some(typed) = typed {
+                self.prechecked.push((arg as *const Expr as usize, typed));
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9797,7 +10069,12 @@ impl<'lint> Sema<'lint> {
                     self.asked_back -= 1;
                     ta?
                 }
-                None => self.check_expr(mod_id, arg, Some(expected_ty), scopes, ret_ty, type_subst)?,
+                None => {
+                    // One handed on was read without the parameter's type, which may be another.
+                    let at = arg as *const Expr as usize;
+                    self.prechecked.retain(|(of, typed)| *of != at || typed.ty == *expected_ty);
+                    self.check_expr(mod_id, arg, Some(expected_ty), scopes, ret_ty, type_subst)?
+                }
             };
             if ta.ty != *expected_ty {
                 return Err(self.err(
@@ -10300,7 +10577,17 @@ impl<'lint> Sema<'lint> {
                     }
                 }
             }
-            _ => {}
+            TypeExprKind::Tuple(items) => {
+                if let Ty::Struct(id) = concrete.base()
+                    && self.types.structs[*id].name.starts_with('(')
+                    && self.types.structs[*id].fields.len() == items.len()
+                {
+                    for (p, c) in items.iter().zip(&self.types.structs[*id].fields) {
+                        self.unify_type_expr(at, p, &c.ty, tparams, inferred);
+                    }
+                }
+            }
+            TypeExprKind::Named { .. } | TypeExprKind::Value(_) => {}
         }
     }
 
@@ -10308,6 +10595,9 @@ impl<'lint> Sema<'lint> {
     /// and guard are checked in a scope of their own, which holds its bindings, and its body,
     /// arm `i`, by `check_body` in that scope. Exhaustiveness is the caller's: a statement
     /// `match` may leave integers uncovered.
+    ///
+    /// An arm knows what was known before the `match`, but for what its guard and those above it, which have
+    /// run by then, may have written. After the `match` a fact holds only if every arm kept it.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn check_match<B>(
         &mut self,
@@ -10328,6 +10618,7 @@ impl<'lint> Sema<'lint> {
         let mut typed = Vec::with_capacity(arms.len());
         // What an arm finds out is known only where it was taken.
         let mark = self.narrowed.len();
+        let mut kept: Vec<usize> = self.narrowed.iter().map(|n| n.levels).collect();
         for (i, &(pattern, guard, span)) in arms.iter().enumerate() {
             scopes.push(HashMap::default());
             let at = pattern::PatternAt { mod_id, span, ret_ty, type_subst };
@@ -10347,10 +10638,18 @@ impl<'lint> Sema<'lint> {
                 }
                 None => None,
             };
+            let known: Vec<usize> = self.narrowed.iter().map(|n| n.levels).collect();
             let body = check_body(self, i, scopes)?;
             self.narrowed.truncate(mark);
             self.close_scope(mod_id, scopes)?;
             typed.push(TypedArm { pattern: tpat, guard: tguard, body });
+            for ((n, k), l) in self.narrowed.iter_mut().zip(&mut kept).zip(known) {
+                *k = (*k).min(n.levels);
+                n.levels = l;
+            }
+        }
+        for (n, k) in self.narrowed.iter_mut().zip(kept) {
+            n.levels = n.levels.min(k);
         }
         let ts = if typed.iter().any(|a| a.pattern.points_in()) { at_its_place(ts) } else { ts };
         Ok((ts, typed))
@@ -10439,9 +10738,11 @@ fn array_loop_hint(e: &Expr) -> String {
     }
 }
 
+/// How many slips make `a` of `b`: a letter too many, one too few, another one, or two side by side the wrong way round.
 fn edit_distance(a: &str, b: &str) -> usize {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
+    let mut before = vec![0usize; b.len() + 1];
     let mut prev: Vec<usize> = (0..=b.len()).collect();
     let mut curr = vec![0usize; b.len() + 1];
     for (i, &ca) in a.iter().enumerate() {
@@ -10451,7 +10752,11 @@ fn edit_distance(a: &str, b: &str) -> usize {
             curr[j + 1] = (prev[j + 1] + 1)
                 .min(curr[j] + 1)
                 .min(prev[j] + cost);
+            if i > 0 && j > 0 && ca == b[j - 1] && a[i - 1] == cb {
+                curr[j + 1] = curr[j + 1].min(before[j - 1] + 1);
+            }
         }
+        std::mem::swap(&mut before, &mut prev);
         std::mem::swap(&mut prev, &mut curr);
     }
     prev[b.len()]
@@ -10464,11 +10769,24 @@ fn follows(why: &Diagnostic) -> bool {
 
 /// What a name nothing has may be: a module of `std` that is not brought in, or a slip for another name.
 fn instead_of<'a>(name: &str, candidates: impl Iterator<Item = &'a str>) -> String {
-    let module = |root: std::path::PathBuf| root.join("std").join(format!("{name}.str")).is_file();
+    // Asked of the folder's list, since a file answers to its name in any case.
+    let file = format!("{name}.str");
+    let module = |root: std::path::PathBuf| std::fs::read_dir(root.join("std")).is_ok_and(|mut all| all.any(|f| f.is_ok_and(|f| f.file_name() == *file)));
     if crate::locate::toolchain_root().is_some_and(module) {
         return format!("; `use std.{name}` brings in the module of that name");
     }
     did_you_mean(name, candidates)
+}
+
+/// The name near `target` among `names`, and where none is, all of them if they are few: what ends an error about
+/// a field or a variant that is not there.
+pub fn near_or_all<'a>(target: &str, what: &str, names: impl Iterator<Item = &'a str> + Clone) -> String {
+    let near = did_you_mean(target, names.clone());
+    let all: Vec<&str> = names.collect();
+    if !near.is_empty() || all.is_empty() || all.len() > 8 {
+        return near;
+    }
+    format!(" (valid {what}: {})", all.join(", "))
 }
 
 pub fn did_you_mean<'a>(target: &str, candidates: impl Iterator<Item = &'a str>) -> String {
@@ -10478,7 +10796,14 @@ pub fn did_you_mean<'a>(target: &str, candidates: impl Iterator<Item = &'a str>)
         3 => 1,
         _ => 2,
     };
-    let mut best: Option<(usize, &str)> = None;
+    let letters = |s: &str| {
+        let mut all = s.as_bytes().to_vec();
+        all.sort_unstable();
+        all
+    };
+    let typed = letters(target);
+    // Of two as near, the one of the same letters: `i46` is `i64`, not `i16`.
+    let mut best: Option<(usize, bool, &str)> = None;
     for cand in candidates {
         if cand == target {
             continue;
@@ -10487,14 +10812,13 @@ pub fn did_you_mean<'a>(target: &str, candidates: impl Iterator<Item = &'a str>)
         let same_letters = cand.eq_ignore_ascii_case(target);
         if d <= max_dist || same_letters {
             match best {
-                None => best = Some((d, cand)),
-                Some((bd, bc)) if d < bd || (d == bd && cand < bc) => best = Some((d, cand)),
-                _ => {}
+                Some(b) if b <= (d, letters(cand) != typed, cand) => {}
+                _ => best = Some((d, letters(cand) != typed, cand)),
             }
         }
     }
     match best {
-        Some((_, suggestion)) => format!(" (did you mean '{}'?)", suggestion),
+        Some((.., suggestion)) => format!(" (did you mean '{}'?)", suggestion),
         None => String::new(),
     }
 }
@@ -10817,9 +11141,26 @@ fn byte_text(s: &str) -> String {
     s.bytes().map(char::from).collect()
 }
 
-/// A condition's text on one line: runs of spaces and line ends made one space.
+/// A condition's text on one line: what is between its words made one space, with no comment, and the texts in it as
+/// they are, or, where one is of several lines, as a text of one line is written.
 fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    let Ok(tokens) = crate::lexer::Lexer::new(text, 0, "").tokenize() else {
+        return text.split_whitespace().collect::<Vec<_>>().join(" ");
+    };
+    let mut line = String::with_capacity(text.len());
+    let mut end = 0;
+    for t in tokens.iter().filter(|t| !matches!(t.kind, crate::lexer::TokenKind::Newline | crate::lexer::TokenKind::Eof)) {
+        if t.span.start() > end && !line.is_empty() {
+            line.push(' ');
+        }
+        end = t.span.end();
+        let word = &text[t.span.start()..end];
+        match &t.kind {
+            crate::lexer::TokenKind::Str(s) if word.contains('\n') => line.push_str(&crate::fmt::string_literal(s)),
+            _ => line.push_str(word),
+        }
+    }
+    line
 }
 
 /// The number a choice's variant is told by, read where the choice stands, whatever it carries.

@@ -11,8 +11,12 @@ const IMAGE_REL_AMD64_ADDR64: u16 = 0x0001;
 const IMAGE_REL_AMD64_ADDR32NB: u16 = 0x0003;
 const IMAGE_REL_AMD64_REL32: u16 = 0x0004;
 const IMAGE_REL_AMD64_SECREL: u16 = 0x000B;
+/// The type of a symbol that is a function.
+const FUNCTION: u16 = 0x20;
 const IMAGE_SYM_CLASS_EXTERNAL: u8 = 2;
 const IMAGE_SYM_CLASS_STATIC: u8 = 3;
+const IMAGE_SYM_CLASS_WEAK_EXTERNAL: u8 = 105;
+const IMAGE_WEAK_EXTERN_SEARCH_ALIAS: u32 = 3;
 /// Section flag: the section has more relocations than its header's 16-bit count can say.
 const IMAGE_SCN_LNK_NRELOC_OVFL: u32 = 0x0100_0000;
 
@@ -129,51 +133,47 @@ pub fn emit_coff_obj(obj: &CompiledObject) -> Vec<u8> {
     symbols.push(make_sym(".xdata", 0, 4, 0, IMAGE_SYM_CLASS_STATIC, &mut strtab));
     symbols.push(make_sym(".pdata", 0, 5, 0, IMAGE_SYM_CLASS_STATIC, &mut strtab));
 
-    // Function symbols
-    let mut emitted_names = crate::quick::HashSet::default();
+    // Function symbols. Another object can name a program's entry and what is exported, by the name it was
+    // written with; the rest are this one's own, for two objects have many of one name.
+    let is_program = obj.fn_symbols.iter().any(|f| f.name == "_start");
+    let named_by_others = |name: &str| is_program && matches!(name, "_start" | "main");
     for f in &obj.fn_symbols {
-        emitted_names.insert(f.name.clone());
-        symbols.push(make_sym(
-            &f.name,
-            f.offset as u32,
-            1,
-            0x20, // function type
-            IMAGE_SYM_CLASS_EXTERNAL,
-            &mut strtab,
-        ));
+        let class = if named_by_others(&f.name) { IMAGE_SYM_CLASS_EXTERNAL } else { IMAGE_SYM_CLASS_STATIC };
+        symbols.push(make_sym(&f.name, f.offset as u32, 1, FUNCTION, class, &mut strtab));
     }
-    // Unmangled `up fn` exports so other COFF objects can call them by clean name
-    for (ename, off) in &obj.dll_exports {
-        if emitted_names.insert(ename.clone()) {
-            symbols.push(make_sym(
-                ename,
-                *off as u32,
-                1,
-                0x20,
-                IMAGE_SYM_CLASS_EXTERNAL,
-                &mut strtab,
-            ));
+    for (name, off) in &obj.dll_exports {
+        if !named_by_others(name) {
+            symbols.push(make_sym(name, *off as u32, 1, FUNCTION, IMAGE_SYM_CLASS_EXTERNAL, &mut strtab));
         }
     }
 
-    // External symbols (undefined section = 0). DLL imports use `dll!Name`, static obj externs use `Name`.
+    // What is not here (section 0). A function of another object goes by its name. One of a DLL is
+    // `dll!Name`, which says where it is to `strata link`; any other linker, which knows no such name, takes
+    // what it falls back on, `__imp_Name`: the word an import library gives the address in.
     let mut ext_sym_idx = Vec::with_capacity(obj.externs.len());
+    let mut had: crate::quick::HashMap<String, u32> = crate::quick::HashMap::default();
     for e in &obj.externs {
-        let idx = symbols.len() as u32;
-        ext_sym_idx.push(idx);
-        let sym_name = if e.dll == "obj" {
-            e.name.clone()
-        } else {
-            format!("{}!{}", e.dll, e.name)
+        let mut wanted = |name: String, falls_back_on: Option<u32>| {
+            *had.entry(name).or_insert_with_key(|name| {
+                let at = symbols.len() as u32;
+                let class = if falls_back_on.is_some() { IMAGE_SYM_CLASS_WEAK_EXTERNAL } else { IMAGE_SYM_CLASS_EXTERNAL };
+                symbols.push(make_sym(name, 0, 0, FUNCTION, class, &mut strtab));
+                if let Some(other) = falls_back_on {
+                    symbols.last_mut().expect("just pushed")[17] = 1;
+                    let mut more = [0u8; 18];
+                    more[0..4].copy_from_slice(&other.to_le_bytes());
+                    more[4..8].copy_from_slice(&IMAGE_WEAK_EXTERN_SEARCH_ALIAS.to_le_bytes());
+                    symbols.push(more);
+                }
+                at
+            })
         };
-        symbols.push(make_sym(
-            &sym_name,
-            0,
-            0,
-            0x20,
-            IMAGE_SYM_CLASS_EXTERNAL,
-            &mut strtab,
-        ));
+        ext_sym_idx.push(if e.dll == "obj" {
+            wanted(e.name.clone(), None)
+        } else {
+            let word = wanted(format!("__imp_{}", e.name), None);
+            wanted(format!("{}!{}", e.dll, e.name), Some(word))
+        });
     }
 
     // String & global symbols for relocations
@@ -209,7 +209,7 @@ pub fn emit_coff_obj(obj: &CompiledObject) -> Vec<u8> {
             off,
             section,
             0,
-            IMAGE_SYM_CLASS_EXTERNAL,
+            IMAGE_SYM_CLASS_STATIC,
             &mut strtab,
         ));
     }

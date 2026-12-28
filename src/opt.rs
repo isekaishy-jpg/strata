@@ -217,8 +217,8 @@ pub(crate) fn only_addresses(f: &IrFn) -> Vec<bool> {
             for ins in &b.instrs {
                 crate::codegen::emit::for_each_use(ins, |u| {
                     let stays = match *ins {
-                        Instr::Load { .. } | Instr::WideLoad { .. } => true,
-                        Instr::Store { val, .. } | Instr::WideStore { val, .. } => val != u,
+                        Instr::Load { .. } | Instr::WideLoad { .. } | Instr::LoadWhere { .. } => true,
+                        Instr::Store { val, .. } | Instr::WideStore { val, .. } | Instr::StoreWhere { val, .. } => val != u,
                         Instr::AddImm { dst, .. } | Instr::ShlImm { dst, .. } | Instr::MulImm { dst, .. } | Instr::Copy { dst, .. } => address[dst],
                         Instr::BinOp { dst, op: BinaryOp::Add, ty: IrTy::I64, .. } => address[dst],
                         _ => false,
@@ -244,6 +244,8 @@ fn constants_outward(f: &mut IrFn, defs: &[usize]) {
     for b in 0..f.blocks.len() {
         // `x + c`, by its name, while `x` is what it was.
         let mut sums: HashMap<VReg, (VReg, i64)> = HashMap::default();
+        // All that `sums` may be of: most values are none, and are not looked for among them.
+        let mut under: HashSet<VReg> = HashSet::default();
         let mut out: Vec<Instr> = Vec::with_capacity(f.blocks[b].instrs.len());
         for mut ins in std::mem::take(&mut f.blocks[b].instrs) {
             let sum = |v: VReg| sums.get(&v).copied();
@@ -279,13 +281,16 @@ fn constants_outward(f: &mut IrFn, defs: &[usize]) {
                 ins = Instr::AddImm { dst, src: part, imm: c };
             }
             if let Some(d) = instr_def_any(&ins) {
-                sums.retain(|_, s| s.0 != d);
+                if under.remove(&d) {
+                    sums.retain(|_, s| s.0 != d);
+                }
                 sums.remove(&d);
                 if let Instr::AddImm { dst, src, imm } = ins
                     && src != dst
                     && defs.get(dst).copied().unwrap_or(1) == 1
                     && fits(imm)
                 {
+                    under.insert(src);
                     sums.insert(dst, (src, imm));
                 }
             }
@@ -334,7 +339,7 @@ fn offsets_in_place(f: &mut IrFn) {
     for b in 0..f.blocks.len() {
         let mut k = 0;
         while k < f.blocks[b].instrs.len() {
-            let (Instr::Load { addr, .. } | Instr::Store { addr, .. } | Instr::WideLoad { addr, .. } | Instr::WideStore { addr, .. }) = f.blocks[b].instrs[k] else {
+            let (Instr::Load { addr, .. } | Instr::Store { addr, .. } | Instr::WideLoad { addr, .. } | Instr::WideStore { addr, .. } | Instr::LoadWhere { addr, .. } | Instr::StoreWhere { addr, .. }) = f.blocks[b].instrs[k] else {
                 k += 1;
                 continue;
             };
@@ -348,7 +353,7 @@ fn offsets_in_place(f: &mut IrFn) {
                 let near = f.vreg_types.len();
                 f.vreg_types.push(IrTy::I64);
                 match &mut f.blocks[b].instrs[k] {
-                    Instr::Load { addr, .. } | Instr::Store { addr, .. } | Instr::WideLoad { addr, .. } | Instr::WideStore { addr, .. } => {
+                    Instr::Load { addr, .. } | Instr::Store { addr, .. } | Instr::WideLoad { addr, .. } | Instr::WideStore { addr, .. } | Instr::LoadWhere { addr, .. } | Instr::StoreWhere { addr, .. } => {
                         *addr = if sum == 0 { root } else { near };
                     }
                     _ => unreachable!("matched above"),
@@ -546,7 +551,7 @@ fn addresses_beside_uses(f: &mut IrFn) {
         let mut k = 0;
         while k < bb.instrs.len() {
             let addr = match bb.instrs[k] {
-                Instr::Load { addr, .. } | Instr::WideLoad { addr, .. } | Instr::WideStore { addr, .. } => Some(addr),
+                Instr::Load { addr, .. } | Instr::WideLoad { addr, .. } | Instr::WideStore { addr, .. } | Instr::LoadWhere { addr, .. } | Instr::StoreWhere { addr, .. } => Some(addr),
                 Instr::Store { addr, val, .. } if addr != val => Some(addr),
                 _ => None,
             };
@@ -797,6 +802,7 @@ const CALLERS_COPY_MIN: usize = 65;
 /// A function that calls itself keeps its copies. A call to itself in tail position becomes a
 /// jump back to the start that reuses the frame, and it may hand over temporaries of that very
 /// frame; the opening copies are what move them out of the way (see `slots_handed_to_self`).
+/// A named parameter of a `--debug` build keeps its copy too: a debugger reads it there.
 pub(crate) fn use_callers_copy(f: &mut IrFn) {
     if f.blocks.is_empty() {
         return;
@@ -829,7 +835,7 @@ pub(crate) fn use_callers_copy(f: &mut IrFn) {
             continue;
         }
         let Some(slot) = slot_of[dst] else { continue };
-        if f.slots[slot].size != size || moved.iter().any(|&(_, s, p)| s == slot || p == src) {
+        if f.slots[slot].local.is_some() || f.slots[slot].size != size || moved.iter().any(|&(_, s, p)| s == slot || p == src) {
             continue;
         }
         let touched_before = f.blocks[0].instrs[..k].iter().any(|i| match i {
@@ -946,12 +952,7 @@ fn fold_read_only_global_loads(f: &mut IrFn, read_only: &HashMap<GlobalId, &IrGl
                 }
                 // Zeroing writes memory as a store does (BUG 336): `t = P { a: 0, b: 0 }` over a
                 // copy of a constant is a `MemZero`, and a load after it reads the zeroes.
-                Instr::Store { .. }
-                | Instr::MemZero { .. }
-                | Instr::Call { .. }
-                | Instr::CallExtern { .. }
-                | Instr::CallIndirect { .. }
-                | Instr::Intrinsic { .. } => {
+                _ if crate::joined::writes_memory(ins) => {
                     copied.clear();
                     continue;
                 }
@@ -4286,6 +4287,15 @@ pub(crate) fn collect_used_vregs(ins: &Instr, used: &mut Few<4>) {
             used.insert(*addr);
             used.insert(*val);
         }
+        Instr::LoadWhere { addr, mask, .. } => {
+            used.insert(*addr);
+            used.insert(*mask);
+        }
+        Instr::StoreWhere { addr, val, mask, .. } => {
+            used.insert(*addr);
+            used.insert(*val);
+            used.insert(*mask);
+        }
         Instr::WideOp { lhs, rhs, .. } | Instr::WideMask { lhs, rhs, .. } => {
             used.insert(*lhs);
             used.insert(*rhs);
@@ -4389,9 +4399,13 @@ fn prune_unreachable(prog: &mut IrProgram) {
     // `load` is called before `main` where the program uses a DLL it brings.
     let uses_its_own = |reached: &HashSet<ExternId>| prog.load_for_objects || prog.externs.iter().any(|e| e.own.is_some() && reached.contains(&e.id));
     while let Some(fid) = worklist.pop_front().or_else(|| prog.load.filter(|&f| uses_its_own(&reachable_exts) && reachable_fns.insert(f))) {
-        // The report of a fault, which is no function here, calls it.
-        if Some(fid) == prog.trace_stop && let Some(from) = prog.trace_stop_from && reachable_fns.insert(from) {
-            worklist.push_back(from);
+        // The report of a fault, which is no function here, calls them.
+        if Some(fid) == prog.trace_stop {
+            for called in prog.trace_stop_from.into_iter().chain(prog.trace_tell) {
+                if reachable_fns.insert(called) {
+                    worklist.push_back(called);
+                }
+            }
         }
         let f = &prog.functions[fid];
         for bb in &f.blocks {
@@ -4511,9 +4525,8 @@ fn prune_unreachable(prog: &mut IrProgram) {
     }
     // `std.trace.stop`, which the line table is filled for (BUG 241); gone when nothing stops.
     prog.trace_stop = prog.trace_stop.and_then(|s| fn_remap.get(&s).copied());
-    prog.trace_stop_from = prog.trace_stop_from.and_then(|s| fn_remap.get(&s).copied());
     prog.stops = prog.stops.iter().filter_map(|s| fn_remap.get(s).copied()).collect();
-    for report in [&mut prog.crashed, &mut prog.panicked, &mut prog.show, &mut prog.load] {
+    for report in [&mut prog.trace_stop_from, &mut prog.trace_tell, &mut prog.crashed, &mut prog.panicked, &mut prog.show, &mut prog.load] {
         *report = report.and_then(|s| fn_remap.get(&s).copied());
     }
     prog.functions = new_fns;
@@ -4525,13 +4538,14 @@ fn prune_unreachable(prog: &mut IrProgram) {
 pub fn instr_def_any(ins: &Instr) -> Option<VReg> {
     match ins {
         Instr::WideLoad { dst, .. }
+        | Instr::LoadWhere { dst, .. }
         | Instr::WideOp { dst, .. }
         | Instr::WideMath { dst, .. }
         | Instr::WideSelect { dst, .. }
         | Instr::WideMask { dst, .. }
         | Instr::Shuffle { dst, .. }
         | Instr::Splat { dst, .. } => Some(*dst),
-        Instr::Lanes { .. } | Instr::Below { .. } | Instr::Ended { .. } | Instr::Filled { .. } | Instr::WideStore { .. } => None,
+        Instr::Lanes { .. } | Instr::Below { .. } | Instr::Ended { .. } | Instr::Filled { .. } | Instr::WideStore { .. } | Instr::StoreWhere { .. } => None,
         Instr::ConstInt { dst, .. }
         | Instr::ConstFloat { dst, .. }
         | Instr::Copy { dst, .. }
@@ -4749,10 +4763,10 @@ fn frame_address_escapes(f: &IrFn) -> bool {
             for ins in &bb.instrs {
                 let from_derived = match ins {
                     Instr::SlotAddr { dst, .. } => Some((*dst, true)),
-                    Instr::Load { dst, addr, .. } | Instr::WideLoad { dst, addr, .. } => {
+                    Instr::Load { dst, addr, .. } | Instr::WideLoad { dst, addr, .. } | Instr::LoadWhere { dst, addr, .. } => {
                         Some((*dst, frame_holds_ptr && derived[*addr]))
                     }
-                    Instr::Store { addr, val, .. } | Instr::WideStore { addr, val, .. } => {
+                    Instr::Store { addr, val, .. } | Instr::WideStore { addr, val, .. } | Instr::StoreWhere { addr, val, .. } => {
                         if derived[*val] && derived[*addr] && !frame_holds_ptr {
                             frame_holds_ptr = true;
                             changed = true;
@@ -4800,7 +4814,7 @@ fn frame_address_escapes(f: &IrFn) -> bool {
     for (bi, bb) in f.blocks.iter().enumerate() {
         for (ci, ins) in bb.instrs.iter().enumerate() {
             let escapes = match ins {
-                Instr::Store { addr, val, .. } | Instr::WideStore { addr, val, .. } => derived[*val] && !derived[*addr],
+                Instr::Store { addr, val, .. } | Instr::WideStore { addr, val, .. } | Instr::StoreWhere { addr, val, .. } => derived[*val] && !derived[*addr],
                 Instr::MemCopy { dst, src, .. } => {
                     frame_holds_ptr && derived[*src] && !derived[*dst]
                 }
@@ -5270,7 +5284,9 @@ fn mem2reg_fn(f: &mut IrFn) {
             continue;
         }
         let narrow = matches!(slot_size[s], Some(MemSize::B1 | MemSize::B2 | MemSize::B4));
-        let single = single_store_info[s].filter(|&(b, val)| b == 0 && val_defs.get(val) == Some(&1));
+        // Nor is one read before that write: bytes nobody set, copied out and back into the same place, would
+        // stand for themselves (BUG 807).
+        let single = single_store_info[s].filter(|&(b, val)| b == 0 && val_defs.get(val) == Some(&1) && !unset.contains(&s));
         if let (Some((_, val)), false) = (single, narrow) {
             // Single store in entry block bb0 of a value written once -> immutable after init,
             // direct substitution!
@@ -5393,6 +5409,15 @@ pub fn remap_uses(ins: &mut Instr, resolve: &impl Fn(VReg) -> VReg) {
         Instr::Below { val, .. } => *val = resolve(*val),
         Instr::Lanes { vals } => vals.iter_mut().filter(|v| **v != usize::MAX).for_each(|v| *v = resolve(*v)),
         Instr::WideLoad { addr, .. } => *addr = resolve(*addr),
+        Instr::LoadWhere { addr, mask, .. } => {
+            *addr = resolve(*addr);
+            *mask = resolve(*mask);
+        }
+        Instr::StoreWhere { addr, val, mask, .. } => {
+            *addr = resolve(*addr);
+            *val = resolve(*val);
+            *mask = resolve(*mask);
+        }
         Instr::WideStore { addr, val, .. } => {
             *addr = resolve(*addr);
             *val = resolve(*val);
@@ -5490,13 +5515,14 @@ fn no_code(instrs: &[Instr]) -> bool {
 pub(crate) fn remap_def_and_slot(ins: &mut Instr, map_v: &impl Fn(VReg) -> VReg, slot_base: usize) {
     match ins {
         Instr::WideLoad { dst, .. }
+        | Instr::LoadWhere { dst, .. }
         | Instr::WideOp { dst, .. }
         | Instr::WideMath { dst, .. }
         | Instr::WideSelect { dst, .. }
         | Instr::WideMask { dst, .. }
         | Instr::Shuffle { dst, .. }
         | Instr::Splat { dst, .. } => *dst = map_v(*dst),
-        Instr::Lanes { .. } | Instr::Below { .. } | Instr::Ended { .. } | Instr::Filled { .. } | Instr::WideStore { .. } => {}
+        Instr::Lanes { .. } | Instr::Below { .. } | Instr::Ended { .. } | Instr::Filled { .. } | Instr::WideStore { .. } | Instr::StoreWhere { .. } => {}
         Instr::SlotAddr { dst, slot } => {
             *dst = map_v(*dst);
             *slot += slot_base;
@@ -5746,7 +5772,7 @@ fn redundant_load_and_dead_store_elim(f: &mut IrFn, def_count: &[usize]) {
         for ins in &bb.instrs {
             match ins {
                 Instr::Load { .. } | Instr::MemCopy { .. } | Instr::MemZero { .. } | Instr::Pos { .. } | Instr::Lanes { .. } | Instr::Below { .. } | Instr::Ended { .. } | Instr::Filled { .. } => {}
-                Instr::WideLoad { .. } | Instr::WideStore { .. } | Instr::WideOp { .. } | Instr::WideMath { .. } | Instr::Splat { .. } | Instr::Shuffle { .. } | Instr::WideSelect { .. } | Instr::WideMask { .. } => {
+                Instr::WideLoad { .. } | Instr::WideStore { .. } | Instr::LoadWhere { .. } | Instr::StoreWhere { .. } | Instr::WideOp { .. } | Instr::WideMath { .. } | Instr::Splat { .. } | Instr::Shuffle { .. } | Instr::WideSelect { .. } | Instr::WideMask { .. } => {
                     let mut used = Few::<4>::new();
                     collect_used_vregs(ins, &mut used);
                     used.iter().for_each(|&u| mark_if_slot(u, &slot_loc, &mut escaped_slots));
@@ -5959,11 +5985,9 @@ fn redundant_load_and_dead_store_elim(f: &mut IrFn, def_count: &[usize]) {
                 }
                 // A prefetch changes nothing a program can see.
                 Instr::Intrinsic { op: crate::builtins::Intrinsic::Prefetch, .. } => {}
-                Instr::Call { .. }
-                | Instr::CallExtern { .. }
-                | Instr::CallIndirect { .. }
-                | Instr::Intrinsic { .. } => {
-                    // Calls/atomics may mutate pointers and escaped slots, but not non-escaped locals
+                _ if crate::joined::writes_memory(ins) => {
+                    // Calls, atomics and stores of some lanes of a row may mutate pointers and escaped slots, but not
+                    // non-escaped locals
                     known_store.forget_volatile();
                     known_load.forget_volatile();
                 }
@@ -7978,6 +8002,7 @@ pure_fn: false,
             gives: None,
             outside: false,
             slots: Vec::new(),
+            scopes: Vec::new(),
             blocks,
             vreg_types: vec![IrTy::I64; 3],
         }

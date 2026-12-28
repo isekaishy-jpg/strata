@@ -832,6 +832,12 @@ impl<'a> ModuleLoader<'a> {
         for item in &ast.items {
             if let ItemKind::Use { path, alias } = &item.kind {
                 let Some((target_path, sym_opt)) = self.resolve_use_path(canon_path, path) else {
+                    // The modules a folder has, by name.
+                    let near = |dir: &Path, name: &str| {
+                        let files = fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned());
+                        let names: Vec<String> = files.filter_map(|f| f.strip_suffix(".str").map(str::to_string)).collect();
+                        crate::sema::did_you_mean(name, names.iter().map(String::as_str))
+                    };
                     let why = match self.library_root(path) {
                         Some(None) => format!(
                             ": this toolchain's libraries were not found (set {} to the folder holding `std` and `kit`)",
@@ -841,9 +847,9 @@ impl<'a> ModuleLoader<'a> {
                             format!(": the library folder {} does not exist", locate::display(root))
                         }
                         Some(Some((root, _))) if path.len() == 2 => {
-                            let files: Vec<String> = fs::read_dir(root).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().trim_end_matches(".str").to_string()).collect();
-                            crate::sema::did_you_mean(&path[1], files.iter().map(String::as_str))
+                            near(root, &path[1])
                         }
+                        None if path.len() == 1 => canon_path.parent().map_or(String::new(), |dir| near(dir, &path[0])),
                         _ => String::new(),
                     };
                     return Err(Diagnostic::new(

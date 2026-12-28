@@ -29,6 +29,11 @@ impl Constant {
         Constant(bits.to_le_bytes().repeat(4))
     }
 
+    /// Which byte of a 16-byte register each comes from.
+    pub fn bytes(from: [u8; 16]) -> Constant {
+        Constant(from.to_vec())
+    }
+
     /// What it is, for a listing: the number as a float of its size, or its bits.
     pub fn shown(&self) -> String {
         match self.0[..] {

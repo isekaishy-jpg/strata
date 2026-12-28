@@ -1,5 +1,5 @@
 //! Numbers with an imaginary part, of `f32` or `f64`. A result that fits is not lost on the way to it, however
-//! large or small the parts are.
+//! large or small the parts are. Of a number with an infinite part some give a NaN.
 //!
 //! Where a function has many answers it gives the one with its angle nearest 0, and jumps along a line, its
 //! cut. Of `arg`, `ln`, `sqrt` and `pow` that is the real numbers below 0, which belong to the side above, or
@@ -59,6 +59,7 @@ up fn Complex.div[T](a: Complex[T], b: Complex[T]) -> Complex[T] {
     if size > 1e-20 && size < 1e20 && square > 1e-12 && square < 1e12 {
         return Complex[T] { re: (a.re * b.re + a.im * b.im) / square, im: (a.im * b.re - a.re * b.im) / square }
     }
+    if (math.is_inf(b.re) || math.is_inf(b.im)) && math.is_finite(size) { return Complex.real(0.0 as T) }
     // Else both are brought near 1 first, by powers of two, which rounds nothing; and back in one step, that may round.
     let (m, n) = (level(a), level(b))
     let (p, q) = (times2(a, m), times2(b, n))
@@ -125,15 +126,29 @@ up fn Complex.powi[T](a: Complex[T], n: i64) -> Complex[T] {
     return if n < 0 { Complex.real(1.0 as T).div(out) } else { out }
 }
 
+// The hyperbolic sine and cosine of a number so far from 0 that they are one, each times what it is to be: by
+// halves, as `exp`.
+fn far[T](x: T, for_sinh: T, for_cosh: T) -> Complex[T] {
+    let half = math.exp(math.abs(x) * 0.5)
+    let grown = fn(half: T, by: T) -> T { return if by == 0.0 { by } else { half * by * 0.5 * half } }
+    return Complex[T] { re: grown(half, math.copysign(for_sinh, for_sinh * x)), im: grown(half, for_cosh) }
+}
 /// The hyperbolic sine.
 up fn Complex.sinh[T](a: Complex[T]) -> Complex[T] {
     let (s, c) = math.sin_cos(a.im)
-    return Complex[T] { re: math.sinh(a.re) * c, im: math.cosh(a.re) * s }
+    let grown = math.cosh(a.re)
+    if math.is_inf(grown) { return far(a.re, c, s) }
+    return Complex[T] { re: math.sinh(a.re) * c, im: grown * s }
 }
 /// The hyperbolic cosine.
 up fn Complex.cosh[T](a: Complex[T]) -> Complex[T] {
     let (s, c) = math.sin_cos(a.im)
-    return Complex[T] { re: math.cosh(a.re) * c, im: math.sinh(a.re) * s }
+    let grown = math.cosh(a.re)
+    if math.is_inf(grown) {
+        let r = far(a.re, s, c)
+        return Complex[T] { re: r.im, im: r.re }
+    }
+    return Complex[T] { re: grown * c, im: math.sinh(a.re) * s }
 }
 /// The hyperbolic tangent.
 up fn Complex.tanh[T](a: Complex[T]) -> Complex[T] {
@@ -160,15 +175,23 @@ up fn Complex.cos[T](a: Complex[T]) -> Complex[T] { return a.mul_i().cosh() }
 /// The tangent.
 up fn Complex.tan[T](a: Complex[T]) -> Complex[T] { return back(a.mul_i().tanh()) }
 
+// asinh(a b + c d), also where that sum is too large for a float: by a quarter of it then, as far from 0 four times as
+// much is ln 4 more.
+fn asinh_of[T](a: T, b: T, c: T, d: T) -> T {
+    let sum = a * b + c * d
+    if !math.is_inf(sum) { return math.asinh(sum) }
+    let less = a * 0.25 * b + c * 0.25 * d
+    return math.asinh(less) + math.copysign(math.LN2 as T * 2.0, less)
+}
 /// Within a few ulps of its size (Kahan's way, by the roots of `1 - a` and `1 + a`).
 up fn Complex.asin[T](a: Complex[T]) -> Complex[T] {
     let (p, q) = (Complex[T] { re: 1.0 - a.re, im: -a.im }.sqrt(), Complex[T] { re: 1.0 + a.re, im: a.im }.sqrt())
-    return Complex[T] { re: math.atan2(a.re, p.re * q.re - p.im * q.im), im: math.asinh(p.re * q.im - p.im * q.re) }
+    return Complex[T] { re: math.atan2(a.re, p.re * q.re - p.im * q.im), im: asinh_of(p.re, q.im, -p.im, q.re) }
 }
 /// The angle whose cosine is `a`, its real part from 0 to pi.
 up fn Complex.acos[T](a: Complex[T]) -> Complex[T] {
     let (p, q) = (Complex[T] { re: 1.0 - a.re, im: -a.im }.sqrt(), Complex[T] { re: 1.0 + a.re, im: a.im }.sqrt())
-    return Complex[T] { re: math.atan2(p.re, q.re) * 2.0, im: math.asinh(q.re * p.im - q.im * p.re) }
+    return Complex[T] { re: math.atan2(p.re, q.re) * 2.0, im: asinh_of(q.re, p.im, -q.im, p.re) }
 }
 /// What `a` is the hyperbolic tangent of.
 up fn Complex.atanh[T](a: Complex[T]) -> Complex[T] {
@@ -179,7 +202,9 @@ up fn Complex.atanh[T](a: Complex[T]) -> Complex[T] {
         let one = Complex.real(1.0 as T).div(a)
         return Complex[T] { re: one.re, im: math.copysign(math.PI as T * 0.5, a.im) + one.im }
     }
-    let re = math.log1p(4.0 * math.abs(a.re) / (if a.re >= 0.0 { near } else { far }).norm2()) * 0.25
+    let to = if a.re >= 0.0 { near } else { far }
+    // So close to 1 or -1 that the square of how close may be too small for a float: the logarithm of 2 over it.
+    let re = if to.norm2() < 1e-30 { (math.LN2 as T - math.ln(to.abs())) * 0.5 } else { math.log1p(4.0 * math.abs(a.re) / to.norm2()) * 0.25 }
     return Complex[T] { re: math.copysign(re, a.re), im: math.atan2(2.0 * a.im, (1.0 - a.re) * (1.0 + a.re) - a.im * a.im) * 0.5 }
 }
 /// What `a` is the hyperbolic sine of.
@@ -189,7 +214,7 @@ up fn Complex.atan[T](a: Complex[T]) -> Complex[T] { return back(a.mul_i().atanh
 /// What `a` is the hyperbolic cosine of, its real part not below 0.
 up fn Complex.acosh[T](a: Complex[T]) -> Complex[T] {
     let (p, q) = (Complex[T] { re: a.re - 1.0, im: a.im }.sqrt(), Complex[T] { re: a.re + 1.0, im: a.im }.sqrt())
-    return Complex[T] { re: math.asinh(p.re * q.re + p.im * q.im), im: math.atan2(p.im, q.re) * 2.0 }
+    return Complex[T] { re: asinh_of(p.re, q.re, p.im, q.im), im: math.atan2(p.im, q.re) * 2.0 }
 }
 
 // ---------------------------------------------------------------------------
@@ -200,6 +225,7 @@ test use std.rand
 
 test fn near[T](a: Complex[T], b: Complex[T], by: T) -> bool { return a.sub(b).abs() <= by * math.max(b.abs(), 1.0) }
 test type C = Complex[f64]
+test type F = Complex[f32]
 
 test "each function undoes the other" {
     var r = rand.Rng.new(141)
@@ -251,4 +277,26 @@ test "dividing gives the same bits both ways" {
         let (c, d) = (Complex[f32] { re: a.re as f32, im: a.im as f32 }, Complex[f32] { re: b.re as f32, im: b.im as f32 })
         assert(times2(times2(c, 70).div(d), -70) == c.div(d))
     }
+}
+
+test fn nearly[T](a: Complex[T], re: T, im: T, by: T) -> bool {
+    let size = math.max(math.abs(re), math.abs(im))
+    return math.abs(a.re - re) <= size * by && math.abs(a.im - im) <= size * by
+}
+test "bug814 what fits is not lost on the way" {
+    let most = 1.7976931348623157e308
+    assert(nearly(C { re: most, im: most }.asin(), 0.7853981633974483, 710.8224336642239, 1e-15))
+    assert(nearly(C { re: most, im: -most }.acos(), 0.7853981633974483, 710.8224336642239, 1e-15))
+    assert(nearly(C { re: -most, im: most }.asinh(), -710.8224336642239, 0.7853981633974483, 1e-15))
+    assert(nearly(C { re: most, im: most }.acosh(), 710.8224336642239, 0.7853981633974483, 1e-15))
+    // Next to where it is infinite.
+    assert(nearly(C { re: 1.0, im: 1e-300 }.atanh(), 345.73433753938684, 0.7853981633974483, 1e-15))
+    assert(nearly(C { re: 1e-300, im: -1.0 }.atan(), 0.7853981633974483, -345.73433753938684, 1e-15))
+    assert(nearly(F { re: -1.0, im: 1e-30 }.atanh(), -34.88535, 0.7853982, 2e-7))
+    // e^720 / 2 does not fit, and times the sine of 1e-10 it does.
+    assert(math.abs(C { re: 720.0, im: 1e-10 }.sinh().im / 2.460350465131908e302 - 1.0) < 1e-14)
+    assert(math.abs(C { re: -720.0, im: 1e-10 }.cosh().im / -2.460350465131908e302 - 1.0) < 1e-14)
+    assert(math.abs(F { re: 100.0, im: 1e-10 }.sinh().im / 1.3440586e33 - 1.0) < 3e-7)
+    assert(C { re: -720.0, im: 0.0 }.sinh() == C { re: -math.INF, im: 0.0 })
+    assert(Complex.real(math.INF).atan().re == math.PI * 0.5 && Complex.real(2.0).div(Complex.real(math.INF)).re == 0.0)
 }

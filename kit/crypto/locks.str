@@ -1,46 +1,93 @@
 //! What it takes to open and make archives with a password: SHA-1, SHA-256 and AES in one thing, as `kit.compress` asks for it.
 //!
 //!     var tools = locks.Tools { }
+//!     defer tools.wipe()
 //!     archive.lock = format.Lock { password: "...", with: &tools }
+//!
+//! A program that calls this asks for the processor's AES: without it, it does not start and says so.
 
 use std.mem
-use kit.crypto.aes
-use kit.crypto.sha1
+use kit.crypto.raw.aes
+use kit.crypto.raw.sha1
 use std.sha2
 
-let NONE: aes.Aes = aes.Aes { forth: [0; 60], back: [0; 60], rounds: 0 }
 /// One sum and one key at a time, so it is for one archive at a time.
-up type Tools = { short: bool = false, one: sha1.Sha1 = sha1.Sha1.new(), two: sha2.Sha256 = sha2.Sha256.new(), aes: aes.Aes = NONE }
+up type Tools = {
+    short: bool = false,
+    one: sha1.Sha1 = sha1.Sha1.new(),
+    two: sha2.Sha256 = sha2.Sha256.new(),
+    aes: aes.Key = aes.Key {},
+    /// Its way back, once it was asked for.
+    back: ?aes.Back = null,
+}
 
 /// Begins a sum anew: SHA-1 if `short`, else SHA-256, which it is without this.
 up fn Tools.begin(t: *Tools, short: bool) {
     t.short = short
-    if short { t.one = sha1.Sha1.new() } else { t.two = sha2.Sha256.new() }
+    if short {
+        t.one = sha1.Sha1.new()
+    } else {
+        t.two = sha2.Sha256.new()
+    }
 }
-up fn Tools.update(t: *Tools, b: []u8) { if t.short { t.one.update(b) } else { t.two.update(b) } }
+
+up fn Tools.update(t: *Tools, b: []u8) {
+    if t.short {
+        t.one.update(b)
+    } else {
+        t.two.update(b)
+    }
+}
+
 /// Puts the 20 or 32 bytes of the sum to the front of `out`, and begins another of the same kind.
 up fn Tools.finish(t: *Tools, out: []u8) {
     if t.short {
         let d = t.one.finish()
-        mem.copy_bytes(out[0..20].ptr, ^d.bytes[0], 20)
+        mem.copy_bytes(out[0..20].ptr, ^d[0], 20)
     } else {
         let d = t.two.finish()
         mem.copy_bytes(out[0..32].ptr, ^d[0], 32)
     }
     t.begin(t.short)
 }
+
 /// The key for what follows, of 16, 24 or 32 bytes.
-up fn Tools.key(t: *Tools, key: []u8) { t.aes = aes.Aes.new(key) }
+up fn Tools.key(t: *Tools, key: []u8) {
+    t.aes = aes.Key.new(key)
+    t.back = null
+}
+
 /// Each 16 bytes for itself.
-up fn Tools.encrypt(t: *Tools, blocks: []u8) { t.aes.encrypt(blocks) }
-up fn Tools.decrypt(t: *Tools, blocks: []u8) { t.aes.decrypt(blocks) }
+up fn Tools.encrypt(t: *Tools, blocks: []u8) {
+    t.aes.blocks(blocks)
+}
+
+up fn Tools.decrypt(t: *Tools, blocks: []u8) {
+    if t.back == null {
+        t.back = t.aes.back()
+    }
+    match t.back {
+        null => unreachable()
+        &b => b.blocks(blocks)
+    }
+}
+
+/// Puts zeros where the last key was. The password itself is its owner's to wipe.
+up fn Tools.wipe(t: *Tools) {
+    t.aes.wipe()
+    match t.back {
+        null => {
+        }
+        &b => b.wipe()
+    }
+}
 
 // =================================================================================
 // Tests
 // =================================================================================
 
 test "both sums, one after the other" {
-    var t = Tools { }
+    var t = Tools {}
     var out: [32]u8 = [0; 32]
     t.update("abc")
     t.finish(out[..])
@@ -51,5 +98,20 @@ test "both sums, one after the other" {
         t.update("c")
         t.finish(out[..])
         assert(out[0] == 0xa9 && out[19] == 0x9d && out[31] == 0xad)
+    }
+}
+
+test "a key there and back, and another" {
+    var t = Tools {}
+    var d: [48]u8 = [5; 48]
+    loop k in 1..4 {
+        let key = [k as u8; 32]
+        t.key(key[0..8 + 8 * k])
+        t.encrypt(d[..])
+        assert(d[0] != 5 || d[1] != 5)
+        t.decrypt(d[..])
+        loop x in d[..] {
+            assert(x == 5)
+        }
     }
 }

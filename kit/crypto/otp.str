@@ -1,0 +1,451 @@
+//! Codes of six digits that change every half minute, as an authenticator app shows them: a second thing to log in with. TOTP (RFC 6238), and HOTP (RFC 4226), which counts.
+//!
+//!     var key = otp.Key.new()                                                      // keep it beside the user
+//!     let a = otp.Address { key, issuer: "Example", account: "weaver@example.com" }
+//!     let address = a.text(alloc)                                                   // shown as a QR code, which the app takes
+//!
+//!     let step = key.check(typed, 0, user.last_step)
+//!     if step == null { ... } else { user.last_step = step }                        // the same code is not right again
+//!
+//! **What is promised.** A code is right half a minute before and after its own, for clocks differ, and never twice, if what `check` gives back is kept and given to it the next time.
+//! Time tells nothing of the code. **What is not:** six digits are guessed after a million tries, so whoever asks counts them: after a few wrong ones, wait. The secret has to be kept as it
+//! is, not hashed, so seal it (`kit.crypto.seal`).
+//!
+//! As the apps want it, a key is SHA-1, six digits and 30 seconds; what is wrong with SHA-1 does no harm here. Others are read and made too.
+//!
+//! i5-9600K: 1.8 us to check a code.
+
+use std.date
+use std.fmt
+use std.hmac
+use std.mem
+use std.num
+use std.rand
+use std.str
+use std.url
+use kit.crypto.raw.sha1
+use kit.crypto.raw.wipe
+
+up type OtpErr =
+    /// It is no such address or secret, or a part of it cannot be right.
+    | Malformed
+    /// A kind of sum or a number of digits that is not known here.
+    | Unsupported
+
+/// What an app and a site have in common.
+up type Key = {
+    /// The first `len` bytes are the secret.
+    secret: [64]u8 = [0; 64],
+    len: i64 = 0,
+    /// 6 to 8.
+    digits: i64 = 6,
+    /// How many seconds a code lasts.
+    period: i64 = 30,
+    /// Whether it is SHA-256 in place of SHA-1. Several apps do not look, and show codes that are wrong.
+    sha256: bool = false,
+}
+
+/// From its secret, 64 bytes at the most.
+up fn Key.of(secret: []u8) -> Key {
+    if secret.len < 1 || secret.len > 64 {
+        panic("otp: a secret is 1 to 64 bytes")
+    }
+    var k = Key { len: secret.len }
+    mem.copy_bytes(^k.secret[0], secret.ptr, secret.len)
+    return k
+}
+
+/// A new one of 20 bytes, which nobody can guess.
+up fn Key.new() -> Key {
+    var k = Key { len: 20 }
+    rand.fill_secure(k.secret[0..20])
+    return k
+}
+
+up fn Key.wipe(k: *Key) {
+    wipe.bytes(k.secret[..])
+}
+
+/// From the letters and digits people type into an app (base32), large or small, with spaces or without.
+up fn Key.read(text: str) -> Key ! OtpErr {
+    var k = Key {}
+    var held: u32 = 0
+    var bits = 0
+    var wrong: u32 = 0
+    loop c in text {
+        if c == ' ' || c == '-' || c == '=' {
+            continue
+        }
+        let x = c as u32
+        // A to Z are 0 to 25, 2 to 7 are 26 to 31.
+        let letter = (x | 32) -% 'a'
+        let digit = x -% '2'
+        let is_letter = (letter | (25 -% letter)) >> 31 ^ 1
+        let is_digit = (digit | (5 -% digit)) >> 31 ^ 1
+        wrong |= 1 -% (is_letter | is_digit)
+        held = held << 5 | (letter *% is_letter +% (digit +% 26) *% is_digit) & 31
+        bits += 5
+        if bits >= 8 {
+            if k.len == 64 {
+                return err(OtpErr.Unsupported)
+            }
+            bits -= 8
+            k.secret[k.len] = (held >> bits as u32) as u8
+            k.len += 1
+        }
+    }
+    return if wrong != 0 || k.len == 0 { err(OtpErr.Malformed) } else { ok(k) }
+}
+
+/// The secret as people type it into an app, in memory of `alloc`: 32 letters and digits of a new key.
+up fn Key.text(k: *Key, alloc: mem.Allocator) -> str {
+    let n = (k.len * 8 + 4) / 5
+    let out = mem.alloc_bytes(alloc, n)[0..n]
+    loop i in 0..n {
+        let at = i * 5 / 8
+        let two = k.secret[at] as u32 << 8 | (if at + 1 < k.len { k.secret[at + 1] as u32 } else { 0 })
+        let v = two >> (11 - i * 5 % 8) as u32 & 31
+        // From 26 on it goes on with 2.
+        out[i] = ('A' as u32 +% v -% 41 *% ((25 -% v) >> 31)) as u8
+    }
+    return out as str
+}
+
+// The highest byte first.
+fn bits_of(step: i64) -> [8]u8 {
+    var b: [8]u8 = [0; 8]
+    loop i in 0..8 {
+        b[i] = (step as u64 >> (56 - 8 * i) as u64) as u8
+    }
+    return b
+}
+
+// The code of a step, as a number.
+fn Key.number(k: *Key, step: i64) -> u32 {
+    let message = bits_of(step)
+    let secret = k.secret[0..k.len]
+    var mac: [32]u8 = [0; 32]
+    var last = 19
+    if k.sha256 {
+        mac = hmac.sha256(secret, message[..])
+        last = 31
+    } else {
+        (^mac[0] as *[20]u8).* = sha1.hmac(secret, message[..])
+    }
+    // Four bytes from where the last one says. All are looked at, so that the place tells nothing.
+    let from = mac[last] as u32 & 15
+    var v: u32 = 0
+    loop i in 0..16 {
+        let four = mac[i] as u32 << 24 | mac[i + 1] as u32 << 16 | mac[i + 2] as u32 << 8 | mac[i + 3] as u32
+        v |= four & (0 as u32 -% ((i as u32 ^ from) -% 1 >> 31))
+    }
+    v &= 0x7fff_ffff
+    // Each by a number that is known, which is no division.
+    return if k.digits == 6 { v % 1_000_000 } else if k.digits == 7 { v % 10_000_000 } else if k.digits == 8 { v % 100_000_000 } else { panic("otp: a code has 6 to 8 digits") }
+}
+
+/// Which step it is `now`, in seconds since 1970; 0 is this computer's clock.
+up fn Key.step(k: *Key, now: i64) -> i64 {
+    return (if now != 0 { now } else { date.now_utc().to_unix_secs() }) / k.period
+}
+
+/// The code of a step, as an app shows it, in memory of `alloc`: `key.code(key.step(0), alloc)`. Of a key that counts, `step` is the count.
+up fn Key.code(k: *Key, step: i64, alloc: mem.Allocator) -> str {
+    var v = k.number(step)
+    let out = mem.alloc_bytes(alloc, k.digits)[0..k.digits]
+    loop i in 1..k.digits + 1 {
+        out[k.digits - i] = '0' + (v % 10) as u8
+        v /= 10
+    }
+    return out as str
+}
+
+/// For a key that counts: which of the `ahead` codes from `next` on this is, or null. The one after is `next` the next time. `ahead` is how often somebody may have pressed the button for
+/// nothing: 10, say.
+up fn Key.check_count(k: *Key, typed: str, next: i64, ahead: i64) -> ?i64 {
+    var v: u32 = 0
+    var n = 0
+    loop c in typed {
+        if c == ' ' {
+            continue
+        }
+        if c < '0' || c > '9' || n == k.digits {
+            return null
+        }
+        v = v * 10 + (c - '0') as u32
+        n += 1
+    }
+    if n != k.digits {
+        return null
+    }
+    var found = -1
+    loop i in 0..ahead {
+        if k.number(next + i) == v {
+            found = next + i
+        }
+    }
+    return if found < 0 { null } else { found }
+}
+
+/// Whether `typed` is the code of this step, the one before or the one after, and of none up to `last`: then its step, to be kept, and given as `last` the next time. 0 is for a
+/// key that was never used. Spaces do no harm.
+up fn Key.check(k: *Key, typed: str, now: i64, last: i64) -> ?i64 {
+    let step = k.step(now)
+    let from = if last >= step - 1 { last + 1 } else { step - 1 }
+    return k.check_count(typed, from, step + 2 - from)
+}
+
+/// What an `otpauth://` address says, which apps and sites give each other as a QR code.
+up type Address = {
+    key: Key,
+    /// Who asks for the code. It has no `:`.
+    issuer: str,
+    /// Whose it is.
+    account: str,
+    /// Which code is next, of a key that counts; null for one that goes by the time.
+    count: ?i64 = null,
+}
+
+/// In memory of `alloc`. Whoever sees it has the key.
+up fn Address.text(a: *Address, alloc: mem.Allocator) -> str {
+    if str.contains(a.issuer, ":") {
+        panic("otp: an issuer has no colon")
+    }
+    var room = mem.Arena.pages(4096)
+    defer room.destroy()
+    let issuer = url.encode(a.issuer, &room)
+    let who = if issuer.len > 0 { fmt.format(&room, "{}:", issuer) } else { "" }
+    let again = if issuer.len > 0 { fmt.format(&room, "&issuer={}", issuer) } else { "" }
+    // Only what is not as usual, for some apps stumble over it.
+    let sum = if a.key.sha256 { "&algorithm=SHA256" } else { "" }
+    let digits = if a.key.digits != 6 { fmt.format(&room, "&digits={}", a.key.digits) } else { "" }
+    let count = a.count
+    let last = if count != null { fmt.format(&room, "&counter={}", count) } else if a.key.period != 30 { fmt.format(
+        &room,
+        "&period={}",
+        a.key.period,
+    ) } else { "" }
+    let kind = if count == null { "totp" } else { "hotp" }
+    return fmt.format(
+        alloc,
+        "otpauth://{}/{}{}?secret={}{}{}{}{}",
+        kind,
+        who,
+        url.encode(a.account, &room),
+        a.key.text(&room),
+        again,
+        sum,
+        digits,
+        last,
+    )
+}
+
+/// What such an address says; the issuer and the account in memory of `alloc`.
+up fn Address.read(text: str, alloc: mem.Allocator) -> Address ! OtpErr {
+    let all = url.parse(text) catch {
+        return err(OtpErr.Malformed)
+    }
+    if !str.eq_ignore_case(all.scheme, "otpauth") {
+        return err(OtpErr.Malformed)
+    }
+    let kind = all.host
+    let by_time = kind != null && str.eq_ignore_case(kind, "totp")
+    if !by_time && !(kind != null && str.eq_ignore_case(kind, "hotp")) {
+        return err(OtpErr.Malformed)
+    }
+    // Before the first colon, written out or not, is who asks.
+    let label = url.decode(if all.path.len > 0 { all.path[1..] } else { "" }, alloc)
+    let colon = str.index_of(label, ":")
+    var a = Address { key: Key {}, issuer: "", account: str.trim(label) }
+    if colon != null {
+        a.issuer = str.trim(label[0..colon])
+        a.account = str.trim(label[colon + 1..])
+    }
+    var (digits, period, count) = (6, 30, -1)
+    loop p in url.pairs(all.query) {
+        if p.key == "secret" {
+            a.key = try Key.read(p.value)
+        } else if p.key == "issuer" {
+            a.issuer = url.decode_query(p.value, alloc)
+        } else if p.key == "algorithm" {
+            let sha256 = str.eq_ignore_case(p.value, "SHA256")
+            if !sha256 && !str.eq_ignore_case(p.value, "SHA1") {
+                return err(OtpErr.Unsupported)
+            }
+            a.key.sha256 = sha256
+        } else if p.key == "digits" {
+            digits = num.parse_int[i64](p.value) catch {
+                return err(OtpErr.Malformed)
+            }
+        } else if p.key == "period" {
+            period = num.parse_int[i64](p.value) catch {
+                return err(OtpErr.Malformed)
+            }
+        } else if p.key == "counter" {
+            count = num.parse_int[i64](p.value) catch {
+                return err(OtpErr.Malformed)
+            }
+        }
+    }
+    if a.key.len == 0 || period < 1 || (!by_time && count < 0) {
+        return err(OtpErr.Malformed)
+    }
+    if digits < 6 || digits > 8 {
+        return err(OtpErr.Unsupported)
+    }
+    a.key.digits = digits
+    a.key.period = period
+    if !by_time {
+        a.count = count
+    }
+    return ok(a)
+}
+
+test use kit.crypto.steady
+
+// -1 for none.
+test fn got(x: ?i64) -> i64 {
+    return if x == null { -1 } else { x }
+}
+
+test "RFC 4226's first ten, and RFC 6238's of both sums" {
+    var arena = mem.Arena.pages(4096)
+    defer arena.destroy()
+    var k = Key.of("12345678901234567890")
+    loop i, want in [
+        "755224", "287082", "359152", "969429", "338314", "254676", "287922", "162583", "399871",
+        "520489",
+    ][..] {
+        assert(k.code(i, &arena) == want)
+        assert(got(k.check_count(want, 0, 10)) == i)
+    }
+    k.digits = 8
+    var two = Key.of("12345678901234567890123456789012")
+    two.digits = 8
+    two.sha256 = true
+    let at = [59, 1111111109, 1111111111, 1234567890, 2000000000, 20000000000]
+    loop i, want in ["94287082", "07081804", "14050471", "89005924", "69279037", "65353130"][..] {
+        assert(k.code(k.step(at[i]), &arena) == want)
+    }
+    loop i, want in ["46119246", "68084774", "67062674", "91819424", "90698825", "77737706"][..] {
+        assert(two.code(two.step(at[i]), &arena) == want)
+    }
+}
+
+test "right a step before and after, and never twice" {
+    var arena = mem.Arena.pages(4096)
+    defer arena.destroy()
+    var k = Key.new()
+    // Until one whose neighbours have other codes, as nearly all have.
+    loop k.code(999, &arena) == k.code(1000, &arena) || k.code(1000, &arena) == k.code(1001, &arena) || k.code(999, &arena) == k.code(1001, &arena) {
+        k = Key.new()
+    }
+    let code = k.code(1000, &arena)
+    loop i in 0..3 {
+        assert(got(k.check(code, (999 + i) * 30, 0)) == 1000)
+    }
+    assert(got(k.check(code, 998 * 30 + 29, 0)) != 1000 && got(k.check(code, 1002 * 30, 0)) != 1000)
+    assert(got(k.check(code, 1000 * 30, 1000)) == -1 && got(k.check(code, 1000 * 30, 2000)) == -1 && got(k.check(code, 1000 * 30, 999)) == 1000)
+    assert(got(k.check(k.code(1001, &arena), 1000 * 30, 1000)) == 1001)
+    assert(got(k.check(str.join([code[0..3], " ", code[3..], " "][..], "", &arena), 30000, 0)) == 1000)
+    loop bad in ["", code[0..5], str.join([code, "0"][..], "", &arena), "12345a", "-12345"][..] {
+        assert(got(k.check(bad, 30000, 0)) == -1)
+    }
+    // By this computer's clock.
+    assert(got(k.check(k.code(k.step(0), &arena), 0, 0)) != -1)
+}
+
+test "a secret as letters, there and back, of every length" {
+    let k = Key.of("Hello!\xde\xad\xbe\xef")
+    var arena = mem.Arena.pages(4096)
+    defer arena.destroy()
+    assert((&k as *Key).text(&arena) == "JBSWY3DPEHPK3PXP")
+    var from: [64]u8 = [0; 64]
+    loop i in 0..64 {
+        from[i] = (i * 83 + 7) as u8
+    }
+    loop n in 1..65 {
+        var k = Key.of(from[0..n])
+        var back = try Key.read(k.text(&arena))
+        assert(back.len == n && back.secret == k.secret)
+    }
+    var a = try Key.read("jbsw y3dp-ehpk 3pxp====")
+    assert(a.len == 10 && a.secret == k.secret)
+    loop bad in [
+        "", "A", "JBSW1", "JBSW8", "JBSW0", "JB@W", "JB[W", "JB`W", "JB{W", "J\x01\xc1\xffW",
+    ][..] {
+        let _ = Key.read(bad) catch |e| {
+            assert(e == OtpErr.Malformed)
+            continue
+        }
+        assert(false)
+    }
+}
+
+test "addresses, ours and others'" {
+    var arena = mem.Arena.pages(4096)
+    defer arena.destroy()
+    // The example of who made up this form.
+    var a = try Address.read(
+        "otpauth://totp/Example:alice@google.com?secret=JBSWY3DPEHPK3PXP&issuer=Example",
+        &arena,
+    )
+    assert(a.issuer == "Example" && a.account == "alice@google.com" && a.key.len == 10 && a.count == null)
+    assert(a.text(&arena) == "otpauth://totp/Example:alice%40google.com?secret=JBSWY3DPEHPK3PXP&issuer=Example")
+    var b = try Address.read(
+        "otpauth://totp/ACME%20Co%3A%20john?secret=HXDMVJECJJWSRB3HWIZR4IFUGFTMXBOZ&issuer=ACME%20Co&algorithm=SHA1&digits=6&period=30&image=x",
+        &arena,
+    )
+    assert(b.issuer == "ACME Co" && b.account == "john" && b.key.len == 20 && !b.key.sha256)
+    // All that is not as usual, and one that counts.
+    var c = Address { key: Key.of("12345678901234567890"), issuer: "", account: "a:b", count: 7 }
+    c.key.digits = 8
+    c.key.sha256 = true
+    let text = c.text(&arena)
+    assert(text == "otpauth://hotp/a%3Ab?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&algorithm=SHA256&digits=8&counter=7")
+    let d = try Address.read(text, &arena)
+    assert(got(d.count) == 7 && d.key.digits == 8 && d.key.sha256 && d.key.secret == c.key.secret)
+    c.count = null
+    c.key.period = 60
+    let e = try Address.read(c.text(&arena), &arena)
+    assert(e.key.period == 60 && e.count == null)
+}
+
+test fn why(text: str) -> ?OtpErr {
+    var arena = mem.Arena.pages(4096)
+    defer arena.destroy()
+    let _ = Address.read(text, &arena) catch |e| {
+        return e
+    }
+    return null
+}
+
+test "addresses that are none, or ask for what is not here" {
+    loop bad in [
+        "", "https://totp/a?secret=AAAA", "otpauth://time/a?secret=AAAA", "otpauth://totp/a",
+        "otpauth://totp/a?secret=", "otpauth://totp/a?secret=1", "otpauth://hotp/a?secret=AAAA",
+        "otpauth://totp/a?secret=AAAA&period=0", "otpauth://totp/a?secret=AAAA&digits=x",
+    ][..] {
+        let e = why(bad)
+        assert(e != null && e == OtpErr.Malformed)
+    }
+    loop bad in [
+        "otpauth://totp/a?secret=AAAA&algorithm=SHA512", "otpauth://totp/a?secret=AAAA&digits=9",
+        "otpauth://totp/a?secret=AAAA&digits=5",
+    ][..] {
+        let e = why(bad)
+        assert(e != null && e == OtpErr.Unsupported)
+    }
+}
+
+test fn there(secret: *[20]u8) {
+    var k = Key.of(secret[..])
+    let _ = k.number(5)
+    k.sha256 = true
+    let _ = k.number(5)
+}
+
+test "nothing is told of the secret or the code" {
+    let keys = steady.some[20]()
+    assert(steady.same(there, keys[..]))
+}

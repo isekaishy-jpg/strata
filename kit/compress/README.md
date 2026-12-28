@@ -1,6 +1,6 @@
 # `kit.compress`: making data smaller, and opening what others packed
 
-Reference for Strata `v1.10.5`: what the kit holds and what it expects of its caller. For signatures, settings and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/compress/zstd.str`). Each opens with what it is for and how it is called.
+Reference for Strata `v1.11.0`: what the kit holds and what it expects of its caller. For signatures, settings and edge cases, read the modules in [this folder](.), or run `strata doc` on one (`strata doc kit/compress/zstd.str`). Each opens with what it is for and how it is called.
 
 Twenty-one formats for bytes, ten kinds of archives, packers that know the shape of records, numbers and texts, patches between versions, and every part that these are made of for whoever builds a format of their own. All of it is written in Strata and needs no library and no other kit. Some modules come with a notice that a program which uses them has to bring along: [LICENCES.txt](LICENCES.txt).
 
@@ -145,7 +145,7 @@ Refused before anything is written, as `format.Err.Unsafe`; `files.unsafe_one` s
 
 A link becomes a copy of what it points at, if that is in the archive; otherwise it is refused. `files.How` says what becomes of links and of files that are there already.
 
-**A password**: `lock: format.Lock { password, with: &tools }`, in `files.Reading` and `files.How` to read, in `zip.Writer` and `seven.Writer` to write, where `tools` is a `kit.crypto.locks.Tools`. The old cipher of `zip`, which is broken in minutes, is read and never written.
+**A password**: `lock: format.Lock { password, with: &tools }`, in `files.Reading` and `files.How` to read, in `zip.Writer` and `seven.Writer` to write, where `tools` is a `kit.crypto.locks.Tools`. A program with that asks for a processor with AES, and says so where there is none. The old cipher of `zip`, which is broken in minutes, is read and never written.
 
 ## Modules
 

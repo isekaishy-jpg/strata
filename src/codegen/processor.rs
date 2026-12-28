@@ -32,8 +32,24 @@ pub const EXIT_CODE: i64 = 216;
 const LZCNT: u32 = 1 << 6;
 const NOT_KEPT: u32 = 1 << 2;
 
+// What a program asks for only where it has an instruction of it: leaf 1's, where they are.
+const AES: u32 = 1 << 25;
+const PCLMULQDQ: u32 = 1 << 1;
+
+/// The bits of what `ir` uses past the set.
+pub(super) fn more_than_the_set(ir: &crate::ir::IrProgram) -> u32 {
+    use crate::ir::{Instr, MathOp};
+    ir.functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.instrs).fold(0, |all, i| match i {
+        Instr::Math { op: MathOp::Aes { .. } | MathOp::AesKey, .. } | Instr::WideMath { op: MathOp::Aes { .. } | MathOp::AesKey, .. } => all | AES,
+        Instr::Math { op: MathOp::NoCarry(_), .. } | Instr::WideMath { op: MathOp::NoCarry(_), .. } => all | PCLMULQDQ,
+        _ => all,
+    })
+}
+
 /// Each thing that may be missing, as it is named, at most 24 bytes with what follows it.
-const NAMES: [(u32, &str); 15] = [
+const NAMES: [(u32, &str); 17] = [
+    (AES, "AES, "),
+    (PCLMULQDQ, "PCLMULQDQ, "),
     (1, "SSE3, "),
     (1 << 9, "SSSE3, "),
     (1 << 13, "CMPXCHG16B, "),
@@ -51,11 +67,14 @@ const NAMES: [(u32, &str); 15] = [
     (1 << 22, "MOVBE, "),
 ];
 
-const HEAD: &str = "\nerror: this program needs a processor with the x86-64-v3 instructions (Intel Core since 2013, AMD Ryzen) and a system that keeps their registers. Missing here: ";
+// What the program needs beside the set stands between the two.
+const HEAD: &str = "\nerror: this program needs a processor with the x86-64-v3 instructions (Intel Core since 2013, AMD Ryzen)";
+const BOTH: &str = ", AES and PCLMULQDQ,";
+const TAIL: &str = " and a system that keeps their registers. Missing here: ";
 
 /// Ask the processor, leaving what is missing in R10 and the flags set by it: zero for nothing.
 /// Changes RAX, RCX, RDX and R11; RBX, which `cpuid` writes, is kept in R9 meanwhile.
-pub(super) fn ask(asm: &mut Asm) {
+pub(super) fn ask(asm: &mut Asm, more: u32) {
     asm.mov_rr(Reg::R9, Reg::Rbx);
     let leaf = |asm: &mut Asm, n: i64| {
         asm.mov_ri64(Reg::Rax, n);
@@ -74,12 +93,12 @@ pub(super) fn ask(asm: &mut Asm) {
     };
     // A processor too old to be asked has none of it.
     leaf(asm, 0);
-    asm.mov_ri64(Reg::R10, (set::LEAF_1_ECX | set::LEAF_7_EBX | LZCNT) as i64);
+    asm.mov_ri64(Reg::R10, (set::LEAF_1_ECX | more | set::LEAF_7_EBX | LZCNT) as i64);
     asm.cmp_ri32(Reg::Rax, set::TOP_LEAF as i32);
     let too_old = asm.jcc_rel32(Cond::B);
     asm.mov_ri64(Reg::R10, 0);
     leaf(asm, 1);
-    lacking(asm, Reg::Rcx, set::LEAF_1_ECX, 0);
+    lacking(asm, Reg::Rcx, set::LEAF_1_ECX | more, 0);
     // `xgetbv` is there only with OSXSAVE: the system's word that it uses it.
     asm.mov_ri64(Reg::R11, 1 << 27);
     asm.and_rr(Reg::R11, Reg::R10);
@@ -119,12 +138,14 @@ pub(super) struct Refusal {
     /// A windowed program has no console to write to: it shows a message too.
     message_box: Option<ExternId>,
     head: StringId,
+    head_len: usize,
     names: StringId,
+    count: i64,
     title: StringId,
 }
 
 impl Refusal {
-    pub(super) fn new(windowed: bool, externs: &mut Vec<IrExtern>, strings: &mut Vec<Vec<u8>>) -> Self {
+    pub(super) fn new(more: u32, windowed: bool, externs: &mut Vec<IrExtern>, strings: &mut Vec<Vec<u8>>) -> Self {
         let mut import = |dll: &str, name: &str| -> ExternId {
             if let Some(e) = externs.iter().find(|e| e.dll.eq_ignore_ascii_case(dll) && e.name == name) {
                 return e.id;
@@ -142,19 +163,30 @@ impl Refusal {
         };
         // Each name with the bits it is for and its length before it: 4, 4 and 24 bytes.
         let mut names = Vec::new();
-        for (bits, name) in NAMES {
+        let asked = NAMES.iter().filter(|n| n.0 & (AES | PCLMULQDQ) == 0 || n.0 & more != 0);
+        let count = asked.clone().count() as i64;
+        for (bits, name) in asked {
             names.extend(bits.to_le_bytes());
             names.extend((name.len() as u32).to_le_bytes());
             names.extend(name.bytes());
             names.resize(names.len().next_multiple_of(ENTRY as usize), 0);
         }
+        let beside = match (more & AES != 0, more & PCLMULQDQ != 0) {
+            (false, false) => "",
+            (true, false) => ", AES,",
+            (false, true) => ", PCLMULQDQ,",
+            (true, true) => BOTH,
+        };
+        let head = format!("{HEAD}{beside}{TAIL}").into_bytes();
         Self {
             std_handle,
             write_file,
             exit_process,
             message_box,
-            head: text(HEAD.as_bytes().to_vec()),
+            head_len: head.len(),
+            head: text(head),
             names: text(names),
+            count,
             title: text(b"This program cannot run on this processor\0".to_vec()),
         }
     }
@@ -165,8 +197,8 @@ impl Refusal {
         // 32 bytes for callees, WriteFile's fifth argument at 32 and its count at 40, then the
         // line. With the return address the frame keeps RSP 16-byte aligned.
         const LINE: i32 = 48;
-        const FRAME: i32 = 696;
-        const { assert!(LINE as usize + HEAD.len() + NAMES.len() * ENTRY as usize <= FRAME as usize) };
+        const FRAME: i32 = 792;
+        const { assert!(LINE as usize + HEAD.len() + BOTH.len() + TAIL.len() + NAMES.len() * ENTRY as usize <= FRAME as usize) };
         asm.sub_ri32(Reg::Rsp, FRAME);
         let prolog = (asm.pos() - start) as u8;
         let address = |asm: &mut Asm, relocs: &mut Vec<Reloc>, to: Reg, id: StringId| {
@@ -186,7 +218,7 @@ impl Refusal {
         // R9 is where the next byte of the line goes.
         asm.lea_reg_disp(Reg::R9, Reg::Rsp, LINE);
         address(asm, relocs, Reg::R8, self.head);
-        asm.mov_ri64(Reg::Rcx, HEAD.len() as i64);
+        asm.mov_ri64(Reg::Rcx, self.head_len as i64);
         let top = asm.pos();
         asm.load_at(1, Reg::Rax, Mem::at(Reg::R8, 0));
         asm.store_at(1, Mem::at(Reg::R9, 0), Reg::Rax);
@@ -196,7 +228,7 @@ impl Refusal {
         // Each name whose bits are among the missing, all 24 bytes of it, the next one written
         // over what follows it.
         address(asm, relocs, Reg::R8, self.names);
-        asm.mov_ri64(Reg::Rcx, NAMES.len() as i64);
+        asm.mov_ri64(Reg::Rcx, self.count);
         let top = asm.pos();
         asm.load32_u(Reg::Rax, Mem::at(Reg::R8, 0));
         asm.and_rr(Reg::Rax, Reg::R10);

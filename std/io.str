@@ -9,6 +9,7 @@ use std.iter
 use std.mem
 use std.num
 use std.win32
+test use std.testing
 
 fn write_raw(handle_id: i32, ptr: ^u8, len: i64) {
     if len > 0 { console.write(win32.GetStdHandle(handle_id), ptr[0..len] as str) }
@@ -71,9 +72,21 @@ up type Writer = interface {
     fn write_some(self, b: []u8) -> i64
 }
 
-/// Write the bytes of `s`: how many `w` took.
+// The rest of `s`, of which `w` took the first `done` bytes, for as long as it takes some.
+fn write_rest(w: Writer, s: str, done: i64) -> i64 {
+    var (all, last) = (done, done)
+    loop last > 0 && all < s.len {
+        last = w.write_some(^s[all..])
+        if last > 0 { all += last }
+    }
+    return all
+}
+
+/// Write the bytes of `s`, asking again while `w` takes some of them: how many it took.
 up fn Writer.write_str(w: Writer, s: str) -> i64 {
-    return w.write_some(^s[..])
+    // Most often it takes them all, which is small enough to stand where it is called.
+    let n = w.write_some(^s[..])
+    return if n == s.len { n } else { write_rest(w, s, n) }
 }
 
 /// How a `Reader` fails: only that it did. The reader keeps why, for whoever wants to know.
@@ -129,14 +142,13 @@ up type Input = {
 
 up var stdin: Input = Input {}
 
-// One read from standard input into `p` (at most `n` bytes): how many, 0 at its end. What is typed at
-// a console is read as text.
-fn Input.read_raw(self: *Input, p: ^u8, n: i64) -> i64 {
+// One read from standard input into `p` (at most `n` bytes): how many, 0 at its end. `typed` is the mode of
+// the console it is, or null for a file or a pipe: what is typed is read as text.
+fn Input.read_raw(self: *Input, typed: ?u32, p: ^u8, n: i64) -> i64 {
     if self.done || n <= 0 {
         return 0
     }
     let h = win32.GetStdHandle(win32.STD_INPUT_HANDLE)
-    let typed = console.mode_of(h)
     var got: i64 = 0
     if typed != null {
         got = console.read(h, typed, p[0..n])
@@ -147,6 +159,10 @@ fn Input.read_raw(self: *Input, p: ^u8, n: i64) -> i64 {
     }
     if got == 0 { self.done = true }
     return got
+}
+
+fn typed_at() -> ?u32 {
+    return console.mode_of(win32.GetStdHandle(win32.STD_INPUT_HANDLE))
 }
 
 fn Input.held(self: *Input) -> ^u8 {
@@ -197,7 +213,7 @@ fn to_front[T](src: *T) -> i64 {
 // at its end.
 fn Input.fill(self: *Input) -> bool ! IoErr {
     let left = to_front(self)
-    let got = self.read_raw(^INPUT[left], INPUT_SIZE - left)
+    let got = self.read_raw(typed_at(), ^INPUT[left], INPUT_SIZE - left)
     self.end += got
     return ok(got > 0)
 }
@@ -238,17 +254,16 @@ up fn read(buf: []u8) -> i64 {
         return 0
     }
     let input = &stdin
-    // A character typed at a console may take more room than there is: it waits in the buffer.
-    if input.start == input.end && buf.len < 4 && console.mode_of(win32.GetStdHandle(win32.STD_INPUT_HANDLE)) != null {
+    if input.start == input.end {
+        // A line can be typed no longer than the room it is read into, so it is read into the buffer,
+        // however little is asked for (BUG 883).
+        if typed_at() == null { return input.read_raw(null, buf.ptr, buf.len) }
         let _ = input.fill() catch { false }
     }
-    if input.start < input.end {
-        let n = if input.end - input.start < buf.len { input.end - input.start } else { buf.len }
-        mem.copy_bytes(buf.ptr, ^INPUT[input.start], n)
-        input.start += n
-        return n
-    }
-    return input.read_raw(buf.ptr, buf.len)
+    let n = if input.end - input.start < buf.len { input.end - input.start } else { buf.len }
+    mem.copy_bytes(buf.ptr, ^INPUT[input.start], n)
+    input.start += n
+    return n
 }
 
 /// What there is of standard input, at most `buf.len` bytes; 0 at its end.
@@ -287,6 +302,7 @@ up fn read_exact(n: i64, arena: mem.Allocator) -> ?[]u8 {
     loop len < n {
         let got = read(mem.view(^buf[len], n - len))
         if got == 0 {
+            arena.free(buf, (n + 1) as u64, 8)
             return null
         }
         len += got
@@ -313,6 +329,7 @@ fn line_of[T](src: *T, arena: mem.Allocator) -> ?str ! IoErr {
     }
     var cap: i64 = 1
     var buf = mem.alloc_bytes(arena, 1)
+    errdefer arena.free(buf, cap as u64, 8)
     var len: i64 = 0
     loop {
         if src.start == src.end && !(try src.fill()) { break }
@@ -1017,6 +1034,15 @@ test "a reader that fails goes on failing" {
     assert(all && r.failed)
     let n = r.read_some(b[..]) catch { -1 }
     assert(n == -1)
+}
+
+test "bug877 a line that fails keeps no memory" {
+    loop most in 1..5 {
+        var from = Drip { left: ^("a line longer than what is asked for at a time")[..], most, fails: true }
+        var space = mem.unfilled[[4]u8]()
+        var r = BufferedReader.new(&from, space[..])
+        assert((r.read_line(&testing.alloc) catch { null }) == null && r.failed)
+    }
 }
 
 test "bytes, and one to the other" {

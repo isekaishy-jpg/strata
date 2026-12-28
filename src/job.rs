@@ -124,7 +124,9 @@ pub fn run(command: &mut Command) -> std::io::Result<ExitStatus> {
     let mut child = command.spawn()?;
     let job = Job::holding(&child);
     let ended = child.wait()?;
-    job.map(Job::let_go);
+    if let Some(job) = job {
+        job.let_go();
+    }
     Ok(ended)
 }
 
@@ -133,7 +135,9 @@ pub fn output(command: &mut Command) -> std::io::Result<Output> {
     let child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     let job = Job::holding(&child);
     let output = child.wait_with_output()?;
-    job.map(Job::let_go);
+    if let Some(job) = job {
+        job.let_go();
+    }
     Ok(output)
 }
 

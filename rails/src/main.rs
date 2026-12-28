@@ -472,7 +472,11 @@ fn run(request: Request) -> ExitCode {
     let project = match strata::project::Project::find(&start) {
         Ok(p) => p,
         Err(message) => {
-            eprintln!("{message}");
+            // Of a file in a folder that is not there, it is the file that was asked for.
+            match request.file.as_ref().map(|f| (f, std::fs::metadata(f))) {
+                Some((file, Err(e))) => eprintln!("{}: error: failed to open source file: {e}", file.display()),
+                _ => eprintln!("{message}"),
+            }
             return ExitCode::from(1);
         }
     };

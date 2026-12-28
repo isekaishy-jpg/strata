@@ -14,7 +14,8 @@
 //! | `*T` | what it points at |
 //! | `json.Value` | anything |
 //!
-//! Reading: a field that is not there keeps its default, or is null when it is a `?T`; one with neither is an error. A name
+//! Reading: a field that is not there keeps its default (one that can be known when
+//! compiling: not that of a `var`), or is null when it is a `?T`; one with neither is an error. A name
 //! the record does not have is passed over; of a name that comes twice the last counts. A number must fit its type, and one
 //! with a point or an exponent is no whole number. An error says what, where, and at which field. Nothing is read twice.
 //!
@@ -55,6 +56,8 @@ up type Why =
     | NoVariant
     /// The type holds what JSON has no form for: a function, an interface, a row, a union.
     | NotForJson
+    /// What it was written to did not take all of it, and keeps why.
+    | NotWritten
 
 /// An error, and where in the text it is: the byte it is at, and the field that was being read, if one was.
 up type JsonErr = {
@@ -132,9 +135,11 @@ fn Reader.pass(r: *Reader, c: u8) -> bool {
 }
 
 fn Reader.word(r: *Reader, w: str) -> bool {
-    if r.n - r.at < w.len || mem.view(^r.p[r.at], w.len) as str != w { return r.stray() }
-    r.at += w.len
-    return true
+    let there = if r.n - r.at < w.len { r.n - r.at } else { w.len }
+    if mem.view(^r.p[r.at], there) as str != w[..there] { return r.stray() }
+    r.at += there
+    // As much of it as there is may be right, and the rest still to come.
+    return if there == w.len { true } else { r.stray() }
 }
 
 let ONES: u64 = 0x0101010101010101
@@ -248,9 +253,13 @@ type Digits = {
     // Written without a point or an exponent.
     whole: bool,
     from: i64,
+    // There is none yet, but the text ends where a digit must follow.
+    cut: bool = false,
 }
 
 fn Reader.rest(r: *Reader, at: i64) -> str { return mem.view(^r.p[at], r.n - at) as str }
+
+fn Reader.no_number(r: *Reader, d: Digits) -> bool { return if d.cut { r.wrong(Why.Ended, r.n) } else { r.wrong(Why.BadNumber, d.from) } }
 
 // The number at `at`, as JSON writes one, and past it. `count` is 0 when there is none.
 fn Reader.digits(r: *Reader) -> Digits {
@@ -264,6 +273,7 @@ fn Reader.digits(r: *Reader) -> Digits {
     r.at = i
     // None, or a 0 before others.
     if count == 0 || p[first] == '0' && count > 1 {
+        d.cut = first >= n
         d.count = 0
         return d
     }
@@ -275,6 +285,7 @@ fn Reader.digits(r: *Reader) -> Digits {
         d.exp = -after
         d.count = if after == 0 { 0 } else { count + after }
         i += 1 + after
+        d.cut = after == 0 && i >= n
     }
     if i < n && (p[i] == 'e' || p[i] == 'E') {
         d.whole = false
@@ -285,7 +296,10 @@ fn Reader.digits(r: *Reader) -> Digits {
         // More than a few digits are as good as a lot.
         let by = if k > 9 { 1000000000 } else { e as i64 }
         d.exp += if down { -by } else { by }
-        if k == 0 { d.count = 0 }
+        if k == 0 {
+            d.cut = i >= n && d.count > 0
+            d.count = 0
+        }
         i += k
     }
     r.at = i
@@ -331,7 +345,7 @@ fn Reader.number(r: *Reader, a: reflect.Any) -> bool {
     let c = r.peek()
     if c != '-' && c -% '0' > 9 { return if c == 0 { r.stray() } else { r.wrong(Why.WrongKind, r.at) } }
     let d = r.digits()
-    if d.count == 0 { return r.wrong(Why.BadNumber, d.from) }
+    if d.count == 0 { return r.no_number(d) }
     if a.info.kind != reflect.Kind.Float {
         return if d.whole { r.integer(d, a) } else { r.wrong(Why.WrongKind, d.from) }
     }
@@ -438,7 +452,7 @@ fn Reader.value(r: *Reader, out: *Value) -> bool {
     }
     if c == '-' || c -% '0' <= 9 {
         let d = r.digits()
-        if d.count == 0 { return r.wrong(Why.BadNumber, d.from) }
+        if d.count == 0 { return r.no_number(d) }
         // `-0` is a `Float`: no whole number is.
         if d.whole && d.count <= 19 && d.w -% d.negative as u64 <= 0x7FFFFFFFFFFFFFFF {
             out.* = Value.Int(if d.negative { (0 as u64 -% d.w) as i64 } else { d.w as i64 })
@@ -498,7 +512,7 @@ fn Reader.skip(r: *Reader) -> bool {
     }
     if c == '-' || c -% '0' <= 9 {
         let d = r.digits()
-        return if d.count > 0 { true } else { r.wrong(Why.BadNumber, d.from) }
+        return if d.count > 0 { true } else { r.no_number(d) }
     }
     return if c == 't' { r.word("true") } else if c == 'f' { r.word("false") } else if c == 'n' { r.word("null") } else { r.stray() }
 }
@@ -599,8 +613,11 @@ fn Reader.into(r: *Reader, a: reflect.Any, made: bool) -> bool {
             if elem == null { return r.wrong(Why.NotForJson, r.at) }
             let to = r.alloc.alloc(elem.size as u64, elem.align as u64)
             if to == null { panic("out of memory: a JSON value could not be kept") }
+            // What it points at may be another's too: a copy is changed.
+            let was = if made { a.target() } else { null }
+            if was != null { mem.copy_bytes(to, was.ptr as ^u8, elem.size) }
             (a.ptr as *u64).* = to as u64
-            return r.into(reflect.Any { ptr: to as *u8, info: elem }, false)
+            return r.into(reflect.Any { ptr: to as *u8, info: elem }, was != null)
         }
         Choice => {
             if info == type_info(Value) { return r.value(a.ptr as *Value) }
@@ -624,13 +641,14 @@ fn Reader.into(r: *Reader, a: reflect.Any, made: bool) -> bool {
             if v.fields.len == 1 {
                 if !r.into(a.field(&v.fields[0]), false) { return false }
             } else {
-                if !r.pass('[') { return false }
+                if !r.pass('[') || !r.deeper() { return false }
                 loop i in 0..v.fields.len {
                     if !r.into(a.field(&v.fields[i]), false) { return false }
                     let on = r.go_on(']')
                     if on < 0 { return false }
                     if (on == 0) != (i == v.fields.len - 1) { return r.wrong(Why.NoFit, from) }
                 }
+                r.depth -= 1
             }
             r.depth -= 1
             return r.pass('}')
@@ -717,8 +735,8 @@ up fn read[T](text: str, arena: mem.Allocator) -> T ! JsonErr {
     return ok(out)
 }
 
-/// Change in `x`, a value already, what `text` says, and leave the rest: settings over the usual ones. A list is given anew.
-/// When it fails, what came before the mistake is changed.
+/// Change in `x`, a value already, what `text` says, and leave the rest: settings over the usual ones. A list is given anew,
+/// and what a pointer points at stays as it is: the pointer is to a changed copy of it. When it fails, what came before the mistake is changed.
 up fn read_over[T](x: *T, text: str, arena: mem.Allocator) -> void ! JsonErr {
     return whole_text(text, reflect.of(x), true, arena)
 }
@@ -755,6 +773,7 @@ up fn JsonErr.say(e: JsonErr, text: str, arena: mem.Allocator) -> str {
         Missing => "this is missing"
         NoVariant => "there is no such choice"
         NotForJson => "its type has no form in JSON"
+        NotWritten => "it could not all be written"
     }
     return if e.field.len > 0 { fmt.format(arena, "line {}, column {}: {}, at \"{}\"", line, column, what, e.field) } else { fmt.format(arena, "line {}, column {}: {}", line, column, what) }
 }
@@ -842,9 +861,10 @@ up type Writer = {
     // Whether something stands before on this level, and whether a name does.
     after: bool = false,
     named: bool = false,
-    // What could not be written.
+    // Whether something could not be written, why the first of it was not, and how deep it was.
     lost: bool = false,
     why: Why = Why.NotForJson,
+    lost_at: i64 = 0,
     len: i64 = 0,
     buf: [512]u8,
 }
@@ -852,17 +872,33 @@ up type Writer = {
 /// A writer to `to`, `indent` spaces a level, or 0 for all on one line.
 up fn Writer.new(to: io.Writer, indent: i64) -> Writer { return Writer { to, indent, buf: mem.unfilled() } }
 
+fn Writer.lose(w: *Writer, why: Why) {
+    if !w.lost {
+        w.why = why
+        w.lost_at = w.depth
+    }
+    w.lost = true
+}
+
+// Pass `b` on, asking again while some of it is taken. Nothing goes after a gap.
+fn Writer.pass_on(w: *Writer, b: []u8) {
+    if w.lost && w.why == Why.NotWritten { return }
+    var at: i64 = 0
+    loop at < b.len {
+        let n = w.to.write_some(b[at..b.len])
+        if n <= 0 { return w.lose(Why.NotWritten) }
+        at += n
+    }
+}
+
 fn Writer.flush(w: *Writer) {
-    if w.len > 0 && w.to.write_some(w.buf[0..w.len]) != w.len { w.lost = true }
+    w.pass_on(w.buf[0..w.len])
     w.len = 0
 }
 
 fn Writer.put_long(w: *Writer, s: str) {
     w.flush()
-    if s.len > 512 {
-        if w.to.write_some(^s[..]) != s.len { w.lost = true }
-        return
-    }
+    if s.len > 512 { return w.pass_on(^s[..]) }
     mem.copy_bytes(^w.buf[0], s.ptr, s.len)
     w.len = s.len
 }
@@ -933,6 +969,12 @@ fn Writer.begin(w: *Writer, c: u8) {
     w.after = false
 }
 
+// `begin` for a value's own, which may nest only so deep.
+fn Writer.open(w: *Writer, c: u8) {
+    w.begin(c)
+    if w.depth > MAX_DEPTH { w.lose(Why.TooDeep) }
+}
+
 fn Writer.end(w: *Writer, c: u8) {
     w.depth -= 1
     if w.after && w.indent > 0 { w.line() }
@@ -978,13 +1020,13 @@ fn Writer.field(w: *Writer, name: str) {
 fn Writer.tree(w: *Writer, v: *Value) {
     match v.* {
         List(all) => {
-            w.begin('[')
-            if w.depth > MAX_DEPTH { w.why = Why.TooDeep  w.lost = true } else { loop i in 0..all.len { w.tree(&all[i]) } }
+            w.open('[')
+            if w.depth <= MAX_DEPTH { loop i in 0..all.len { w.tree(&all[i]) } }
             w.end(']')
         }
         Object(all) => {
-            w.begin('{')
-            if w.depth > MAX_DEPTH { w.why = Why.TooDeep  w.lost = true } else {
+            w.open('{')
+            if w.depth <= MAX_DEPTH {
                 loop i in 0..all.len {
                     w.name(all[i].name)
                     w.tree(&all[i].value)
@@ -1018,8 +1060,7 @@ fn Writer.tree(w: *Writer, v: *Value) {
 }
 
 fn Writer.fail(w: *Writer, why: Why) {
-    if !w.lost { w.why = why }
-    w.lost = true
+    w.lose(why)
     w.item()
     w.put("null")
 }
@@ -1054,7 +1095,7 @@ fn Writer.any(w: *Writer, a: reflect.Any) {
             }
             let elem = info.elem
             if elem == null { return w.fail(Why.NotForJson) }
-            w.begin('[')
+            w.open('[')
             let row = (a.ptr as *i64).*
             loop i in 0..a.len() { w.any(reflect.Any { ptr: (row + i * elem.size) as *u8, info: elem }) }
             w.end(']')
@@ -1062,12 +1103,12 @@ fn Writer.any(w: *Writer, a: reflect.Any) {
         Array => {
             let elem = info.elem
             if elem == null { return w.fail(Why.NotForJson) }
-            w.begin('[')
+            w.open('[')
             loop i in 0..info.len { w.any(reflect.Any { ptr: (a.ptr as i64 + i * elem.size) as *u8, info: elem }) }
             w.end(']')
         }
         Tuple => {
-            w.begin('[')
+            w.open('[')
             loop i in 0..info.fields.len { w.any(a.field(&info.fields[i])) }
             w.end(']')
         }
@@ -1085,15 +1126,15 @@ fn Writer.any(w: *Writer, a: reflect.Any) {
                 w.item()
                 return w.quoted(v.name)
             }
-            w.begin('{')
+            w.open('{')
             w.name(v.name)
-            if v.fields.len > 1 { w.begin('[') }
+            if v.fields.len > 1 { w.open('[') }
             loop i in 0..v.fields.len { w.any(a.field(&v.fields[i])) }
             if v.fields.len > 1 { w.end(']') }
             w.end('}')
         }
         Record => {
-            w.begin('{')
+            w.open('{')
             loop i in 0..info.fields.len {
                 let f = &info.fields[i]
                 w.field(f.name)
@@ -1119,10 +1160,10 @@ up fn Writer.raw(w: *Writer, text: str) {
     w.put(text)
 }
 
-/// Pass on what is still held. An error when anything was not written: `at` is then how deep it was.
+/// Pass on what is still held. An error when anything was not written: `at` is then how deep the first of it was.
 up fn Writer.finish(w: *Writer) -> void ! JsonErr {
     w.flush()
-    if w.lost { return err(JsonErr { why: w.why, at: w.depth }) }
+    if w.lost { return err(JsonErr { why: w.why, at: w.lost_at }) }
     return ok()
 }
 
@@ -1227,13 +1268,34 @@ test "an error says what, where and at which field" {
     assert(why[[2]i64]("[1]", &arena) == (Why.NoFit, 0, "") && why[[2]i64]("[1, 2, 3]", &arena) == (Why.NoFit, 0, ""))
     assert(why[str]("\"a\nb\"", &arena) == (Why.Unexpected, 2, "") && why[str]("\"a", &arena) == (Why.Ended, 2, ""))
     assert(why[str]("\"\\q\"", &arena) == (Why.BadEscape, 1, "") && why[str]("\"\\ud800\"", &arena) == (Why.BadEscape, 1, ""))
-    assert(why[f32]("1e39", &arena) == (Why.NoFit, 0, "") && why[f64]("1e999", &arena) == (Why.BadNumber, 0, "") && why[bool]("tru", &arena) == (Why.Unexpected, 0, ""))
+    assert(why[f32]("1e39", &arena) == (Why.NoFit, 0, "") && why[f64]("1e999", &arena) == (Why.BadNumber, 0, "") && why[bool]("trv", &arena) == (Why.Unexpected, 0, ""))
     let text = "{\n  \"id\": \"x\"}"
     let _ = read[Item](text, &arena) catch |e| {
         assert(e.say(text, &arena) == "line 2, column 9: this is of another kind, at \"id\"")
         return
     }
     assert(false)
+}
+
+test type Every = { t: bool, f: bool, n: ?i64, x: f64, s: str, l: []i64, k: ?bool = null }
+
+// Whether the text is said to end too soon, just where it ends.
+test fn cut[T](text: str, arena: mem.Allocator) -> bool {
+    let _ = read[T](text, arena) catch |e| { return e.why == Why.Ended && e.at == text.len }
+    return false
+}
+
+test "bug821 a text that is right as far as it goes is said to end too soon" {
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    let whole = "{\"t\": true, \"f\": false, \"n\": null, \"x\": -1.5e+3, \"s\": \"a\\u00e9\\ud83d\\ude00\\n\", \"l\": [1, -20], \"other\": {\"y\": [true, null, false, -0.5E-1]}, \"k\": false}"
+    loop n in 0..whole.len {
+        assert(cut[Every](whole[..n], &arena) && cut[Value](whole[..n], &arena))
+    }
+    let all = try read[Every](whole, &arena)
+    assert(all.t && !all.f && all.x == -1500.0 && all.l.len == 2 && all.l[1] == -20)
+    // No more of the text would make these right.
+    loop t in ["trv", "nulL", "01", "-x", "1.e", "1e5.", "--"][..] { assert(!cut[Value](t, &arena)) }
 }
 
 test "numbers of every size come through whole" {
@@ -1307,6 +1369,84 @@ test "what JSON has no form for is an error, not a wrong text" {
     defer arena.destroy()
     var h = Holder { act: same }
     assert(told(&h, &arena) == "failed" && why[Holder]("{\"act\": 1}", &arena) == (Why.NotForJson, 8, "act"))
+}
+
+test type Row = { a: []Row = [] }
+test type Pair = | Leaf | Both(i32, []Pair)
+
+test fn arena_one[T](x: T, arena: mem.Allocator) -> []T {
+    let row = mem.alloc_array[T](arena, 1)
+    row[0] = x
+    return row[0..1]
+}
+
+test "bug878 what is written can be read again, however deep" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    // Each level is an array and an object, the innermost array holding nothing.
+    var rows: []Row = []
+    loop n in 0..67 {
+        let text = format(&arena, rows) catch |e| {
+            assert(n >= 64 && e.why == Why.TooDeep && e.at == MAX_DEPTH + 1)
+            ""
+        }
+        assert((text.len > 0) == (n < 64))
+        if n < 64 { assert((try read[[]Row](text, &arena)).len == rows.len) }
+        rows = arena_one(Row { a: rows }, &arena)
+    }
+    // An array, an object and an array: as deep for a type as for a tree.
+    var pairs: []Pair = []
+    var deepest = ""
+    loop n in 0..44 {
+        let text = format(&arena, pairs) catch { "" }
+        assert((text.len > 0) == (n < 43))
+        if text.len > 0 {
+            deepest = text
+            assert((try read[[]Pair](text, &arena)).len == pairs.len)
+            _ = try parse(text, &arena)
+        }
+        pairs = arena_one(Pair.Both(1, pairs), &arena)
+    }
+    let deeper = fmt.format(&arena, "[{{\"Both\":[1,{}]}}]", deepest)
+    assert(why[[]Pair](deeper, &arena).0 == Why.TooDeep)
+}
+
+test type Few = { to: fmt.StringBuilder, most: i64, room: i64 }
+test fn Few.write_some(f: *Few, b: []u8) -> i64 {
+    var n = if b.len < f.most { b.len } else { f.most }
+    if n > f.room { n = f.room }
+    f.room -= n
+    return f.to.write_some(b[0..n])
+}
+
+test "bug878 what takes a part is asked again, and what takes no more is told as that" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    let long = [7; 700]
+    let want = try format(&arena, long)
+    var few = Few { to: fmt.StringBuilder.new(&arena), most: 3, room: 100_000 }
+    try write(&few, long)
+    assert(few.to.as_str() == want)
+    few = Few { to: fmt.StringBuilder.new(&arena), most: 1000, room: 600 }
+    write(&few, long) catch |e| {
+        assert(e.why == Why.NotWritten && few.to.as_str() == want[..600])
+        return
+    }
+    panic("it was written")
+}
+
+test type Pointing = { p: *Item, q: ?*Item, n: i64 = 1 }
+
+test "bug878 what a pointer points at is read over too, in a copy" {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    var one = Item { id: 1, tag: "a" }
+    var two = Item { id: 2, tag: "b" }
+    var s = Pointing { p: &one, q: &two }
+    try read_over(&s, "{\"p\":{\"tag\":\"z\"},\"q\":{\"id\":8}}", &arena)
+    let q = s.q
+    assert(s.p.id == 1 && s.p.tag == "z" && q != null && q.id == 8 && q.tag == "b" && s.n == 1)
+    assert(one.tag == "a" && two.id == 2)
 }
 
 test "a text is one value, its strings hold no control character, and it nests only so deep" {

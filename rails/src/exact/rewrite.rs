@@ -196,6 +196,9 @@ impl Rewriter<'_> {
 
     /// An expression whose value is used.
     fn value(&mut self, e: &mut TypedExpr) {
+        if e.is_empty_slice() {
+            return;
+        }
         self.inner(e);
         let reads = matches!(e.kind, K::Local(_) | K::Global(_) | K::Deref(_) | K::Field { .. } | K::Index { .. } | K::OptValue(_));
         if !reads {

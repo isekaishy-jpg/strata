@@ -101,14 +101,18 @@ impl<'a> Sema<'a> {
     }
 
     /// Whether something `id` calls, however far down, is not Strata's own code, or only known when the
-    /// program runs: the program may end there.
+    /// program runs, or has an `assert` or a `panic`: the program may end there.
     fn may_end_the_program(&self, id: FnId) -> bool {
         let mut seen = HashSet::from_iter([id]);
         let mut open = vec![id];
         while let Some(f) = open.pop() {
             let mut ends = false;
             visit_block(&self.functions[f].body, &mut |seen_here| {
-                let Seen::Expr(e) = seen_here else { return };
+                let e = match seen_here {
+                    Seen::Expr(e) => e,
+                    Seen::Assigned(_) => return,
+                    Seen::Stops => return ends = true,
+                };
                 match &e.kind {
                     TypedExprKind::CallExtern { .. } | TypedExprKind::CallIndirect { .. } | TypedExprKind::InterfaceCall { .. } => ends = true,
                     TypedExprKind::Call { fn_id, .. } if seen.insert(*fn_id) => open.push(*fn_id),

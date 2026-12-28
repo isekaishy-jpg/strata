@@ -1,0 +1,496 @@
+//! SHA-3 and SHAKE (FIPS 202). For protocols and formats that ask for them; whoever may choose takes `std.sha2`, or `raw/blake3` where it has to be quick.
+//!
+//!     let d = sha3.sum[32](data)               // SHA3-256; 28, 48 and 64 bytes are the others
+//!     var h = sha3.Sha3.new(32)                // or as it comes
+//!     h.update(part)
+//!     h.finish(out[..])
+//!
+//!     var x = sha3.Shake.new(256)              // SHAKE256: as many bytes as wanted
+//!     x.update(seed)
+//!     x.read(first[..])
+//!     x.read(more[..])
+//!
+//! `Shake4` is four of them at once, for what draws many numbers from many seeds.
+//!
+//! Time and places tell nothing of the data, only how long it is. i5-9600K: a block of 136 bytes, SHA3-256's, 435 ns, one of each of
+//! `Shake4`'s four 500 together; long data 310 MB/s.
+
+use std.bits
+use std.math
+use std.mem
+use kit.crypto.raw.wipe
+
+// FIPS 202 3.2.5: rc(t), bit t of the LFSR x^8 + x^6 + x^5 + x^4 + 1 started at 1.
+fn rc_bit(t: i64) -> u64 {
+    var r: u32 = 1
+    loop i in 0..t % 255 {
+        r = r << 1
+        if (r & 0x100) != 0 {
+            r ^= 0x171
+        }
+    }
+    return (r & 1) as u64
+}
+
+// Each round's constant for iota: rc(j + 7i) at bit 2^j - 1, for j from 0 to 6.
+fn round_constants() -> [24]u64 {
+    var out: [24]u64 = [0; 24]
+    loop i in 0..24 {
+        loop j in 0..7 {
+            out[i] |= rc_bit(j + 7 * i) << ((1 << j) - 1) as u64
+        }
+    }
+    return out
+}
+
+// Worked out when compiling.
+let RC: [24]u64 = round_constants()
+
+// Both for a number and for a row of them; what is best for the one is not for the other.
+fn turned[T](x: T, n: u64) -> T {
+    return if sizeof(T) == 8 { bits.rotl(x, n) } else { x << n | x >> (64 - n) }
+}
+
+fn without[T](b: T, c: T) -> T {
+    return if sizeof(T) == 8 { ~b & c } else { (b | c) ^ b }
+}
+
+// Keccak-f[1600]: 24 rounds of theta, rho and pi, chi and iota over 25 words. A round is made from the first 25 words into the last, a row at a
+// time, and the next one back, so that ten numbers at a time are enough and fit the registers. `T` is a `u64`, or a row of four for four states at once, which takes little longer than one.
+fn permute[T](s: *[50]T) {
+    loop i in 0..12 {
+        {
+            let p0 = s[0] ^ s[5] ^ s[10] ^ s[15] ^ s[20]
+            let p1 = s[1] ^ s[6] ^ s[11] ^ s[16] ^ s[21]
+            let p2 = s[2] ^ s[7] ^ s[12] ^ s[17] ^ s[22]
+            let p3 = s[3] ^ s[8] ^ s[13] ^ s[18] ^ s[23]
+            let p4 = s[4] ^ s[9] ^ s[14] ^ s[19] ^ s[24]
+            let t0 = p4 ^ turned(p1, 1)
+            let t1 = p0 ^ turned(p2, 1)
+            let t2 = p1 ^ turned(p3, 1)
+            let t3 = p2 ^ turned(p4, 1)
+            let t4 = p3 ^ turned(p0, 1)
+            let a0 = s[0] ^ t0
+            let a1 = turned(s[6] ^ t1, 44)
+            let a2 = turned(s[12] ^ t2, 43)
+            let a3 = turned(s[18] ^ t3, 21)
+            let a4 = turned(s[24] ^ t4, 14)
+            s[25] = a0 ^ without(a1, a2) ^ RC[2 * i]
+            s[26] = a1 ^ without(a2, a3)
+            s[27] = a2 ^ without(a3, a4)
+            s[28] = a3 ^ without(a4, a0)
+            s[29] = a4 ^ without(a0, a1)
+            let b0 = turned(s[3] ^ t3, 28)
+            let b1 = turned(s[9] ^ t4, 20)
+            let b2 = turned(s[10] ^ t0, 3)
+            let b3 = turned(s[16] ^ t1, 45)
+            let b4 = turned(s[22] ^ t2, 61)
+            s[30] = b0 ^ without(b1, b2)
+            s[31] = b1 ^ without(b2, b3)
+            s[32] = b2 ^ without(b3, b4)
+            s[33] = b3 ^ without(b4, b0)
+            s[34] = b4 ^ without(b0, b1)
+            let c0 = turned(s[1] ^ t1, 1)
+            let c1 = turned(s[7] ^ t2, 6)
+            let c2 = turned(s[13] ^ t3, 25)
+            let c3 = turned(s[19] ^ t4, 8)
+            let c4 = turned(s[20] ^ t0, 18)
+            s[35] = c0 ^ without(c1, c2)
+            s[36] = c1 ^ without(c2, c3)
+            s[37] = c2 ^ without(c3, c4)
+            s[38] = c3 ^ without(c4, c0)
+            s[39] = c4 ^ without(c0, c1)
+            let d0 = turned(s[4] ^ t4, 27)
+            let d1 = turned(s[5] ^ t0, 36)
+            let d2 = turned(s[11] ^ t1, 10)
+            let d3 = turned(s[17] ^ t2, 15)
+            let d4 = turned(s[23] ^ t3, 56)
+            s[40] = d0 ^ without(d1, d2)
+            s[41] = d1 ^ without(d2, d3)
+            s[42] = d2 ^ without(d3, d4)
+            s[43] = d3 ^ without(d4, d0)
+            s[44] = d4 ^ without(d0, d1)
+            let e0 = turned(s[2] ^ t2, 62)
+            let e1 = turned(s[8] ^ t3, 55)
+            let e2 = turned(s[14] ^ t4, 39)
+            let e3 = turned(s[15] ^ t0, 41)
+            let e4 = turned(s[21] ^ t1, 2)
+            s[45] = e0 ^ without(e1, e2)
+            s[46] = e1 ^ without(e2, e3)
+            s[47] = e2 ^ without(e3, e4)
+            s[48] = e3 ^ without(e4, e0)
+            s[49] = e4 ^ without(e0, e1)
+        }
+        {
+            let p0 = s[25] ^ s[30] ^ s[35] ^ s[40] ^ s[45]
+            let p1 = s[26] ^ s[31] ^ s[36] ^ s[41] ^ s[46]
+            let p2 = s[27] ^ s[32] ^ s[37] ^ s[42] ^ s[47]
+            let p3 = s[28] ^ s[33] ^ s[38] ^ s[43] ^ s[48]
+            let p4 = s[29] ^ s[34] ^ s[39] ^ s[44] ^ s[49]
+            let t0 = p4 ^ turned(p1, 1)
+            let t1 = p0 ^ turned(p2, 1)
+            let t2 = p1 ^ turned(p3, 1)
+            let t3 = p2 ^ turned(p4, 1)
+            let t4 = p3 ^ turned(p0, 1)
+            let a0 = s[25] ^ t0
+            let a1 = turned(s[31] ^ t1, 44)
+            let a2 = turned(s[37] ^ t2, 43)
+            let a3 = turned(s[43] ^ t3, 21)
+            let a4 = turned(s[49] ^ t4, 14)
+            s[0] = a0 ^ without(a1, a2) ^ RC[2 * i + 1]
+            s[1] = a1 ^ without(a2, a3)
+            s[2] = a2 ^ without(a3, a4)
+            s[3] = a3 ^ without(a4, a0)
+            s[4] = a4 ^ without(a0, a1)
+            let b0 = turned(s[28] ^ t3, 28)
+            let b1 = turned(s[34] ^ t4, 20)
+            let b2 = turned(s[35] ^ t0, 3)
+            let b3 = turned(s[41] ^ t1, 45)
+            let b4 = turned(s[47] ^ t2, 61)
+            s[5] = b0 ^ without(b1, b2)
+            s[6] = b1 ^ without(b2, b3)
+            s[7] = b2 ^ without(b3, b4)
+            s[8] = b3 ^ without(b4, b0)
+            s[9] = b4 ^ without(b0, b1)
+            let c0 = turned(s[26] ^ t1, 1)
+            let c1 = turned(s[32] ^ t2, 6)
+            let c2 = turned(s[38] ^ t3, 25)
+            let c3 = turned(s[44] ^ t4, 8)
+            let c4 = turned(s[45] ^ t0, 18)
+            s[10] = c0 ^ without(c1, c2)
+            s[11] = c1 ^ without(c2, c3)
+            s[12] = c2 ^ without(c3, c4)
+            s[13] = c3 ^ without(c4, c0)
+            s[14] = c4 ^ without(c0, c1)
+            let d0 = turned(s[29] ^ t4, 27)
+            let d1 = turned(s[30] ^ t0, 36)
+            let d2 = turned(s[36] ^ t1, 10)
+            let d3 = turned(s[42] ^ t2, 15)
+            let d4 = turned(s[48] ^ t3, 56)
+            s[15] = d0 ^ without(d1, d2)
+            s[16] = d1 ^ without(d2, d3)
+            s[17] = d2 ^ without(d3, d4)
+            s[18] = d3 ^ without(d4, d0)
+            s[19] = d4 ^ without(d0, d1)
+            let e0 = turned(s[27] ^ t2, 62)
+            let e1 = turned(s[33] ^ t3, 55)
+            let e2 = turned(s[39] ^ t4, 39)
+            let e3 = turned(s[40] ^ t0, 41)
+            let e4 = turned(s[46] ^ t1, 2)
+            s[20] = e0 ^ without(e1, e2)
+            s[21] = e1 ^ without(e2, e3)
+            s[22] = e2 ^ without(e3, e4)
+            s[23] = e3 ^ without(e4, e0)
+            s[24] = e4 ^ without(e0, e1)
+        }
+    }
+}
+
+// Words into which data is mixed and out of which answers are read, `rate` bytes between two turnings-over.
+type Sponge = {
+    s: [50]u64 = [0; 50],
+    rate: i64,
+    at: i64 = 0,
+}
+
+fn Sponge.take(k: *Sponge, data: []u8) {
+    let own = ^k.s[0] as ^u8
+    var i = 0
+    loop i < data.len {
+        if k.at == 0 && data.len - i >= k.rate {
+            let words = ^data[i] as ^u64
+            loop w in 0..k.rate / 8 {
+                k.s[w] ^= words[w]
+            }
+            permute[u64](&k.s)
+            i += k.rate
+            continue
+        }
+        let n = math.min(k.rate - k.at, data.len - i)
+        loop j in 0..n {
+            own[k.at + j] ^= data[i + j]
+        }
+        i += n
+        k.at += n
+        if k.at == k.rate {
+            permute[u64](&k.s)
+            k.at = 0
+        }
+    }
+}
+
+// Says that all is in: `mark` tells SHA-3 and SHAKE apart.
+fn Sponge.close(k: *Sponge, mark: u8) {
+    let own = ^k.s[0] as ^u8
+    own[k.at] ^= mark
+    own[k.rate - 1] ^= 0x80
+    permute[u64](&k.s)
+    k.at = 0
+}
+
+fn Sponge.give(k: *Sponge, out: []u8) {
+    var i = 0
+    loop i < out.len {
+        if k.at == k.rate {
+            permute[u64](&k.s)
+            k.at = 0
+        }
+        let n = math.min(k.rate - k.at, out.len - i)
+        mem.copy_bytes(^out[i], ^(^k.s[0] as ^u8)[k.at], n)
+        i += n
+        k.at += n
+    }
+}
+
+fn Sponge.wipe(k: *Sponge) {
+    wipe.bytes((^k.s[0] as ^u8)[0..400])
+}
+
+/// SHA-3 under way.
+up type Sha3 = {
+    k: Sponge,
+}
+
+/// For an answer of `size` bytes: 28, 32, 48 or 64.
+up fn Sha3.new(size: i64) -> Sha3 {
+    if size != 28 && size != 32 && size != 48 && size != 64 {
+        panic("sha3: an answer is 28, 32, 48 or 64 bytes")
+    }
+    return Sha3 { k: Sponge { rate: 200 - 2 * size } }
+}
+
+/// Takes what comes next.
+up fn Sha3.update(h: *Sha3, data: []u8) {
+    h.k.take(data)
+}
+
+/// Puts the sum to the front of `out`, which has to have room for it, and wipes what it kept.
+up fn Sha3.finish(h: *Sha3, out: []u8) {
+    let size = (200 - h.k.rate) / 2
+    if out.len < size {
+        panic("sha3: no room for the answer")
+    }
+    h.k.close(6)
+    h.k.give(out[0..size])
+    h.k.wipe()
+}
+
+/// The sum of `data` in `N` bytes: 28, 32, 48 or 64.
+up fn sum[N: i64](data: []u8) -> [N]u8 {
+    var h = Sha3.new(N)
+    h.update(data)
+    var out: [N]u8 = [0; N]
+    h.finish(out[..])
+    return out
+}
+
+/// SHAKE under way: first all goes in, then as much as wanted comes out.
+up type Shake = {
+    k: Sponge,
+    reading: bool = false,
+}
+
+/// SHAKE128 or SHAKE256: `strength` is 128 or 256. For that much against somebody who looks for two texts of one answer, read a quarter of it in bytes: 32 or 64.
+up fn Shake.new(strength: i64) -> Shake {
+    if strength != 128 && strength != 256 {
+        panic("sha3: SHAKE is 128 or 256")
+    }
+    return Shake { k: Sponge { rate: 200 - strength / 4 } }
+}
+
+/// Takes what comes next. Not once something was read.
+up fn Shake.update(x: *Shake, data: []u8) {
+    if x.reading {
+        panic("sha3: this Shake is being read from, and takes no more")
+    }
+    x.k.take(data)
+}
+
+/// Fills `out` with what comes next: read in parts or at once, it is the same.
+up fn Shake.read(x: *Shake, out: []u8) {
+    if !x.reading {
+        x.k.close(31)
+        x.reading = true
+    }
+    x.k.give(out)
+}
+
+/// Puts zeros where it was, which the compiler never leaves out.
+up fn Shake.wipe(x: *Shake) {
+    x.k.wipe()
+}
+
+/// Four SHAKEs beside each other, each of its own short beginning: 500 ns for a block of each, where one alone is 435.
+up type Shake4 = {
+    s: [50][4]u64 = [[0; 4]; 50],
+    rate: i64,
+    made: bool = true,
+}
+
+/// `strength` as for `Shake`. The four beginnings are equally long, and less than a block: 168 bytes, or 136 of SHAKE256.
+up fn Shake4.new(strength: i64, from: [4][]u8) -> Shake4 {
+    if strength != 128 && strength != 256 {
+        panic("sha3: SHAKE is 128 or 256")
+    }
+    var x = Shake4 { rate: 200 - strength / 4 }
+    let n = from[0].len
+    if n >= x.rate {
+        panic("sha3: a beginning is less than a block")
+    }
+    loop k in 0..4 {
+        if from[k].len != n {
+            panic("sha3: the four beginnings are equally long")
+        }
+        var one: [21]u64 = [0; 21]
+        let bytes = ^one[0] as ^u8
+        mem.copy_bytes(bytes, from[k].ptr, n)
+        bytes[n] = 31
+        // Word `w` of each is in row `w`.
+        loop w in 0..n / 8 + 1 {
+            x.s[w][k] = one[w]
+        }
+        x.s[x.rate / 8 - 1][k] ^= 1 << 63
+        wipe.bytes(bytes[0..n])
+    }
+    permute[[4]u64](&x.s)
+    return x
+}
+
+/// The next block of each to the front of each: 168 bytes, or 136 of SHAKE256.
+up fn Shake4.next(x: *Shake4, out: *[4][168]u8) {
+    if !x.made {
+        permute[[4]u64](&x.s)
+    }
+    x.made = false
+    let to = out as *[4][21]u64
+    loop w in 0..x.rate / 8 {
+        let row = x.s[w]
+        loop k in 0..4 {
+            to[k][w] = row[k]
+        }
+    }
+}
+
+up fn Shake4.wipe(x: *Shake4) {
+    wipe.bytes((^x.s[0] as ^u8)[0..1600])
+}
+
+test use std.hex
+test use kit.crypto.steady
+
+test fn is(b: []u8, h: str) -> bool {
+    var room: [128]u8 = [0; 128]
+    hex.encode_into(b, room[..])
+    return room[0..2 * b.len] as str == h
+}
+
+test fn counted() -> [500]u8 {
+    var d: [500]u8 = [0; 500]
+    loop i in 0..500 {
+        d[i] = (i * 7 + 3) as u8
+    }
+    return d
+}
+
+test "what FIPS 202 gives for nothing and for abc" {
+    let a = sum[32]("")
+    assert(is(a[..], "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a"))
+    let b = sum[64]("abc")
+    assert(is(
+        b[..],
+        "b751850b1a57168a5693cd924b6b096e08f621827444f70d884f5d0240d2712e10e116e9192af3c91a7ec57647e3934057340b4cf408d5a56592f8274eec53f0",
+    ))
+}
+
+test "bug217 every length to 400 of all four, in parts: what Python's hashlib makes of the same" {
+    let data = counted()
+    var all = Sha3.new(64)
+    var one: [64]u8 = [0; 64]
+    loop n in 0..401 {
+        let size = [28, 32, 48, 64][n % 4]
+        var h = Sha3.new(size)
+        let cut = n * 5 % (n + 1)
+        h.update(data[0..cut])
+        h.update(data[cut..n])
+        h.finish(one[..])
+        all.update(one[0..size])
+    }
+    all.finish(one[..])
+    assert(is(
+        one[..],
+        "9f4096b1797a981ee181610cb98b073056dfc102817cddf200a164a48d1b9856a7881f358013a62b0623cfab94bbad0289711f82d955da60c16cab1eb8003666",
+    ))
+}
+
+test "SHAKE of every length to 400, read in parts: what Python's hashlib makes of the same" {
+    let data = counted()
+    var all = Sha3.new(64)
+    var out: [500]u8 = [0; 500]
+    loop n in 0..401 {
+        var x = Shake.new(if n % 2 == 1 { 128 } else { 256 })
+        x.update(data[0..n])
+        let much = n * 3 % 500 + 1
+        let cut = n * 7 % much
+        x.read(out[0..cut])
+        x.read(out[cut..much])
+        all.update(out[0..much])
+    }
+    var one: [64]u8 = [0; 64]
+    all.finish(one[..])
+    assert(is(
+        one[..],
+        "c5fa46f8d0e70f27b8197121237c09ea46bfbd68930859e70b9c34d4610857dba2b2286e46d8ba0b52c626d61b89fe54d600572c8924d449eafccb210f6cdec8",
+    ))
+}
+
+test "a Shake that is read from takes no more" expects panic("takes no more") {
+    var x = Shake.new(128)
+    var out: [4]u8 = [0; 4]
+    x.read(out[..])
+    x.update("late")
+}
+
+test var kept: u8 = 0
+
+test fn summed(k: *[32]u8) {
+    let d = sum[32](k[..])
+    var x = Shake.new(128)
+    x.update(k[..])
+    var out: [40]u8 = [0; 40]
+    x.read(out[..])
+    x.wipe()
+    kept ^= d[0] ^ out[0]
+}
+
+test "nothing is told of the data" {
+    let keys = steady.some[32]()
+    assert(steady.same(summed, keys[..]))
+}
+
+test "four at once are the same as one after another" {
+    let d = counted()
+    loop strength in [128, 256][..] {
+        let rate = 200 - strength / 4
+        loop n in [0, 1, 7, 8, 33, 34, rate - 9, rate - 8, rate - 1][..] {
+            var four = Shake4.new(strength, [d[0..n], d[1..1 + n], d[50..50 + n], d[300..300 + n]])
+            var ones = [
+                Shake.new(strength),
+                Shake.new(strength),
+                Shake.new(strength),
+                Shake.new(strength),
+            ]
+            loop k in 0..4 {
+                ones[k].update(d[[0, 1, 50, 300][k]..][0..n])
+            }
+            loop _ in 0..3 {
+                var got: [4][168]u8 = [[0; 168]; 4]
+                four.next(&got)
+                loop k in 0..4 {
+                    var want: [168]u8 = [0; 168]
+                    ones[k].read(want[0..rate])
+                    assert(got[k] == want)
+                }
+            }
+        }
+    }
+}

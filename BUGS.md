@@ -2748,3 +2748,440 @@ Found in a full review for bugs and plain performance problems, 2026-12-11
   - *Potential solution:* two functions, one for a query and one for all else, as Python's `unquote_plus` and `unquote` are. `std.url` is to have both, and takes the place of `kit.net.url`.
   - *Note:* found 2026-12-27, with 1.10.5, reading the kits' modules that move into `std`.
   - *Fixed:* 2026-12-27, `std.url` has `decode`, which leaves a `+`, and `decode_query`. `kit.net.url` is gone, and `kit.net.route` names `url.decode`. Test in `std/url.str`.
+- [x] **794.** **A release build may call the wrong function through a field.** `let S { f: &g, k } = s`, `g.* = two`, then `s.f(1)`: `one`, which `s` was written out with, is called, and in `--debug` `two` is. Since M465 a field of a function or interface type that the whole program puts one function in is taken for that function (`src/only.rs`), and three ways to put one there were not looked at: by a pattern's `&name`; by `std.reflect`'s `Any.start()`, which puts a field's default; and as another record of the same shape, `(&a) as *u8` read as a `*Task[i64]` where `a` is a `Task[f64]`, which is how a callback's data goes round without its type.
+  - *Potential solution:* a pattern's `&name` counts as taking the address of every field of that type; the defaults count as written where the program has descriptions; a record ever cast to or from something else is not looked into, but for the casts of `std.mem`, which only gives out memory and takes it back.
+  - *Note:* found 2026-12-27, with 1.11.0, reading `src/only.rs` and writing a function field in every way there is.
+  - *Fixed:* 2026-12-27, so. Of 15 programs, `kit_bench` and the examples, 13 are the same to the byte and the other two the same size. Test: `test_bug794_a_function_field_written_without_its_name_is_not_always_the_same_one`.
+- [x] **795.** **A tuple tells a generic function nothing.** `fn pair[A, B](a: A) -> (A, B)`: `let c: (i64, f32) = pair(4)` is refused, `could not infer type parameter 'B'`, and so is `f(t)` for a `fn f[A](x: (A, i64))` and a `t` of `(u16, i64)`. A record, an array, a slice, a pointer, an optional, a result and a function each tell theirs.
+  - *Potential solution:* `unify_type_expr` (`src/sema.rs`) goes through a tuple's parts; its last arm names what is left, so that no kind of type is passed over unseen.
+  - *Note:* found 2026-12-27, with 1.11.0, trying M458 with each kind of type.
+  - *Fixed:* 2026-12-27, so. Test: `test_bug795_a_tuple_tells_type_arguments`.
+
+- [x] **796.** **`kit.anim.file.bvh` takes `[` for `{` and `]` for `}`.** Its words are compared with 32 put into each byte (`same`), which makes other pairs alike than a letter and its capital: a skeleton written with `[` after `ROOT Hips` and round an `End Site` is read on, and refused only at the last `]`, line 10 of the file for what is wrong in line 3.
+  - *Potential solution:* `str.eq_ignore_case` in place of `same`, which is for letters alone.
+  - *Note:* found 2026-12-27, with 1.11.0, looking for what the kits write by hand that `std` has.
+  - *Fixed:* 2026-12-27, so. Test: "what is no BVH is refused, and no file brings it down", in `kit/anim/file/bvh.str`.
+- [x] **797.** **`mem.unfilled` of a type that takes no room does not compile.** `mem.unfilled[Empty]()` for a `type Empty = { }`, or for a `[0]i64`: `array repeat length must be positive, found 0`, at a line of `std/mem.str`; so `json.read` into such a type is refused as well.
+  - *Potential solution:* the words it is made from are one at the least.
+  - *Note:* found 2026-12-27, with 1.11.0, reading odd types from JSON. Rails' own copy of `mem` has the same line.
+  - *Fixed:* 2026-12-27, so, in both. Test: `test_bug797_unfilled_room_for_a_type_that_takes_none`.
+- [x] **798.** **Rails' exact engine reads and writes a file at the wrong place.** `f.read_at(buf, 1)` just after `hello` was written gives 0 bytes, and Windows 4; `f.write_at` writes where the file is. No word is said: `ReadFile` and `WriteFile` there never look at their `OVERLAPPED`, which says where, so the rest of the program is checked with other bytes than it has. `--memory` and `--threads` without `--exact`, and `--native`, are right.
+  - *Potential solution:* read it: where, and after the call what Windows leaves in its first two words. One with an event, or for a standard stream, is a call rails cannot run.
+  - *Note:* found 2026-12-27, with 1.11.0, running one program for real and in each engine and comparing what they print.
+  - *Fixed:* 2026-12-27, so, as Windows answers at the end of the file, for no bytes, for a file to append to and for places that are none. Test: `test_bug798_a_file_is_read_and_written_at_the_place_asked_for`.
+- [x] **799.** **In rails' exact engine `fs.rmdir_all` of an empty folder fails.** `NotFound`, and the folder stays; so does a listing of an empty folder by a path begun with `\\?\`, as `rmdir_all` makes one. What a folder says of itself is asked for as `folder\.`, and in such a path `.` is a name like any other, so nothing is there.
+  - *Potential solution:* ask for the folder, and the one above it, by their own names.
+  - *Note:* found 2026-12-27 by the same program.
+  - *Fixed:* 2026-12-27, so. Test: `test_bug799_an_empty_folder_is_listed_by_a_long_path`.
+- [x] **800.** **Rails' exact engine passes over a name given to an event, a semaphore or a timer.** Two of one name are one and the same to Windows, and two to rails, so a program that waits for one and sets the other seems to wait for ever. `WideCharToMultiByte` passes over its last two arguments as well.
+  - *Potential solution:* a call rails cannot run, and says so.
+  - *Note:* found 2026-12-27, going through each shim for the arguments it does not look at. `std` gives neither.
+  - *Fixed:* 2026-12-27, so. Test: `test_bug800_what_a_name_makes_the_same_is_not_run_as_two`.
+- [x] **801.** **Rails' exact engine lists a folder in another order than Windows.** `B.txt` before `a`: it sorts the names by their letters' numbers, on files that are really there too, so a program that writes out what it finds writes something else under rails.
+  - *Potential solution:* real files as Windows gives them, and isolated ones by their capitals, as NTFS keeps them.
+  - *Note:* found 2026-12-27, with random file work from a seed run for real, in the exact engine and isolated, and compared line by line.
+  - *Fixed:* 2026-12-27, so. Test: `test_bug801_a_folder_is_listed_in_windows_order`.
+- [x] **802.** **Isolated files are copied, moved and listed by other rules than Windows'.** Under `--isolate` a copy over a file that is open is refused, though Windows shares it when it cannot have it alone; a move into a folder that is not there says another error when it goes into itself or something in it is open, and so does a file moved into itself; and a file listed as a folder is one not found, where Windows says that it is no folder.
+  - *Potential solution:* the rules as a table of every open mode with every copy and move shows them.
+  - *Note:* found 2026-12-27 by the same comparison. A file copied onto itself while it is open to write is so many zeros afterwards, in Windows and now in rails.
+  - *Fixed:* 2026-12-27, so: 212 lines of that table and 91 of a folder moved into itself, at each depth and onto each thing, and 440 seeds of 90 steps each are the same three ways. Test: `test_bug802_isolated_files_are_copied_and_moved_as_windows_does`.
+- [x] **803.** **`tools/math_ulp.py` does not run.** `no method or UFCS function 'push_hex' found for type StringBuilder`: the program it writes has the names `std` had before 1.11.0, and nothing runs the tool that `docs/math.md` sends a reader to.
+  - *Potential solution:* the names of today, and a test that runs it.
+  - *Note:* found 2026-12-27, measuring `std.math` at its hard spots. The other tools that write programs in Strata were gone through, and have no old name.
+  - *Fixed:* 2026-12-27, so. Test: `test_bug803_the_tool_that_measures_math_runs`.
+- [x] **804.** **A field's default may be lost to `std.reflect` and `std.json`.** With `type A = { n: ?i64 = twice(40) }` and `let WORD = "strata"`, `json.read[A]("{}", ..)` gives `n` null, where `A { }` has 80; a field that is no `?T`, with `twice(40)`, `WORD.len` or `WORD[0..2]`, is `Why.Missing`; and `Any.start()` leaves zeros, so a function field with the default `twice as Way` crashes when it is called. The table of what a record starts as had only the defaults known without running anything, and none that reads a part or the length of a text.
+  - *Potential solution:* the compile-time interpreter works out the rest, as it does a module-level `let`.
+  - *Note:* found 2026-12-27, reading the lowering. One that reads a `var` still has none, and `has_default` says so.
+  - *Fixed:* 2026-12-27, so (`src/starts.rs`): random programs start their records as they are written out. Test: `test_bug804_805_a_record_starts_as_it_is_written_out`.
+- [x] **805.** **At compile time no record has a default.** `let N = made()`, where `made` starts a record with `Any.start()`, counts zeros where the same call when the program runs has the defaults, and `has_default` is false; `std.json` finds a field missing.
+  - *Potential solution:* the interpreter asks for the same table, made when a function that reads it is first run.
+  - *Note:* found 2026-12-27 with 804.
+  - *Fixed:* 2026-12-27, so. Test: that of 804.
+- [x] **806.** **A time in a far year with an offset is read as another.** `date.parse_iso8601("+300000000000-06-01T00:00:00+01:00")` gives the year -284554049254, and a `--debug` program stops with an integer overflow in `to_unix_secs`: a text may give a year of 18 digits, and the offset was taken off by way of seconds since 1970, which an `i64` holds of twelve.
+  - *Potential solution:* the calendar is the same every 400 years, so the offset is taken off in a year near 0.
+  - *Note:* found 2026-12-27, reading `std.date`.
+  - *Fixed:* 2026-12-27, so. Test: `bug806 how far a clock is ahead is taken off in any year` in `std/date.str`.
+- [x] **807.** **A release build may never end.** `var c: ?f64 = null`, `c = same(c)`, `return c`, with `fn same(c: ?f64) -> ?f64 { return c }`: `strata build` goes on for ever, and with `--debug` it takes 0.3 s. The room for the value in a `null` is never written, and is copied through `same` back to where it was. A slot written once is taken for the value written there (`mem2reg_fn`), so each of two was the other, and to follow them had no end. Those read before they are written were known since 511, and not asked for here.
+  - *Potential solution:* such a slot gets a first value, as one written more than once does.
+  - *Note:* found 2026-12-27 by `fuzz_held.py`, one program of 200 at seed 15400; the seeds before had none. 1.11.0 has it and 1.10.5 builds the same program: the line is as old, but no pass before it left it this.
+  - *Fixed:* 2026-12-27, so. Test: `test_bug807_a_null_handed_on_and_back_is_built`.
+- [x] **808.** **`std.flags` does not take a choice whose values lie far apart.** With `type Far: i64 = | Low = -9223372036854775808 | High = 9223372036854775807`, `Flags.of([Far.Low][..])` does not compile: `integer overflow in spread`, inside `std`. How far the least and the greatest are from each other was counted in an `i64`.
+  - *Potential solution:* counted in a `u64`, which holds it.
+  - *Note:* found 2026-12-27, reading `std.flags`. A comment there and one in `std.sys` named functions that have other names since 1.11.0, and were set right with it.
+  - *Fixed:* 2026-12-27, so. Test: `bug808 variants as far apart as there is` in `std/flags.str`.
+- [x] **809.** **Scratch memory is given that is not there.** `jobs.Scratch.alloc` of a size past what an `i64` holds, as a negative count makes when it is taken for a `u64`, gives an address, and what is asked for after it lies before the thread's block; a `--debug` program stops with an integer overflow. Every other allocator of `std` gives null. `resize` had the same hole.
+  - *Potential solution:* the bounds `std.mem`'s allocators have.
+  - *Note:* found 2026-12-27, asking every allocator for sizes there cannot be.
+  - *Fixed:* 2026-12-27, so. Test: `bug809 scratch memory that cannot be had is not given` in `std/jobs.str`.
+- [x] **810.** **`WorkDeque.new` asked for more than 2^62 items never comes back.** Its size was doubled until it was enough, which it never is: the program hangs in a release build, where every other queue of `std` stops it with a message.
+  - *Potential solution:* `mem.room_pow2`, which the others use.
+  - *Note:* found 2026-12-27, reading `std.workdeque`.
+  - *Fixed:* 2026-12-27, so. Test: `bug810 room for more than there can be is refused` in `std/workdeque.str`.
+- [x] **811.** **Rails spells a variable of the environment as it was last set.** After `env.set("qLower", "1")` and `env.set("QLOWER", "2")` Windows still lists `qLower=2`, and the exact engine listed `QLOWER=2`; the list's order went by Rust's capitals where Windows has a table of its own.
+  - *Potential solution:* the value is changed in place, and the list sorted by the capitals the names are compared by.
+  - *Note:* found 2026-12-27 by programs of random calls of the environment's, run for real and by rails. Rails still turns half a surrogate pair in a name or value into U+FFFD, which no `str` can hold.
+  - *Fixed:* 2026-12-27, so. Test: `bug811_a_variable_keeps_the_letters_it_was_first_set_by`.
+- [x] **812.** **An interface that has a function by other types is said to have none.** With `RW` asking for `fn read(self, n: i64) -> i64` and `R8` for `fn read(self, n: i32) -> i64`, `let y: R8 = &x` of an `x: RW` is refused with `missing method 'read'`. A record in the same place is told both types.
+  - *Potential solution:* the message a record gets.
+  - *Note:* found 2026-12-27, trying what 1.11.0 lets stand for what else.
+  - *Fixed:* 2026-12-27, so (`other_signature`, `src/sema.rs`). Test: `test_bug812_an_interface_with_a_function_of_other_types_is_told_of_them`.
+- [x] **813.** **`special.normal_cdf` gives NaN far out, and its inverse loses digits at the smallest chances.** `normal_cdf(1e155)` and `normal_ln_cdf(1e155)` were NaN, where 1 and 0 are the answers, and so on the other side: the square of `x` is too large for a double. `normal_quantile(p)` and `erfc_inv(p)`, within 4 and 3 ulp by their comments, were off by 45,000 ulp at 1e-316 and right to five digits at 5e-324. `beta(1e308, 1e308)` and `beta(1e-310, 1e-310)` were NaN for 0 and infinity.
+  - *Potential solution:* the answer itself past 40; the inverse by `erfc` over `e^(-x^2)`, which has all its digits there; `beta` of two so large or so small by itself.
+  - *Note:* found 2026-12-27, against scipy and 60-digit arithmetic. The comment at the head of the file named a folder that has moved to `kit.math.special`.
+  - *Fixed:* 2026-12-27, so (`std/special.str`). Test: `bug813 the ends of the normal distribution and of beta`.
+- [x] **814.** **Complex functions lose results that fit.** `std.complex` promises that none is lost on the way, "however large or small the parts are". `asin`, `acos`, `asinh` and `acosh` of numbers near the largest float gave infinity where 710.8 is the answer; `atanh(1 + 1e-300i)` and `atan(1e-300 + i)` infinity for 345.7; `sinh(720 + 1e-10i)` infinity for 2.5e302, and NaN for its imaginary part at an angle of 0; `atan(inf)` and a number divided by an infinite one NaN.
+  - *Potential solution:* the sum that is too large by a quarter of it, the logarithm of how close where its square is too small, and `e^x` by halves as `exp` has it.
+  - *Note:* found 2026-12-27, against Python's `cmath` and exact arithmetic, for `f64` and `f32`. Of numbers with an infinite part some still give a NaN, which the head of the file now says.
+  - *Fixed:* 2026-12-27, so (`std/complex.str`). Test: `bug814 what fits is not lost on the way`.
+- [x] **815.** **`rails --strict` refuses `[]`.** The checker makes `[]` as a slice from 0 to 0 of a number as an address, and rails took that for a cast of the program's: `--strict` stopped at the first `[]`, `count([])` or a record's `more: []T = []`, with ``makes a `*i64` from an integer with `as` ``, and `--static` counted each among the program's integer-to-pointer casts.
+  - *Potential solution:* know the form where casts are refused and counted.
+  - *Note:* found 2026-12-27, by the count for a program with no cast in it. `[]` as a slice came with 1.11.0.
+  - *Fixed:* 2026-12-27, so (`TypedExpr::is_empty_slice`, `src/typed_ast.rs`). Tests: `bug815_an_empty_slice_is_no_cast_from_an_integer`, and the count in `what_a_lock_keeps_and_an_errdefer_frees_is_no_finding`.
+- [x] **816.** **A function that ends by a panic in what it calls is refused as endless.** `fn down(n: i64) -> i64 { stop(n)  return down(n - 1) }`, where `stop` panics or asserts at 0, does not build: "`down` never ends: every way through it comes to this call". In the function's own body an `assert` and a `panic` count as a way out, and in what it calls a foreign call does, as the program may end there; an `assert` and a `panic` in it did not.
+  - *Potential solution:* count them there too.
+  - *Note:* found 2026-12-27, by reading the check, which came with 1.11.0.
+  - *Fixed:* 2026-12-27, so (`may_end_the_program`, `src/sema/endless.rs`). Test: in `test_m459_a_function_without_a_way_out_and_a_name_in_one_nothing_uses`.
+- [x] **817.** **A field of a `distinct` type made from a record is told to be read in a way that is refused.** With `type Nd = distinct Op`, `o.f(10)` for a field `f` says "`f` is a field of *Nd, not a method: it is read with no brackets after it", and `o.f` says "cannot access field 'f' on type *Nd" and no more. The fields are read from the record it is made from, `(o as *Op).f`, which neither said.
+  - *Potential solution:* say so in both.
+  - *Note:* found 2026-12-27, by programs written close to what is new in 1.11.0.
+  - *Fixed:* 2026-12-27, so (`field_of_what_it_is_made_from`, `src/sema.rs`). Test: `test_bug817_a_field_of_a_type_made_from_a_record_is_told_how_to_be_read`.
+- [x] **818.** **`bin.Reader.read_uleb128` and `read_sleb128` move the reader when they fail.** `std.bin` says "After an error the reader stands where it stood". Of a number cut short the bytes there were are gone, so what waits for more and asks again reads from the middle of it. Every other read keeps the promise.
+  - *Potential solution:* go back to where the number began.
+  - *Note:* found 2026-12-27, by going back over things noticed and not looked into.
+  - *Fixed:* 2026-12-27, so (`std/bin.str`). Test: `bug818 a number cut short or too long leaves the reader where it stood`.
+- [x] **819.** **`special.logistic` is 0 below -709.8, where a float still holds it.** `logistic(-720.0)` is 2e-313 and came out 0, as `1 / (1 + e^-x)` runs out of range before the answer does. The module is there for what "run[s] out of range when written down as [it] stand[s]".
+  - *Potential solution:* below -40 it is `e^x`, to the last digit.
+  - *Note:* found 2026-12-27, as 818.
+  - *Fixed:* 2026-12-27, so (`std/special.str`). Test: in the module's test of `logistic`.
+- [x] **820.** **A command cannot be asked how it is used, and an empty `-o` is told nothing.** `strata lint --help` says "'strata lint' has no option '--help'" and ends with 2. `strata build a.str -o ""` compiles it all and then says "failed to write : The system cannot find the path specified."
+  - *Potential solution:* `--help` and `-h` after a command print how it is written and what it does; an empty value is told as one that is not there.
+  - *Note:* found 2026-12-27, as 818.
+  - *Fixed:* 2026-12-27, so (`src/cli/mod.rs`). Test: in `test_bug694_a_slip_at_the_command_line_is_told_what_was_meant`.
+- [x] **821.** **`std.json` does not say of every text that is cut off that it ends too soon.** `Why.Ended` is "The text ends too soon", and a text cut off in a string, an array or an object has it. One cut off in `tru`, `nul`, `-`, `1.` or `1e+` had `Unexpected` or `BadNumber`, so a program that waits for the rest of what it is sent takes some of the beginnings of a right text for wrong ones.
+  - *Potential solution:* a word that is right as far as the text goes, and a number that wants a digit where the text ends, are `Ended`.
+  - *Note:* found 2026-12-27, by going back over things noticed and not looked into.
+  - *Fixed:* 2026-12-27, so (`Reader.word`, `Reader.no_number`, `std/json.str`). Test: `bug821 a text that is right as far as it goes is said to end too soon`, every beginning of one text.
+- [x] **822.** **A value that may be null, given for an interface, is told of a missing method.** With `x: ?RW`, `let y: R = &x` says "type '?RW' does not implement interface 'R': missing method 'read'", which `RW` has. Everywhere else a `?T` in the place of a `T` is told "it may be null: check it first".
+  - *Potential solution:* say so there too.
+  - *Note:* found 2026-12-27, as 821.
+  - *Fixed:* 2026-12-27, so (`src/sema.rs`). Test: in `test_bug812_an_interface_with_a_function_of_other_types_is_told_of_them`.
+- [x] **823.** **An editor does not offer `in`, `distinct` and `align`.** Completion has a list of its own of the language's words, and these three are not in it.
+  - *Potential solution:* add them.
+  - *Note:* found 2026-12-27, as 821.
+  - *Fixed:* 2026-12-27, so (`src/lsp.rs`). Test: in `test_completion_offers_the_builtins_that_exist`.
+- [x] **824.** **`strata doc` of a folder with no modules says nothing, and rails names the wrong thing it could not open.** `strata doc empty` prints nothing and ends well, where `strata lint empty` says "no .str files under empty". `strata rails --memory nofolder/x.str` says it failed to open `nofolder`, in full, and nothing of `x.str`, which `strata check` names.
+  - *Potential solution:* the one as `lint`, the other as `check`.
+  - *Note:* found 2026-12-27, as 821.
+  - *Fixed:* 2026-12-27, so (`src/cli/tools.rs`, `rails/src/main.rs`). Tests: in `test_bug694_a_slip_at_the_command_line_is_told_what_was_meant`; rails' `bug824_a_file_in_no_folder_is_named`.
+- [x] **825.** **A `BitSet` resized to 0 keeps its first 64 bits.** `resize` says "Those past a smaller end are gone". `BitSet.new` makes 64 bits where fewer than 1 are asked for, and `resize(0)` put the old ones in them, so the set is not empty after, nor when it is made larger again.
+  - *Potential solution:* put none in where fewer than 1 are asked for.
+  - *Note:* found 2026-12-27, by a trial that holds each collection to what it says of its room.
+  - *Fixed:* 2026-12-27, so (`std/bitset.str`). Test: `bug825 a set made to hold nothing holds nothing`.
+- [x] **826.** **`Regex.is_match` finds nothing in the middle of a letter.** `\B` in `a€a`: `find` says there is no match, `is_match` says there is one, since no word starts or ends between the bytes of the `€`. `find_from` goes on where nothing was found in the middle of a code point; `is_match` did not look where it was.
+  - *Potential solution:* where the place is in the middle of a code point, ask `find`.
+  - *Note:* found 2026-12-27, by a trial that holds `std.regex` to Rust's `regex` over random patterns and texts (`\B` alone was wrong, in some 30 of 180,000 patterns).
+  - *Fixed:* 2026-12-27, so (`std/regex.str`). Test: `bug826 whether there is a match is asked as the match is`.
+- [x] **827.** **A function that a type does not have is told as something else.** `sync.WaitGroup.new()` was told "`sync.WaitGroup` is a type, not a value; a variable of it is written `let x: ...`", where the same slip on a type of the file's own says "the type `P` has no function `new`". So were `i64.parse(s)`, a function of another module's type that is not `up`, and `vec.Vec[i64].new(..)`, whose types stand after the function's name in Strata.
+  - *Potential solution:* one look at what the call goes through, whichever module the type is of; with the types in the wrong place, say where they go; suggest a near name, as elsewhere.
+  - *Note:* found 2026-12-27, by the slips made in writing trials.
+  - *Fixed:* 2026-12-27, so (`src/sema.rs`, `no_function_of_a_type`). Tests: in `test_a_types_function_used_above_its_declaration_is_named`.
+- [x] **828.** **`env.args` leaves out an empty program name.** A command line that begins with a space has an empty name in a C program's `argv`, which `args` says it follows. It skipped the space and took the first argument for the name, so every argument moved down one place and the first was read without the rules for quotes in one.
+  - *Potential solution:* skip spaces before an argument, not before the name.
+  - *Note:* found 2026-12-27, by a trial that holds `env.args` to a C program's `argv`. A program is seldom started so.
+  - *Fixed:* 2026-12-27, so (`std/env.str`, `split`). Test: `bug828 a command line is split as a C program's is`.
+- [x] **829.** **A variant misspelt in an expression gets no "did you mean".** `Color.Rde` said only "has no variant 'Rde'", where the same slip in a pattern, or in a field's name, is told the near one. So was a field in `offsetof`. And where no name is near, as `proc.Stdio.Null` for `Discard`, nothing said what there is; a slice's fields are listed.
+  - *Potential solution:* one ending for all of them: the near name, or all of them where they are eight or fewer.
+  - *Note:* found 2026-12-27, by the slips made in writing trials.
+  - *Fixed:* 2026-12-27, so (`src/sema.rs`, `near_or_all`; `src/sema/pattern.rs`). Test: `test_bug829_a_field_or_variant_that_is_not_there_is_told_with_those_that_are`.
+- [x] **830.** **A misspelt method, module, type or word of the language gets no "did you mean".** Of 215 uses of a name in a program that has one of each kind, each misspelt by a letter, 56 were told only that the name is not there: a method (`record.toal()`), an interface's, a method's type, a module, a type of the language, a type parameter, a built-in, a loop's label. So were `retrun` and `fnn`. And two letters side by side the wrong way round counted as two slips, too many for a name of three.
+  - *Potential solution:* the near name in each of these places, out of those that can stand there; two letters swapped are one slip.
+  - *Note:* found 2026-12-27, by a trial that misspells each name in turn. An unknown module in a type now says which `use` brings it in, as in an expression.
+  - *Fixed:* 2026-12-27, so (`src/sema.rs`, `src/sema/{pattern,untaken}.rs`, `src/module.rs`, `src/parser.rs`; the language's words are one list in `src/lexer.rs`). 1 of the 215 is left, a parameter misspelt where it is declared. Test: `test_bug830_a_name_a_slip_away_is_told_whatever_it_names`.
+- [x] **831.** **A lost `}` is told far from where it is lost, in words that do not name it.** With the `}` of an `if` left out, the next function got "expected '(', found `other`", a type "expected expression, found `type`". One `}` too many ended the function early, and the line after was "expected top-level item". An `else` left without its `if` was told to stand on the line of the `}` before it, where it stood.
+  - *Potential solution:* where a file does not parse, find by the indentation of the lines the first brace that does not fit, and name its line.
+  - *Note:* found 2026-12-27, by a trial that leaves out or doubles each sign of a program in turn.
+  - *Fixed:* 2026-12-27, so (`uneven_braces` in `src/parser.rs`; only after an error, so a program that parses pays nothing). Tried on 1,219 copies of files of `std` and `kit` with one `}` lost or added: the right one is named in 1,215, none in 4, a wrong one never. A named function in another function says how it is written. Test: `test_bug831_a_brace_that_is_lost_or_one_too_many_is_named`.
+- [x] **832.** **A failed `assert` shows the texts in its condition with their blanks squeezed.** `assert(id(s) == id("a   b"))` was printed as `id("a b")`, wrong just where blanks are what differs; and a `//` comment in a condition over several lines was run into it.
+  - *Potential solution:* put the condition on one line word by word, as the lexer reads it.
+  - *Note:* found 2026-12-27, reading the reports of a dozen odd failures.
+  - *Fixed:* 2026-12-27, so (`one_line` in `src/sema.rs`). Test: `test_bug832_a_failed_assert_shows_the_texts_in_it_as_written`.
+- [x] **833.** **`strata test` says `ok (cached)` of a test that would fail, in five more cases.** A test that opens a file with `fs.Open.Append` or `CreateNew` and goes by what was there; one that reads `env.all`, when a variable has been added; one that asks `fs.read_link`; one that goes by whether `fs.rename_file` or `fs.remove_file` found the file; and one that read a file which changed later in the same run, by another test or an editor: what it read is recorded while the tests after it run, so the pass was kept for contents the test never saw.
+  - *Potential solution:* follow the first four like the rest; do not keep a pass when something the test read has a time after the run began, as Go's cache does.
+  - *Note:* found 2026-12-27, by a trial that changes files, variables, modules and tests at random and runs every kept pass again without the cache.
+  - *Fixed:* 2026-12-27, so (`changed_since` in `src/cli/testcache.rs`, `std/fs.str`, `std/env.str`). None of the kept passes of the trial is wrong after it, and as many of `std`'s own tests are kept as before. Left: a file that was there, was read, and was taken away later in the run counts as one that was never there. Test: `test_bug833_a_pass_is_kept_for_what_the_test_read_and_no_later_state`.
+- [x] **834.** **A test whose output ends with a byte 2 and no line end is missing from the report.** `strata test` learns of a pass by a line of the program's that begins with that byte. With such a byte before it on the line the whole was taken for output: the test was neither passed nor failed nor counted, and the run was good.
+  - *Potential solution:* a mark holds no such byte itself, so it begins at the last one of its line.
+  - *Note:* found 2026-12-27, by random tests that print anything, read back from `--json`.
+  - *Fixed:* 2026-12-27, so (`src/cli/testrun.rs`); 500 such tests are all told of, with what they printed. Rails looks for the pass itself in the output, and had no such fault. Test: `test_bug834_a_test_that_prints_the_byte_of_a_mark_is_still_told_of`.
+- [x] **835.** **"Check it first" is said of a `?T` on the very line that checks it.** After `&q` a check of `q` shows nothing, as a write through the address could make it null; `if q != null { q.* = 3 }` was then refused with the advice to write just that.
+  - *Potential solution:* say that its address is taken, and to check a copy.
+  - *Fixed:* 2026-12-27, so (`maybe_null` in `src/sema.rs`). Test: `test_bug835_a_check_that_cannot_help_is_not_asked_for`.
+- [x] **836.** **An editor has no answer for one name in five.** "Go to definition" and hover gave nothing for a module (`use std.mem`, `mem.x`), a field after an index or a call (`spots[1].row`, `f(x).row`), a field's name in a record made or taken apart, a variant in an arm (`Round(n) =>`), a type parameter, a parameter of an `extern`, and what a module hands on with `up use` of another.
+  - *Potential solution:* find where a receiver begins by its brackets and not by its letters alone; a module is its file; the record and the matched value are found back from the name.
+  - *Note:* found 2026-12-27, by asking for 9,856 names of 40 real files: 1,815 had no answer, though none had a wrong one.
+  - *Fixed:* 2026-12-27, so (`answer_at` in `src/lsp.rs`, `src/lsp/lookup.rs`). 347 are left, and no answer leads to a wrong name: folders in a `use`, what is built in (`.len`, the `.x` of a vector), and names where they are declared. Test: `test_bug836_an_editor_leads_from_every_name_that_is_declared_somewhere`.
+- [x] **837.** **The fuzzers miss most mistakes there could be in how loops become rows.** Of 29 put into `src/turns.rs` on purpose, `fuzz_shapes` found 13 in at most 60 programs, six of them in one program alone, and those that asked whether turns need one another it did not find at all: its loops are large, and one that needs what a turn before it gave is then left as it is.
+  - *Potential solution:* small loops, one or two statements each, of just those things.
+  - *Note:* found 2026-12-27, after M482, by building compilers with the mistakes in. The compiler itself had none: 110,000 such loops gave what the `--debug` build gives.
+  - *Fixed:* 2026-12-27: `tools/check/fuzz_small.py`, which finds 23 of the 29; `fuzz_shapes` finds two of the others, one shows by luck, and three change no program that is right.
+- [x] **838.** **Three things the optimizer has to ask are asked by no test.** Whether a search counts before its last question (`src/opened.rs`), whether a loop that is worked again to settle its total has written meanwhile (`src/turns.rs`), and whether the numbers a `match` tests for fit in one word (`src/opt.rs`). Without them programs give wrong answers, and nothing said so.
+  - *Potential solution:* a test for each.
+  - *Note:* found 2026-12-27, by taking away 987 parts of the passes' conditions one at a time. The compiler asks all three rightly.
+  - *Fixed:* 2026-12-27, so (`tests/loops.str`, `tests/patterns.str`). Most of the others that nothing notices cost speed or room and no answers; those that no program of the fuzzers comes to are not judged.
+- [x] **839.** **A slice that cannot be is taken without a word.** `a[1..5]` of an array of 2, and `a[2..1]` of anything, were accepted and stopped a `--debug` program or read past the array in another, where `a[5]` has long been refused.
+  - *Potential solution:* bounds that are written out, or constants, are looked at when compiling, as an index is.
+  - *Note:* found 2026-12-27, by writing a wrong program for each rule of the checker that no test asked for.
+  - *Fixed:* 2026-12-27, so (`src/sema.rs`; a part of a generic function that a size never comes to is not looked at).
+- [x] **840.** **What the checker says is untrue or in no words of the language.** A local in a length (`[0; n]`) was "undefined"; a constant further down in backticks too; `Vec` was to be brought in by `use std.Vec`; a choice was a "union" and what is matched a "scrutinee"; `x <<= 1` on a float asked for an `i64`; a bound that is no `i64` was not pointed at; a `loop try` over what cannot fail spoke of `null`. And `extern ""`, `up test "a"`, `up bench` and `up assert` were taken.
+  - *Potential solution:* say what is so; refuse the four.
+  - *Note:* found 2026-12-27, with 839.
+  - *Fixed:* 2026-12-27, so.
+- [x] **841.** **A `?i64` goes into foreign code by two of three ways.** SPEC.md refuses in a foreign signature what may be missing and is no pointer. Functions imported were asked; an `extern fn` defined here, and the type `extern fn(?i64)`, were not, nor was a `distinct` type made of one.
+  - *Potential solution:* one rule for all three.
+  - *Note:* found 2026-12-27, by trying each thing SPEC.md and REFERENCE.md say is refused.
+  - *Fixed:* 2026-12-27, so. Nothing in the repository did it.
+- [x] **842.** **The address of a value with no name leaves the function.** `return [a, b][..]`, `return &P { x: 1 }`, `return make()[..]` and `G = &make()` were accepted, and what was read there later was whatever had been written over it. So was keeping one from a loop's turn. The escape check knew the locals by name, and of such a value only what it holds.
+  - *Potential solution:* such a value is a local of the block it is written in, and goes no further than one.
+  - *Note:* found 2026-12-27, with 841. `strata rails --memory --exact` finds it as it happens.
+  - *Fixed:* 2026-12-27, so (`src/escape.rs`). One test in the repository did it (`kit/anim/rig.str`), with no harm yet.
+- [x] **843.** **`-x` of an unsigned number wraps without a word in a `--debug` build.** `-x` of a `u8` holding 5 gave 251, though `0 - x` stops the program, and a constant `-(5 as u8)` is refused.
+  - *Potential solution:* it stops as every result that does not fit its type does, and is refused where it is known when compiling.
+  - *Note:* found 2026-12-27, with 841.
+  - *Fixed:* 2026-12-27, so (`src/ir.rs`, `src/sema.rs`); `0 -% x` is the one that wraps.
+- [x] **844.** **A `--debug` build watches a `let` changed through its address, and not the other names that cannot be assigned to.** The number a loop counts by, what a pattern binds in an arm and what a `catch` is given are refused on the left of `=`, but `let p = &i  p.* = 5` changed them in every build without a word, and with it how often the loop turned.
+  - *Potential solution:* they are watched as a `let`, a parameter and a loop's copy of an item are.
+  - *Note:* found 2026-12-27, with 841.
+  - *Fixed:* 2026-12-27, so (`src/ir.rs`, `src/ir/pattern.rs`).
+- [x] **845.** **Rails' exact engine says of three sound programs that they deadlock, race or leave a thread behind.** A thread that waits on a timer (`WaitForSingleObject`) which another sets only then was put to sleep for as long as was known when it began: "sleeps for ever", or a wait that ran out. What was written before `SetWaitableTimer`, and before a one-time setup that failed and became another thread's, "raced" with what was read after. And a thread the program started itself and waited for was "without joining" while its handle was open.
+  - *Potential solution:* a thread waits for the timer, as for an event; both hand on what came before; a thread waited for is joined.
+  - *Note:* found 2026-12-27, by putting 386 mistakes into rails on purpose, one at a time: its tests never asked 104 of them, and these are what was behind.
+  - *Fixed:* 2026-12-27, so (`rails/src/exact/threads.rs`). Two error numbers with it: `HeapReAlloc` in place that has no room, and `FlsGetValue` of a slot there is not.
+- [x] **846.** **Rails' compiled engine finds races where Windows puts two threads in order.** By a timer that is set, a barrier (`EnterSynchronizationBarrier`), `InitOnceExecuteOnce` and a call queued to a thread (`QueueUserAPC`): none was in its list of calls that hand on what was written.
+  - *Potential solution:* they are; of the last two, the function that is given takes what was handed over and hands on.
+  - *Note:* found 2026-12-27, with 845.
+  - *Fixed:* 2026-12-27, so (`rails/src/compiled/mod.rs`). What is said after such a call is still a race.
+- [x] **847.** **`rails --static` passes over most ways to copy a lock, and to drop what must be freed.** A lock was seen copied by `let`, `=` and a call, and not by `return`, a loop, a pattern, an array, a pair, a record or an `if`; and only a `Mutex`, no `RwLock`, `Once`, array or choice of them. A value was seen dropped where a `let` had it from a call, and not from an `if` or a `match`, in a `?T`, bound by a pattern, or with no name at all (`list().push(1)`).
+  - *Potential solution:* one question for every place a value is copied, and one for every place a value made here gets a name.
+  - *Note:* found 2026-12-27, with 845. Over 3,000 files of `std`, the tests and the kits this found one more, `tests/measure/compress_files.str:62`, and took back three false ones: what is made of a value in an arena lies there too.
+  - *Fixed:* 2026-12-27, so (`rails/src/stat/mod.rs`).
+- [x] **848.** **`rails --threads --exact` misses a race where one atomic store replaces another.** One thread writes a value and stores 1 with `Release`; a second stores 2; a third loads the 2 with `Acquire` and reads the value. What the first released went with its 1, so the read is a race; rails had it handed on by the 2.
+  - *Potential solution:* a store takes the place of what was released there; an add, an exchange or a compare-exchange keeps it.
+  - *Note:* found 2026-12-27, by trying 64 ways to put a third thread between two. The 7,825 ways to hand a value from one thread to another by an atomic, with every order and fence, were all judged right by both engines.
+  - *Fixed:* 2026-12-27, so (`rails/src/exact/race.rs`). The compiled engine keeps what was released, for it cannot tell which of two stores came last; REFERENCE.md says so.
+- [x] **849.** **Four of Windows' calls give another answer on rails' exact engine.** `VirtualAlloc` that commits inside a block gave the address asked and not its page's, and "committed" past the block's end, where Windows refuses (487). `GetFullPathNameW` gave a path with `..` in it to a buffer Windows calls too small. `FindFirstFileW` said "not found" (2) of a name with a slash after it (87) and of no name (3). `FlsGetValue`, of a slot there is not, said no error.
+  - *Potential solution:* as Windows does.
+  - *Note:* found 2026-12-27, by two programs of some 200 odd calls, each printing what the call gave and the error it left, run by themselves and on rails. The rest agree.
+  - *Fixed:* 2026-12-27, so (`rails/src/exact/shims.rs`, `host.rs`). The two programs are a test now (`rails/tests/as_windows/`), which sets the two side by side.
+- [x] **850.** **A rewrite the lint offers loses a comment.** `V.Say(j) /* why */ if j == "a" => ...` became `V.Say("a") => ...`: a comment between a pattern and its `if` went with the `if`. A fix that would lose a comment is not to be offered.
+  - *Potential solution:* the comments are counted from the pattern's end, not from the `if`.
+  - *Note:* found 2026-12-27, by putting 438 mistakes into the tools on purpose: no test asked what the rewrites do with comments in odd places. Then 4,300 rewrites of programs in odd layouts were tried; this was the one fault.
+  - *Fixed:* 2026-12-27, so (`src/lint/patterns.rs`). Its test puts a comment in every gap of each kind of rewrite.
+- [x] **851.** **After a dot, the editor offers the wrong names, or none.** After `w.`, a `w` of an interface, it offered every member of every type in the file and none of the interface's; the same after a call (`out().`), a value in brackets, and a type parameter (`T.`). In a function no check had types for (a generic one nothing calls), `m.` could be answered by another function's `m`. A module that hands on another (`up use`) offered that one's name and none of its items, and a module's own tests nothing of it. Never offered at all: `count`, `from` and `parse` of a choice, `name` and `text` of its value, a plain function that takes the value first (`a.add(b)`), and a choice's variants where an arm's pattern begins. An interface's own function had no hover, no definition and no signature either.
+  - *Potential solution:* an interface is a type with functions as others are; the receiver is found from the tokens in one way for all the editor asks; and where a name is declared with its type, that is its type.
+  - *Note:* found 2026-12-27, by cutting several thousand names out of `std`, the kits and the examples one at a time and asking the editor for them. What is still not offered is what cannot be known: a name being declared.
+  - *Fixed:* 2026-12-27, so (`src/lsp.rs`, `src/lsp/lookup.rs`, `src/lint.rs`).
+- [x] **852.** **A type parameter cannot be renamed, and a rename can break a program.** `T` was "not declared in this file", and was not offered while typing. A function an interface asks for was taken for one of the module's: renaming it left the types that have it behind. A parameter could take the name of one beside it that nothing reads (`f(a: i64, b: i64)`), which does not compile.
+  - *Potential solution:* a type parameter is a name of its item; an interface's function is a member, which is not renamed; and a name declared beside another may not take its name.
+  - *Note:* found 2026-12-27, with 851 and by some 620 renames, the programs built or checked again.
+  - *Fixed:* 2026-12-27, so (`src/names.rs`, `src/lsp.rs`).
+- [x] **853.** **In a `--debug` build, a debugger shows a variable what is another's.** Variables whose use does not overlap share memory, and a debugger reads a name after its last use too: `first` showed the numbers of `second` from the line after `first` was last read. The values were wrong without a sign of it.
+  - *Potential solution:* a name keeps its memory for as long as it can be named, and shares it only then.
+  - *Note:* found 2026-12-27, with a small debugger that stops generated programs at known lines and compares every variable with what it must be: 45 of 60 programs had a wrong one, with 854. After it none of 650, some 60,000 values.
+  - *Fixed:* 2026-12-27, so (`share_slots`, `src/codegen/emit.rs`). A release build is unchanged.
+- [x] **854.** **A parameter larger than 64 bytes is missing in a debugger.** The function reads it where its caller has it, without a copy, and the name went with the copy.
+  - *Potential solution:* a `--debug` build keeps the copy, as it keeps every other named local.
+  - *Note:* found 2026-12-27, with 853.
+  - *Fixed:* 2026-12-27, so (`use_callers_copy`, `src/opt.rs`).
+- [x] **855.** **A debugger shows every variable of a function at every line of it.** The `.pdb` had them all for the whole function: those not declared yet, with whatever was there, those of blocks already left, and two of one name with nothing to say which was meant.
+  - *Potential solution:* each statement's mark says what can be named there, and the `.pdb` has blocks in one another made from that.
+  - *Note:* found 2026-12-27, with 853. Kept as a tree, a scope being the one before it and one name more: with a list of names for each statement a function of 8,000 `let`s took 138 s to build; it takes 2.3 s, as before.
+  - *Fixed:* 2026-12-27, so (`src/ir.rs`, `src/inline.rs`, `src/codegen/emit.rs`, `src/linker/pdb.rs`).
+- [x] **856.** **A release build reads an old number where a loop's turn has just written it as another type.** `p[2 * i] = a  p[2 * i + 1] = b  s += (^p[2 * i] as *f32).*`: worked as rows, the last read gave what was there before the turn. So did a byte of a `u16` just written. The debug build was right.
+  - *Potential solution:* a turn that reads some of the bytes that it has written, as something else, goes a turn at a time.
+  - *Note:* found 2026-12-27 by reading `src/turns.rs`. Places side by side came with M482, after 1.11.0; places by themselves were compared.
+  - *Fixed:* 2026-12-27, so (`Turn::grouped`). `tools/check/fuzz_small.py` writes such loops now, and those of 857 and 858: 8 of 12 of its new programs were wrong before, and none of 160 after.
+- [x] **857.** **A release build mixes up two arrays that overlap, where a loop writes one as numbers and reads it as floats.** With `p[2 * i]` read as an `f32` and then written with `p[2 * i + 1]` as whole numbers, the read stood for the pair, so that nothing asked whether what is written lies over another array the loop reads.
+  - *Potential solution:* where one of two side by side is written, that one stands for them.
+  - *Note:* found 2026-12-27, with 856. After 1.11.0 as well.
+  - *Fixed:* 2026-12-27, so (`Turn::grouped`, `src/turns.rs`).
+- [x] **858.** **A release build takes a pointer that may lead to either of two local arrays for one that leads to the last.** `if c { p = ^b[1] } else { p = ^a[1] }` and then `p[i] = b[i] + 3`: `p` was taken to lead to `a` alone, so the loop was done as rows, each reading what a turn before should have changed.
+  - *Potential solution:* a pointer given its place at several places leads to a slot only where all of them do.
+  - *Note:* found 2026-12-27, with 856. In 1.11.0 and before it. The other passes that follow addresses into the frame trust only values that are written once.
+  - *Fixed:* 2026-12-27, so (`private_slots`, `src/turns.rs`).
+- [x] **859.** **A release build drops a function that only stores under a condition in a loop.** `loop i in 0..64 { if T[i] > 5 { G[i] = T[i] * k } }` in a function of its own did nothing at all: the loop becomes rows whose stores write some lanes alone, and that store was not among the instructions that write memory, so the function counted as one that does nothing. Within one function, what was read or stored before such a loop was taken for what is there after it.
+  - *Potential solution:* one list of what writes memory (`joined::writes_memory`), asked wherever that is the question.
+  - *Note:* found 2026-12-27 by reading, after 858. The instruction came with M482, after 1.11.0. Four passes had a list of their own without it, and two more had one that was right.
+  - *Fixed:* 2026-12-27, so (`src/inline.rs`, `src/once.rs`, `src/opt.rs`, `src/wide.rs`). `tools/check/fuzz_small.py` writes such functions now, over arrays of the module: 21 of the first 24 programs of them were wrong before, and none after.
+- [x] **860.** **A release build puts 0 into an array of the function's own where a condition does not hold.** `var own: [96]u32 = [77; 96]`, then `loop i in 0..n { if g[i] < 5 { own[i] = own[i] + 1 } }` with a count known only as the program runs: each place whose condition was false came out as 0. Such an array is written whole, with its old value where there is no new one. Where the pass could not tell that all of the places lie in the array, it read the old value only where the condition holds, which gives 0 in the other lanes, and wrote that.
+  - *Potential solution:* what is read lane by lane is written lane by lane as well.
+  - *Note:* found 2026-12-28 by whole programs of small functions that share their arrays and mix every kind of loop. It came with M482, after 1.11.0.
+  - *Fixed:* 2026-12-28, so (`src/turns.rs`, where `masked` is set). `tools/check/fuzz_small.py` writes such arrays now: 13 of 168 programs were wrong before, none after.
+- [x] **861.** **A release build works with what a small array was changed to, not with the items taken from it before.** `let (a, b, c, d) = (r[0], r[1], r[2], r[3])`, then `r = r * 2.0`, then `o = [a * k, b * k, c * k, d * k]` in a loop: `o` was made of the new `r`. Four such items worked alike become one instruction on the whole array, and nothing asked whether the array was still what it was when they were taken.
+  - *Potential solution:* the items count among what the group is made of, so that a write between them and the group keeps the group as it is.
+  - *Note:* found 2026-12-28 by reading `src/wide.rs`. 1.11.0 has it.
+  - *Fixed:* 2026-12-28, so (`parts`, `src/wide.rs`). `tools/check/fuzz_small.py` writes such programs now: 5 of the first 10 were wrong before, none after.
+- [x] **862.** **A failed `assert` shows a text of two lines with a space where the line ends.** `let a = "one two"` and `assert(a == r"one` / `two")` print `assert(a == r"one two") failed` and `a: "one two"`: two texts shown alike, said to differ. And a note in the condition that holds a quote or a parenthesis (`// it's so`) takes the value's name: it is shown as `left: 8`.
+  - *Potential solution:* such a text is written as one of one line is, `"one\ntwo"`; and parentheses are counted among the condition's words, not its characters.
+  - *Note:* found 2026-12-28 by reading what twenty-seven failing asserts print. What 832 left; its test asked for the space.
+  - *Fixed:* 2026-12-28, so (`one_line`, `src/sema.rs`; `with_parentheses`, `src/sema/explain.rs`).
+- [x] **863.** **A loop with some thirty lines that each read a value twice is never built.** `x = x ^ (x *% 3)` thirty times in a loop, as the rounds of a hash are written out: 24 lines take a second, 30 more than eight, and each line more twice as long. What decides whether the loop becomes rows asks how large each value can be (`Turn::range`, `src/turns.rs`), and asked it again of all a value is made of each time the value is read.
+  - *Potential solution:* what was found of a value is kept.
+  - *Note:* found 2026-12-28 by `try-growth-of-builds.py`, which builds eighty shapes of program at growing sizes. 1.10.5 has it; a `--debug` build does not.
+  - *Fixed:* 2026-12-28, so. Of 71 kinds of loop, 17 were not built in two seconds at 24 lines; all are now in under one at 200. 262 other programs are built to the same code as before.
+- [x] **864.** **A loop with hundreds of places takes minutes to build.** `b[i + 1] = a[i + 1]` and so on, 440 lines: 27 seconds; 640: more than a minute. Each two places that might lie over each other were looked for in a list of all such pairs, 190,000 long, which is thrown away where it is longer than four (`Turn::beside`, `src/turns.rs`).
+  - *Potential solution:* give up at the fifth.
+  - *Note:* found with 863. 1.10.5 has it.
+  - *Fixed:* 2026-12-28, so.
+- [x] **865.** **A function with hundreds of arrays written out in place takes a minute to build.** `if math.any(cmp.le((v & p.*) & struck(p.*, s), [b[56], b[57], ...]))`: 240 such lines take seven seconds, 480 fifty-six. What reads a copy where it was copied from (`read_where_it_lies`, `src/lie.rs`) takes out one copy at a time, and before each looks at every copy there is, reading the whole function twice for each.
+  - *Potential solution:* where each slot is read is noted once, and only those places are looked at; a copy that is read in its own block alone is followed to its last read and no further.
+  - *Note:* found 2026-12-28 by `try-repeated-lines.py`, which writes a line of a fuzzer's program 30 and 120 times.
+  - *Fixed:* 2026-12-28, so: 480 lines take eight seconds, and 1,800 programs are built to the same code as before. Three more walks that looked at everything for each instruction went with it (`constants_outward`, `src/opt.rs`; `truths` and `and_or`, `src/choices.rs`).
+- [x] **866.** **`strata link`, and a program that joins a C object, puts what is aligned to 8,192 bytes at 4,096.** `__declspec(align(8192)) char d8[8]` in C is 4,096 bytes off, and nothing says so: each section of a program starts at a multiple of 4,096 and is placed there by Windows.
+  - *Potential solution:* refuse such an object, as Microsoft's linker does; up to 4,096 is right.
+  - *Note:* found 2026-12-28 by reading the linker. Strata's own `align(N)` goes to 16.
+  - *Fixed:* 2026-12-28, so (`join`, `src/linker/coff_link.rs`).
+- [x] **867.** **A name in a pattern, or a loop's, may keep the address of what ends before it, which a plain `let` may not.** `let (a, n) = match k { 1 => { var x = 5  (&x, 2) } .. }` is taken, and so are the arms of a `match` and `loop v in` a view made in an inner block (SPEC.md, "Addresses, and the block they end with"). Where it is refused, the line told may be one of the inner block. And a record assigned, or given by a `match` or a `catch`, is not told field by field as SPEC.md says: `t = Two { a: &x, b: p }  return t.b` is refused, though `b` is the caller's.
+  - *Potential solution:* ask of these names what is asked of a `let`'s, and keep the fields of such a value apart.
+  - *Note:* found 2026-12-28 by reading `src/escape.rs`. No wrong answer was seen: two blocks of a function do not share a place in its frame today.
+  - *Fixed:* 2026-12-28, so (`outlived_at`, `one_of`, `store`).
+- [x] **868.** **A module's `let` made of more than 65,535 texts is refused, with an error that is not so.** `let T = ["w0", .. "w69999"]` says that it "uses a value that holds an address into compile-time memory"; and a function run when compiling, 960 calls deep with 70 arrays in each, that it "reads or writes outside any value". Each text and local is a numbered piece of memory there, and a number past 65,535 was taken for the mark of a function or a text.
+  - *Potential solution:* the marks are past any number there is: ask only whether there is such a piece.
+  - *Note:* found 2026-12-28 by reading `src/comptime/interp.rs`.
+  - *Fixed:* 2026-12-28, so. Values that need each other, each hundreds of calls down, then ran the compiler off its stack: that is an error of its own now.
+- [x] **869.** **The compiler stops itself (ICE: local 'n' not found) at `$(match n { 1 => 2, n => n })`, with `n` a local.** Whether `$` reads a local from outside was asked by name alone: an `n` declared anywhere inside hid the one outside.
+  - *Potential solution:* go by the names in scope at each place.
+  - *Note:* found 2026-12-28 by reading `outside_local`.
+  - *Fixed:* 2026-12-28, so (`Names`, `src/comptime/interp.rs`): it is refused as `$(n)` is.
+- [x] **870.** **A module's room that nobody has filled, `var a: [1]A = mem.unfilled()`, is refused in `--debug` where `A` has a pointer or a slice in it, and in both builds where it has a function or an interface.** "`a` must be known when compiling, but it uses a value that holds an address into compile-time memory". `type A = { p: ^u8, n: i64 }` builds in release and not in debug, so tests by `--both` stop there; with `p: mem.Allocator` or `p: fn() -> void` neither builds.
+  - *Potential solution:* in debug `mem.unfilled` gives `0xAAAA_AAAA_AAAA_AAAA` in each word, and `value_holds_address` (`src/comptime/interp.rs`) takes every pointer above `1 << 32` for one of its own, an interface always, and a function that is 0. Let none of the marks of an unfilled word count: that pattern, and 0.
+  - *Note:* found 2026-12-28 in a test of `kit/crypto/raw/der.str`, which does without.
+  - *Fixed:* 2026-12-28, so. A `str` alone, which `--debug` refused too, is an empty one.
+- [x] **871.** **One member of a `union` copied to another that lies partly over it comes out wrong.** With `type R = { x: i64, y: i64, z: i64, w: i64, v: i64 }` and `type U = union { a: R, b: { pad: i64, r: R } }`, `u.b.r = u.a` of 1, 2, 3, 4, 5 gives 1, 2, 2, 4, 4, in both builds: the first sixteen bytes are written over the next that are to be read. By a pointer to the union and in a module's variable too.
+  - *Potential solution:* `same_or_apart` (`src/ir.rs`) takes two parts of one variable of one type to be the same or wholly apart. In a `union` they need not be: copy as where two pointers may overlap.
+  - *Note:* found 2026-12-28 by reading `same_or_apart`; no trial had copied between members. `try-overlaps.py` found it in 30 of 60 programs.
+  - *Fixed:* 2026-12-28, so. 950 programs since, each byte compared, and 1,600 that write a union by one member and read it by another.
+- [x] **872.** **An object file in C that asks whether a function is there, `__attribute__((weak)) extern int f(int); .. if (f) f(1);`, is refused.** "not found: `.weak.f.default.go`, which a.obj wants". C's own linkers put 0 there, and libraries count on it.
+  - *Potential solution:* such a name falls back on a number and not on a place (section -1 in the file), and `join` (`src/linker/coff_link.rs`) knows places only. Write the number.
+  - *Note:* found 2026-12-28 by reading `join`.
+  - *Fixed:* 2026-12-28, so, for functions, variables and tables of them, as clang and zig write them.
+- [x] **873.** **A value that C gives back and nobody names can stop the program, where its type asks for a place that is a multiple of 16.** With `type V = align(16) { .. }` and `extern "obj" fn make(n: i64) -> V`, a bare `make(1)` crashes (0xc0000005): C writes the result with an instruction that takes only such places. `try f()` and `f() catch |e| { .. }` do too, where `f` gives `V ! E` or `E ! V`, and `&e` then lies wrong.
+  - *Potential solution:* three stack places in `src/ir.rs` (a value thrown away, a `T ! E` worked out for `try` or `catch`, and the error it names) are always asked for as multiples of 8. Ask for what the type does.
+  - *Note:* found 2026-12-28 by reading how calls are lowered. Strata's own code takes any place, so only C could tell.
+  - *Fixed:* 2026-12-28, so. C asked about 20 other kinds of places since (locals, patterns, loops, globals, threads, containers, four allocators): all right.
+- [x] **874.** **An IPv6 address on network 1,000,000,000 or later is written as `parse_addr` does not read it.** `[::1%4294967295]:80` is what `write_to` gives, whose words are "as `parse_addr` reads it", and `parse_addr` gives null.
+  - *Potential solution:* `number` (`std/net.str`) is asked for nine digits at most, so that 32 bits hold them. Count in 64 and take ten.
+  - *Note:* found 2026-12-28 by reading `std.net`. Windows numbers networks from 1 up, so only an `Addr` made by hand has one.
+  - *Fixed:* 2026-12-28, so. 4,294,967,296 is still refused.
+- [x] **875.** **An empty `Handle` finds a value that is gone, once a slot of a `Pool` was used 2^31 times.** `Handle {}` "finds nothing", but `get` then gives what lay in slot 0, and `remove` takes it out a second time: the length is -1 and the slot is given out twice. A `--debug` build stops the program at that removal instead, "integer overflow in Pool.remove".
+  - *Potential solution:* a slot's count goes from the last, 2^32 - 1, to 0, which is the empty handle's. Go on from 2 (`std/pool.str`, `remove` and `clear`).
+  - *Note:* found 2026-12-28 by reading `std.pool`. One slot is used again and again where values come and go one at a time: at a million a second it takes 36 minutes.
+  - *Fixed:* 2026-12-28, so.
+- [x] **876.** **`time.sleep_ms` of a very low number sleeps, for up to 292 years.** "0 or less" is not to sleep, but -9,223,372,036,855 is no `i64` in nanoseconds, and what is left of it is above 0. A `--debug` build stops the program at the product.
+  - *Potential solution:* ask for 0 or less before the product (`std/time.str`).
+  - *Note:* found 2026-12-28 by reading `std.time`. A program that sleeps until a time it has as "the least there is" does this.
+  - *Fixed:* 2026-12-28, so.
+- [x] **877.** **What a call had taken from an allocator is lost when the call fails.** `io.read_exact` of an input that ends sooner, a `BufferedReader`'s `read_line` whose reader fails within the line, `fs.read_file` and `fs.list_dir` that cannot read to the end, and `utf8.encode_to_str` of what is no character keep the memory and hand back nothing to free it by: 1,200 lines that fail leave 1,199 blocks of the heap, 1 MB. `env.all` leaves the text of each `=C:=C:\folder`, which it does not hand out, also when it succeeds. An arena gives them back with the rest.
+  - *Potential solution:* `errdefer` where an error is returned, a `free` where it is `null`, and look at the first letter of a variable before its text is made (`std/io.str`, `std/fs.str`, `std/utf8.str`, `std/env.str`).
+  - *Note:* found 2026-12-28 by reading `std.io`, then every function of `std` that takes an allocator and may fail.
+  - *Fixed:* 2026-12-28, so.
+- [x] **878.** **`std.json` writes what it then does not read, and says the wrong thing is wrong.** (a) 64 arrays of objects in one another, the innermost empty, are 129 deep: written without an error, and `TooDeep` to read. (b) An array within a choice, `{"Both":[1,[]]}`, counts when written and as a tree, but not when read as a type, which so goes deeper than `MAX_DEPTH`. (c) What it is written to takes no more, a full disk: "its type has no form in JSON". One that takes a part at a time, as a socket may, is held to have failed. (d) An error of writing is always `at` 0, where it should say how deep. (e) `read_over` leaves "the rest", but not of what a `*T` points at: `{"p":{"tag":"z"}}` says that `id` is missing, or makes it the default.
+  - *Potential solution:* count and check where a bracket is opened, in both; a `Why.NotWritten`; ask the writer again while it takes some; keep the depth of the first that was lost; read over a copy of what the pointer points at, for that may be another's too (`std/json.str`).
+  - *Note:* found 2026-12-28 by reading `std.json`.
+  - *Fixed:* 2026-12-28, so. `Why.NotWritten` is new: a `match` on every `Why` needs a line for it.
+- [x] **879.** **`fmt.write` loses text where its writer takes a part at a time.** To one that takes three bytes a call, `"{} and {}"` of 1000000 and "somebody" is `100 an`... with nothing said: `io.Writer.write_str` asks once, and `fmt` does not look at what it answers.
+  - *Potential solution:* `io.Writer.write_str` asks again while some is taken, as `io.copy` and `io.BufferedWriter` do (bug 393).
+  - *Note:* found 2026-12-28 following 878. No writer of `std` takes a part of a short text but a socket set not to wait; one of a program's own may.
+  - *Fixed:* 2026-12-28, so. It costs 2 ns a piece, 14 of a line of seven: what wrote a value went on into the writer by a jump, and has to come back now to look.
+- [x] **880.** **`fs.read_lines` takes a carriage return off the last line where no line feed comes after it.** "b\r" at the end of a file is given as "b", and as "b\r" by `str.lines` and `read_line`, for a `\r` alone ends no line (bug 566).
+  - *Potential solution:* take it off only where a `\n` was found after it (`std/fs.str`).
+  - *Note:* found 2026-12-28 by reading `std.fs`: 566 left this one out.
+  - *Fixed:* 2026-12-28, so.
+- [x] **881.** **A windowed program closed without a word.** REFERENCE says that a `gui` program shows why it stopped in a message box. A crash did, and a `panic` of a release build. In a `--debug` build a `panic`, a failed check (an index out of bounds, an overflow, a block freed twice, a write to a constant) and a failed `assert`, and in a release build a failed `assert`, wrote it to standard error alone, which such a program does not have: its window was gone and nothing said why.
+  - *Potential solution:* what says why hands it to `std.trace`, and `stop` shows it.
+  - *Note:* found reading `std/trace.str`, 2026-12-28. Only a crash and a release `panic` were tested.
+  - *Fixed:* 2026-12-28. `trace.tell` writes a text to standard error and keeps it for the box, and `trace.stop` shows the box; the checks of a `--debug` build, `std.assertion`, the heap's messages and the report of a write to a constant go through them. A check of a `--debug` build is two calls where it wrote out six, so such a program is smaller too (`hello.str` 77 to 67 KB). Test: `test_bug881_a_windowed_program_shows_every_stop`.
+- [x] **882.** **A line that only calls a small function may take no breakpoint in a `--debug` build.** Where the function was written in line and what it was given stood in a register already (`var a: i64 = 2` and then `set(2)`), the line had no place of its own: the store of what was given counted as the line's before.
+  - *Potential solution:* say the call's line again where the function's code begins (`src/inline.rs`).
+  - *Note:* found 2026-12-28 by a trial that sets a breakpoint on every line. The block before the function's code held nothing but the mark of the line, and went away with it.
+  - *Fixed:* 2026-12-28, so. Test: `test_bug882_each_call_written_in_line_keeps_its_line`.
+- [x] **883.** **A long line typed or pasted at a console was cut, with no word.** Windows lets a line be typed only as long as the read that waits for it has room for, and drops the rest. `console.read` asked for 1,024 units at most, so `io.read_line` gave the first 1,022 characters of a longer line; `io.read` into a small buffer asked for less still, and Windows' own least of 256 left 254. A long path, a token or a line of JSON pasted at a prompt lost its end. A file and a pipe were read whole.
+  - *Potential solution:* always ask for much, whatever the program asks for, and give it out of the buffer standard input has.
+  - *Fixed:* what is typed is always read into `std.io`'s own 64 KB buffer and given out from there, and asked for 16,000 units at a time (15,998 characters in a line; C's `fgets` has 4,094). Found by typing random lines into a hidden console (`test_bug883_a_long_line_typed_at_a_console_is_read_whole`).
+- [x] **884.** **A short line of brackets in brackets kept the compiler busy for ever.** What stands after a name in `[` and `]` is first read as types (`max[i64](a, b)`), and as an index if it is none. A list in it, as in `x[[x[[0][0]]][0]]`, was read so again, up to three times at each level: 14 levels took 3 s, 20 would take half an hour, in the editor too. No one writes such a line, but a program that writes programs, or a damaged file, may.
+  - *Potential solution:* remember which brackets hold no types, and read those that do once.
+  - *Fixed:* one function reads the types and keeps where there are none; what follows the bracket is looked at after. 200 levels take 0.1 s (`test_bug884_brackets_in_brackets_are_read_once`).
+- [x] **885.** **Two lists that took their commas differently from all others.** An interface's function could leave out the comma after `self` (`fn go(self x: i64)`), and a call's types could not have one after the last (`first[i64, u8,](1, 2)`), though a type's (`Pair[i64, u8,]`), a function's parameters and a call's values may.
+  - *Potential solution:* ask for the first and take the second.
+  - *Fixed:* so (`test_bug885_commas_where_a_list_has_them`).
+- [x] **886.** **A function in another that uses a variable from around it was told of compile time.** `call(fn(a: i64) -> i64 { return k })`, with `k` a local, said that `k` "has no value yet when this is worked out, in compiling", which is so of a length (BUG 840) and not here.
+  - *Potential solution:* say what is so: a function sees its own variables only.
+  - *Fixed:* so, and that it is given what it needs as a parameter (`test_bug886_a_function_in_another_is_told_that_it_sees_its_own_variables`).
+- [x] **887.** **An object file showed every other one its private names.** Each function and variable of an object made with `--obj` was one that any object could name, `DllMain` and all of `std` among them, so two such objects in one C program were refused by its linker (`duplicate symbol: m5_copy_bytes`). One alone was, where a method `A.b` stood beside a function `A__b`, which are stored alike. `strata link` let it pass.
+  - *Potential solution:* only what is `up`, and a program's entry, can be named by others; the rest is static, as C has it.
+  - *Fixed:* so (`src/linker/coff.rs`). A joined build looked its own table of DLLs and its entry up by such names: it now looks in its own object (`own_place`, `src/linker/coff_link.rs`). `strata ar list` shows only what can be called (`test_bug887_an_object_file_is_one_any_linker_takes`).
+- [x] **888.** **No other linker took an object file that calls Windows.** A function of a DLL was named `kernel32.dll!WriteFile`, which only `strata link` understands, so an object that did no more than print could not go into a C program: `undefined symbol`.
+  - *Potential solution:* the name any linker looks for, `__imp_WriteFile`, as what that one falls back on.
+  - *Fixed:* so, by a weak symbol. Tried with the linkers of Microsoft, LLVM and zig: two objects that print, allocate, have thread-locals and call C, in one C program (the test of 887).
+- [x] **889.** **A choice held in a type made from `u64` could not count past the largest `i64`.** `type Id = distinct u64`, `type K: Id = | A = 9223372036854775807 | B` was told that `B` does not fit `Id`; with `u64` itself it was taken.
+  - *Fixed:* what the type is made from is what counts (`choice_values`; `test_bug889_a_choice_held_in_a_type_made_from_u64_counts_on`).
+- [x] **890.** **`Kind.from(n)` had its number checked twice.** One inside another doubled the time with each level: 20 of them took 4.7 seconds to check, and the next would have taken 9. A warning in the number was told twice.
+  - *Potential solution:* the number is checked once, and what the check gave is used where the `match` it is written as reads it, as elsewhere (BUG 329).
+  - *Fixed:* so (`check_choice_from`). All the other forms were tried in themselves, 24 deep, and in 250 mixtures: none doubles (`test_bug890_a_number_given_to_from_is_checked_once`).
+- [x] **891.** **A generic function hid what its module declares below it from other modules.** `early.f[T]` calls `x.run(4)`, a generic method of the caller's module, which names `early.G[N]`: `cannot embed forward-declared type 'Item' by value before its definition`, though `early` is whole. The body of `f` is checked seeing only what stood above `f`, and the module stayed so while the other module's body was checked inside it. A bound of a function below was not found either.
+  - *Potential solution:* only the module whose body is being checked is seen in part.
+  - *Fixed:* so (`see_names_of`, `src/sema.rs`; `test_bug891_a_generic_function_hides_no_name_of_its_module_from_another`).
+- [x] **892.** **A `let` of a type made from an array could be written.** With `type Row = distinct [4]i64`, `let r = make()`, `r[0] = 5` compiled, as did a write to a parameter, to an item of what a call gave, and to a module-level `let`, where the program then crashed: it writes to a constant.
+  - *Potential solution:* what the type is made from says whether an item is part of the variable, as it does for a plain array.
+  - *Fixed:* so, in the four places that ask (`immutable_assignment_root`, `is_place` and the two that find the variable an address leads to; `test_bug892_a_let_of_a_type_made_from_an_array_is_not_written`).
+- [x] **893.** **A check for null was believed after the same condition wrote null.** `if x != null && (if .. { x = null  true } else { false }) { x.* }` compiled and read address 0; so with `||`, in a `loop`, an `assert`, and an `if` for its value. What `a` shows was taken for shown wherever `a && b` holds, whatever `b` does.
+  - *Potential solution:* of what the left side shows, only what the right side does not write.
+  - *Fixed:* so (`facts_in_turn`, `src/sema.rs`; `test_bug893_a_check_for_null_does_not_outlive_a_write_in_the_same_condition`).
+- [x] **894.** **A `match` guard that wrote null was not seen by the arms.** After `if x == null { return }`, `match n { 1 if (if .. { x = null  true } else { false }) => { x.* } .. }` compiled and read address 0; so did an arm below one whose guard had written it and then failed. Each arm's body started from what was known before the `match`, though the guards had run in between.
+  - *Potential solution:* a guard's writes hold for its own arm and those below it; a body's, for what follows the `match` only.
+  - *Note:* a `match` for its value had it the other way round: what one arm's body wrote was held against the next arm too, and a sound program was refused. The two now go by one rule.
+  - *Fixed:* so (`check_match`; `test_bug894_a_guard_that_writes_null_is_seen_by_the_arms_after_it`).
+- [x] **895.** **`break` in what `$` marks crashed the compiler.** `$(g() catch |_| { break })` in a loop: `break/continue inside loop`. A `return` there was taken, and the program ended with nothing said; a `try` was taken in a test.
+  - *Potential solution:* the value is worked out when compiling, when neither the loop nor the function runs: refuse what would leave it, as outside a function.
+  - *Fixed:* so, with `'break' cannot leave a `$`, whose value is worked out when compiling`. Its own loops and function literals are as before (`test_bug895_nothing_in_a_fixed_value_leaves_it`).
+- [x] **896.** **`f(x) == S.Empty` had its left side checked twice**, where another variant of `S` carries a value. One inside another doubled the time with each level: 22 of them took 9.8 seconds.
+  - *Potential solution:* as for BUG 890.
+  - *Fixed:* so (`test_bug896_a_side_of_an_equality_with_an_empty_variant_is_checked_once`).
+- [x] **897.** **`rows[i].handlers[j](x)` was refused**, as were `make().handlers[0](x)` and `grid[1][0](x)`: `` `handlers` is a field of R, not a method ``, or, with a variable in the brackets, `` `j` is a local variable, which has no value yet when this is worked out ``. The parser reads brackets before a `(` as type arguments, and only after a variable and its fields were they read back as an index (BUG 182).
+  - *Potential solution:* an item, what a pointer points to and what a call gives are values, and no value is a generic function: brackets after one, or after a field of one that has items, are an index.
+  - *Note:* a call of a field that is a `?fn` was told to be `read with no brackets after it`; now that it may be null, and how to check it.
+  - *Fixed:* so (`check_call`; `test_bug897_a_function_in_an_array_of_any_value_is_called`).
+- [x] **898.** **`math.max[u8](n, if c { 1 } else { 2 })` was refused**, `expected u8, found i64`, though a generic function of one's own takes it; and so was `math.max(v, if c { 1.0 } else { 2.0 })` with a `v` of `f32`s, though `v * (if ..)` is not. A call of `std.math` first reads each argument by itself, to see whether one is an array, and that reading was used whatever type was wanted.
+  - *Potential solution:* use the reading only where it is of the type wanted, and read again where it is not.
+  - *Note:* the reading was also dropped where an argument was an array and the function takes arrays, and `math.mul` made one more to see whether its second argument is a vector: `math.mul(a, math.mul(b, ..))` cost three to four times more with each level, 5.5 seconds for 14.
+  - *Fixed:* so, and each reading is handed on (`hand_on`, `src/sema.rs`; `test_bug898_a_call_of_std_math_reads_its_arguments_as_the_type_wanted_and_once`).
+- [x] **899.** **A `match` on a slice could be taken for whole when it was not.** With arms for `[]`, `[_]`, `[_, _]`, `[_, true, ..]` and `[.., false, _]`, no arm takes `[a, false, true, b]`, and nothing was said: the program gave the last arm's value, or stopped in a `--debug` build. Lengths were tried up to one more than the longest arm names, three here, where the second item from the front and the second from the back are one and the same. The other way round, an arm of use only to longer slices was refused as unreachable.
+  - *Potential solution:* try them up to the longest front and the longest back together, from where on no item is in both.
+  - *Fixed:* so (`useful`, `src/sema/pattern.rs`; `test_bug899_arms_that_meet_in_a_short_list_only_do_not_cover_a_long_one`).
+- [x] **900.** **`strata fmt` moved comments out of the lists they were in.** A comment above a function's first parameter, or beside the bracket before it, went into the function's body, and took those of the other parameters along; one beside a foreign function's last parameter went below the declaration. An interface method's parameters, a function type's, a tuple's and a variant's kept none. REFERENCE promises that a comment among parameters keeps its place. And a comment from before a list, put in a block inside that list, had the result formatted another way the second time, so that `--check` refused what `--write` had written.
+  - *Potential solution:* a list begins where what it belongs to begins and ends at its bracket; every list in brackets takes the one way of keeping comments.
+  - *Fixed:* so (`fmt_params`, `fmt_types`, `fmt_plain_list`, `src/fmt.rs`; `test_bug900_a_comment_in_a_list_stays_with_what_it_is_about`). A `return` with no value may now also stand at the end of a guard and where a range starts, as it could before a `,` or a `)`: the formatter took the brackets off it there, and the result did not read back.
+- [x] **901.** **A test that printed no line end had its result put on the same line.** `io.print("abc")` in a test gave `abctest first ... ok`, so whatever reads the results line by line missed that test.
+  - *Potential solution:* end the line before the result, as the list of failures does.
+  - *Fixed:* so (`run_test_file`, `src/cli/build.rs`; `test_bug901_a_tests_result_begins_a_line`).
+
+Found by static review of the optimizer and code generator. Items 902–906 were each reproduced before they were fixed.
+
+- [x] **902.** **A vectorized loop can read a later value of a variable in place of a saved cast.** With `let saved = (x as u8) as i64` when `x` is 5 and a later assignment of 9 to `x`, `out[i] = (saved ^ i) as u8` should start with 5. Where the two writes share a register, `Reader::before` records the cast even though the register has several definitions. `Turn::uncut` can then use 9 for the byte lanes (`src/turns.rs`).
+  - *Potential solution:* keep the range of the cast result, but record the source in `cuts` only if it has one definition outside the loop. Check both the vectorized part and the scalar remainder with 33 items.
+  - *Note:* reproduced where the second write is on some ways only (`if k > 3 { x = b }`): `9 8` for `5 4`. A variable written again on every way is two registers by then. None of the fuzzers wrote this shape; `try-cut-then-written.py`, a new trial, has it in 13 of 40 programs.
+  - *Fixed:* 2026-12-28, by asking whether anything writes the variable between the cast and the loop (`Reader::same_since`, `src/turns.rs`; `test_bug902_a_loop_reads_what_was_cut_and_not_what_came_after`). One definition was too much to ask: it made `kit.compress` and `kit.audio` keep a value more. 440 new random programs agree with `--debug`.
+- [x] **903.** **Stepping an address can end an integer loop early.** `counted` in `src/stepped.rs` accepts `base +% (i << 30)` even when nothing reads or writes memory through it. The value repeats every 2^34 steps. For `loop i in 0..n` with `n` equal to 2^34 + 1, the end value computed by `step` is reached after one iteration. With `base` zero, a body that returns the first nonzero value should reach the second iteration and return 2^30.
+  - *Potential solution:* keep the count for the loop test unless the stride and trip count prove that the stepped value cannot reach the end early.
+  - *Note:* reproduced with a sum that is read in the loop alone: a count of 1 for 6. In the example above the sum is returned, and such a loop keeps its count.
+  - *Fixed:* 2026-12-28, by leaving sizes that 2 goes into more than 8 times to the count: the rest come round after 2^56 turns, half a year (`ROUND`, `src/stepped.rs`; `test_bug903_a_sum_that_comes_round_does_not_end_its_loop`).
+- [x] **904.** **A shift by 31 can panic the compiler when it steps addresses.** For `base +% (i << 31)`, `counted` accepts a stride of 2^31, but `step` expects it to fit in an `i32` (`src/stepped.rs`).
+  - *Potential solution:* check the conversion in `counted` and decline the transformation if it fails.
+  - *Fixed:* 2026-12-28, by the limit of 903; its test has both.
+- [x] **905.** **Each use of a shared comparison result can double the work of vectorizing a loop.** Start `x` and `mask` from two comparisons cast to `i64`, repeat `x = x ^ (x & mask)` 30 times in the loop body, then add `x` to a running total. Each assignment adds only two nodes, but `Turn::is_answer` visits the previous expression twice and `Rows::bits` can emit it twice (`src/turns.rs`, related to BUG 863).
+  - *Potential solution:* remember the answer for each node and reuse each mask within the row being emitted. Extend the test for BUG 863 with this reduction.
+  - *Note:* 20 lines took 1.7 seconds to build and 24 took 26.
+  - *Fixed:* 2026-12-28, so: 60 are built at once (the test for BUG 863 has them).
+- [x] **906.** **A stack probe can touch the wrong page when omitting RBP brings the allocation to 4096 bytes.** With a 4096-byte frame and one saved general register, `emit_function` decides whether to omit RBP at 4088 bytes, then raises the subtraction to 4096. Before RSP moves, `frame_up` already adjusts both probe addresses as if it had moved. Both probes then read at `RSP - 8` instead of `RSP - 4096` (`src/codegen/emit.rs` and `src/codegen/x86_64.rs`).
+  - *Potential solution:* use the final allocation size when deciding whether to omit RBP, or address the probes directly from the current RSP.
+  - *Note:* the machine code is as described, and no program could be made to fail by it: a touch at `RSP - 8` is within a page of the lowest that such a frame goes on to use.
+  - *Fixed:* 2026-12-28, by deciding with the final size (`src/codegen/emit.rs`; `test_bug906_the_pages_of_a_frame_are_touched_where_it_will_be`).

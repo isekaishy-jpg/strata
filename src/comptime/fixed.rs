@@ -183,9 +183,9 @@ pub fn work_out(program: &TypedProgram, ir: &mut IrProgram) -> Result<(), Diagno
         if std::mem::replace(&mut seen[f], true) {
             continue;
         }
-        // The report of a fault, which is no function here, calls it.
+        // The report of a fault, which is no function here, calls them.
         if Some(f) == ir.trace_stop {
-            ways.extend(ir.trace_stop_from);
+            ways.extend(ir.trace_stop_from.into_iter().chain(ir.trace_tell));
         }
         let mut named = Vec::new();
         for ins in ir.functions[f].blocks.iter().flat_map(|b| &b.instrs) {

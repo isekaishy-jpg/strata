@@ -11,6 +11,6 @@ zig cc -c -O2 -g0 -fcommon -fno-sanitize=undefined one.c -o one.zig.obj
 zig cc -c -O2 -g0 -fcommon -fno-sanitize=undefined two.c -o two.zig.obj
 ```
 
-and `weak.c`, `uses_weak.c` and `strong.c` as the last two are. MSVC has no weak functions.
+and `weak.c`, `uses_weak.c`, `strong.c`, `perhaps.c` and `aligned.c` as the last two are. MSVC has no weak functions.
 
 They were made by MSVC 19.44 and zig 0.17.1.

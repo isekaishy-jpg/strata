@@ -6,9 +6,10 @@
 use crate::ast::BinaryOp;
 use crate::codegen::emit::instr_def;
 use crate::ir::*;
+use crate::joined::writes_memory;
 use crate::opt::{count_defs, instr_def_any, mem_size_bytes, remove_dead_redefinitions};
 use crate::quick::HashMap;
-use crate::wide::{Sum, new_value, writes};
+use crate::wide::{Sum, new_value};
 
 /// What one load of a row reads: from where, how many bytes, and as whole numbers of what size and sign
 /// where it makes floats of them.
@@ -75,7 +76,7 @@ fn read_once(f: &mut IrFn) -> bool {
                         }
                     }
                 }
-                _ if writes(ins) => read.clear(),
+                _ if writes_memory(ins) => read.clear(),
                 _ => {}
             }
             // An address that steps along is another from here on.

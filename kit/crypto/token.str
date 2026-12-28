@@ -1,0 +1,820 @@
+//! Tokens: a few claims in JSON, signed, so that whoever has the key sees who made them and that nobody altered them. JSON Web Tokens (RFC 7519).
+//!
+//!     let t = token.sign_hs256("{\"sub\":\"weaver\",\"exp\":1767000000}", secret, "", alloc)
+//!     let claims = token.check_hs256(t, secret, token.Want {}, alloc) catch { ... }       // the JSON, for `std.json`
+//!
+//! **Which key says which way**, and nothing in the token does: whoever checks calls the one it has a key for.
+//!
+//!     hs256   one secret on both sides, 32 random bytes or more           `[]u8`
+//!     eddsa   Ed25519, the best where the sides differ                    `sign.Key`, 32 bytes
+//!     es256   P-256, for others                                           `nist.Key[nist.P256]`, `nist.Public[nist.P256]`
+//!     rs256   RSA, what most who let people log in sign with              `rsa.Key`, `rsa.Public`
+//!
+//! **What is checked**, in this order: the signature, before anything of the token is read; that its header says this way, too, and asks for nothing unknown; `exp` and `nbf` against the clock;
+//! `iss` and `aud`. A token that is for somebody is refused by whoever does not say who they are, and one that never ends by whoever does not allow it:
+//!
+//!     let want = token.Want { iss: "https://login.example", aud: "shop" }
+//!     let claims = token.check_rs256(t, &their_key, want, alloc) catch { ... }
+//!
+//! **What is not:** whether the token was called back or used before, and what else is in it. It is not hidden: anybody can read the claims.
+//!
+//! i5-9600K, a token of 183 letters: by HS256 signed in 2.3 us and checked in 2.8; checked by EdDSA in 108, ES256 171, RS256 16. A program that checks carries 17 to 20 KB for it, by
+//! EdDSA 37.
+
+use std.base64
+use std.bytes
+use std.date
+use std.hmac
+use std.mem
+use std.str
+use std.utf8
+use kit.crypto.raw.nist
+use kit.crypto.raw.rsa
+use kit.crypto.sign
+
+up type TokenErr =
+    /// It is no such token, or a header asks for what is not known here.
+    | Malformed
+    /// Not signed by this key in this way, or altered.
+    | Forged
+    /// Its `exp` is over, or it has none.
+    | Expired
+    /// Its `nbf` is still to come.
+    | Early
+    | WrongIssuer
+    /// It is for others, or for somebody while `Want.aud` does not say who we are.
+    | WrongAudience
+
+/// What a token has to be to be taken, beside signed.
+up type Want = {
+    /// Who has made it, `iss`. Empty: not looked at.
+    iss: str = "",
+    /// Who we are: `aud` has to be this, or have it among others. Empty: only a token for nobody by name is taken.
+    aud: str = "",
+    /// How many seconds the clocks may be apart.
+    slack: i64 = 60,
+    /// Seconds since 1970, or 0 for this computer's clock.
+    now: i64 = 0,
+    /// Whether one without `exp` is taken, which is good for as long as the key.
+    endless: bool = false,
+}
+
+// ---------------------------------------------------------------------------------
+// As much of JSON as the claims that are checked need. It was signed, so whoever made it is no enemy, and what is passed over here
+// `std.json` looks at.
+// ---------------------------------------------------------------------------------
+
+type Json = {
+    b: []u8,
+    at: i64 = 0,
+    bad: bool = false,
+}
+
+// What is next that is no space, 0 for the end.
+fn Json.peek(j: *Json) -> u8 {
+    loop j.at < j.b.len {
+        let c = j.b[j.at]
+        if c != ' ' && c != '\n' && c != '\r' && c != '\t' {
+            return c
+        }
+        j.at += 1
+    }
+    return 0
+}
+
+fn Json.take(j: *Json, c: u8) -> bool {
+    if j.peek() != c {
+        return false
+    }
+    j.at += 1
+    return true
+}
+
+// What is between two quotes, as it is written.
+fn Json.text(j: *Json) -> []u8 {
+    if !j.take('"') {
+        j.bad = true
+    }
+    let from = j.at
+    loop j.at < j.b.len && !j.bad {
+        let c = j.b[j.at]
+        j.at += if c == '\\' { 2 } else { 1 }
+        if c == '"' {
+            return j.b[from..j.at - 1]
+        }
+    }
+    j.bad = true
+    return j.b[0..0]
+}
+
+// Past a whole value, whatever is in it.
+fn Json.pass(j: *Json) {
+    var depth = 0
+    loop {
+        let c = j.peek()
+        if c == '"' {
+            let _ = j.text()
+        } else if c == '{' || c == '[' {
+            depth += 1
+            j.at += 1
+        } else if c == '}' || c == ']' {
+            depth -= 1
+            j.at += 1
+        } else if c == 0 {
+            j.bad = true
+        } else if depth > 0 && (c == ',' || c == ':') {
+            j.at += 1
+            continue
+        } else {
+            let from = j.at
+            loop j.at < j.b.len && (str.is_alnum(j.b[j.at]) || j.b[j.at] == '-' || j.b[j.at] == '+' || j.b[j.at] == '.') {
+                j.at += 1
+            }
+            j.bad = j.bad || j.at == from
+        }
+        if j.bad || depth < 0 {
+            j.bad = true
+            return
+        }
+        if depth == 0 {
+            return
+        }
+    }
+}
+
+// Seconds, whole; what is behind a point is dropped.
+fn Json.seconds(j: *Json) -> i64 {
+    let below = j.take('-')
+    let _ = j.peek()
+    var n = 0
+    var digits = 0
+    loop j.at < j.b.len && j.b[j.at] >= '0' && j.b[j.at] <= '9' {
+        n = n *% 10 +% (j.b[j.at] - '0') as i64
+        digits += 1
+        j.at += 1
+    }
+    if j.at < j.b.len && j.b[j.at] == '.' {
+        j.at += 1
+        loop j.at < j.b.len && j.b[j.at] >= '0' && j.b[j.at] <= '9' {
+            j.at += 1
+        }
+    }
+    let next = j.peek()
+    if digits == 0 || digits > 15 || (next != ',' && next != '}') {
+        j.bad = true
+    }
+    return if below { -n } else { n }
+}
+
+// Four digits to the base of 16.
+fn hex4(b: []u8) -> ?u32 {
+    if b.len < 4 {
+        return null
+    }
+    var v: u32 = 0
+    var bad: u32 = 0
+    loop c in b[0..4] {
+        let x = c as u32
+        // 10 to 15 for the letters, small and large, and more than 15 for all that is neither.
+        let d = if x <= '9' { x -% '0' } else { (x | 32) -% 'a' +% 10 }
+        bad |= d | ((x > '9' && d < 10) as u32) << 4
+        v = v << 4 | d & 15
+    }
+    return if bad > 15 { null } else { v }
+}
+
+// Whether what stands in quotes as `raw` means `s`. Some write `/` as `\/`, and any letter may be a number.
+fn is(raw: []u8, s: str) -> bool {
+    var i = 0
+    var k = 0
+    loop i < raw.len {
+        var one: [4]u8 = [raw[i], 0, 0, 0]
+        var n = 1
+        i += 1
+        if one[0] == '\\' {
+            if i == raw.len {
+                return false
+            }
+            let c = raw[i]
+            i += 1
+            if c == 'u' {
+                let high = hex4(raw[i..])
+                if high == null {
+                    return false
+                }
+                var v = high
+                i += 4
+                if v >= 0xd800 && v < 0xdc00 && i + 6 <= raw.len && raw[i] == '\\' && raw[i + 1] == 'u' {
+                    let low = hex4(raw[i + 2..])
+                    if low == null || low < 0xdc00 || low > 0xdfff {
+                        return false
+                    }
+                    v = 0x10000 + ((v - 0xd800) << 10) + (low - 0xdc00)
+                    i += 6
+                }
+                n = utf8.encode(v, ^one[0]) catch {
+                    return false
+                }
+            } else {
+                one[0] = if c == 'n' { '\n' } else if c == 't' { '\t' } else if c == 'r' { '\r' } else if c == 'b' { 8 } else if c == 'f' { 12 } else { c }
+            }
+        }
+        loop b in one[0..n] {
+            if k == s.len || s[k] != b {
+                return false
+            }
+            k += 1
+        }
+    }
+    return k == s.len
+}
+
+// Each name once: another reader may take the other.
+fn once(seen: *bool) -> bool {
+    let first = !seen.*
+    seen.* = true
+    return first
+}
+
+fn header_is_right(b: []u8, alg: str) -> ?TokenErr {
+    var j = Json { b }
+    var said = false
+    if !j.take('{') {
+        return TokenErr.Malformed
+    }
+    loop !j.bad {
+        let name = j.text()
+        if !j.take(':') {
+            return TokenErr.Malformed
+        }
+        if is(name, "alg") {
+            if !once(&said) {
+                return TokenErr.Malformed
+            }
+            if !is(j.text(), alg) {
+                return if j.bad { TokenErr.Malformed } else { TokenErr.Forged }
+            }
+        } else if is(name, "crit") {
+            // What has to be understood to take the token (RFC 7515, 4.1.11), and is not.
+            return TokenErr.Malformed
+        } else {
+            j.pass()
+        }
+        if !j.take(',') {
+            break
+        }
+    }
+    return if j.bad || !j.take('}') || j.peek() != 0 { TokenErr.Malformed } else if !said { TokenErr.Forged } else { null }
+}
+
+fn claims_are_right(b: []u8, want: Want) -> ?TokenErr {
+    var j = Json { b }
+    var (exp, nbf) = (0, 0)
+    var (has_exp, has_nbf, has_iss, has_aud) = (false, false, false, false)
+    var (iss, aud) = (false, false)
+    if !j.take('{') {
+        return TokenErr.Malformed
+    }
+    let none = j.peek() == '}'
+    loop !none && !j.bad {
+        let name = j.text()
+        if !j.take(':') {
+            return TokenErr.Malformed
+        }
+        var first = true
+        if is(name, "exp") {
+            first = once(&has_exp)
+            exp = j.seconds()
+        } else if is(name, "nbf") {
+            first = once(&has_nbf)
+            nbf = j.seconds()
+        } else if is(name, "iss") {
+            first = once(&has_iss)
+            iss = is(j.text(), want.iss)
+        } else if is(name, "aud") {
+            first = once(&has_aud)
+            if j.take('[') {
+                if !j.take(']') {
+                    loop {
+                        if is(j.text(), want.aud) {
+                            aud = true
+                        }
+                        if !j.take(',') {
+                            break
+                        }
+                    }
+                    if !j.take(']') {
+                        j.bad = true
+                    }
+                }
+            } else {
+                aud = is(j.text(), want.aud)
+            }
+        } else {
+            j.pass()
+        }
+        if !first {
+            return TokenErr.Malformed
+        }
+        if !j.take(',') {
+            break
+        }
+    }
+    if j.bad || !j.take('}') || j.peek() != 0 {
+        return TokenErr.Malformed
+    }
+    let now = if want.now != 0 { want.now } else { date.now_utc().to_unix_secs() }
+    if if has_exp { now >= exp + want.slack } else { !want.endless } {
+        return TokenErr.Expired
+    }
+    if has_nbf && now + want.slack < nbf {
+        return TokenErr.Early
+    }
+    if want.iss.len > 0 && !iss {
+        return TokenErr.WrongIssuer
+    }
+    return if if want.aud.len > 0 { !aud } else { has_aud } { TokenErr.WrongAudience } else { null }
+}
+
+// ---------------------------------------------------------------------------------
+// The three parts, with points between
+// ---------------------------------------------------------------------------------
+
+type Parts = {
+    // The first two, which are signed.
+    signed: []u8,
+    header: str,
+    claims: str,
+    signature: []u8,
+}
+
+fn plain(text: str, alloc: mem.Allocator) -> []u8 ! TokenErr {
+    // With `=` at its end one token would have two texts.
+    if text.len == 0 || text[text.len - 1] == '=' {
+        return err(TokenErr.Malformed)
+    }
+    let b = base64.decode_url(text, alloc) catch {
+        return err(TokenErr.Malformed)
+    }
+    return ok(b)
+}
+
+fn drop(b: []u8, alloc: mem.Allocator) {
+    mem.free_array(alloc, b.ptr, b.len)
+}
+
+fn parts(text: str, alloc: mem.Allocator) -> Parts ! TokenErr {
+    var points: [2]i64 = [0; 2]
+    var n = 0
+    loop i, c in text {
+        if c != '.' {
+            continue
+        }
+        if n == 2 {
+            return err(TokenErr.Malformed)
+        }
+        points[n] = i
+        n += 1
+    }
+    if n != 2 {
+        return err(TokenErr.Malformed)
+    }
+    let signature = try plain(text[points[1] + 1..], alloc)
+    return ok(Parts {
+        signed: ^text[0..points[1]],
+        header: text[0..points[0]],
+        claims: text[points[0] + 1..points[1]],
+        signature,
+    })
+}
+
+// Once it is known who signed it.
+fn proved(p: *Parts, alg: str, want: Want, alloc: mem.Allocator) -> str ! TokenErr {
+    let header = try plain(p.header, alloc)
+    let e = header_is_right(header, alg)
+    drop(header, alloc)
+    if e != null {
+        return err(e)
+    }
+    let claims = try plain(p.claims, alloc)
+    let e = claims_are_right(claims, want)
+    if e != null {
+        drop(claims, alloc)
+        return err(e)
+    }
+    return ok(claims as str)
+}
+
+// All but the signature, for which `room` bytes of base64 are left behind the second point.
+fn unsigned(claims: str, alg: str, kid: str, room: i64, alloc: mem.Allocator) -> []u8 {
+    if claims.len == 0 || claims[0] != '{' {
+        panic("token: the claims are a JSON object")
+    }
+    loop c in kid {
+        if c < ' ' || c == '"' || c == '\\' {
+            panic("token: a key's name has no quotes in it")
+        }
+    }
+    let pieces = [
+        "{\"alg\":\"",
+        alg,
+        "\",\"typ\":\"JWT\"",
+        if kid.len > 0 { ",\"kid\":\"" } else { "" },
+        kid,
+        if kid.len > 0 { "\"}" } else { "}" },
+    ]
+    var n = 0
+    loop piece in pieces[..] {
+        n += piece.len
+    }
+    let header = mem.alloc_bytes(alloc, n)[0..n]
+    n = 0
+    loop piece in pieces[..] {
+        mem.copy_bytes(^header[n], piece.ptr, piece.len)
+        n += piece.len
+    }
+    let a = base64.encode_url(header, alloc)
+    let b = base64.encode_url(^claims[..], alloc)
+    let out = mem.alloc_bytes(alloc, a.len + b.len + 2 + room)
+    mem.copy_bytes(out, a.ptr, a.len)
+    out[a.len] = '.'
+    mem.copy_bytes(^out[a.len + 1], b.ptr, b.len)
+    out[a.len + 1 + b.len] = '.'
+    drop(^b[..], alloc)
+    drop(^a[..], alloc)
+    drop(header, alloc)
+    return out[0..a.len + b.len + 2 + room]
+}
+
+fn letters(n: i64) -> i64 {
+    return (n * 4 + 2) / 3
+}
+
+fn signed(whole: []u8, signature: []u8, alloc: mem.Allocator) -> str {
+    let c = base64.encode_url(signature, alloc)
+    mem.copy_bytes(^whole[whole.len - c.len], c.ptr, c.len)
+    drop(^c[..], alloc)
+    return whole as str
+}
+
+// ---------------------------------------------------------------------------------
+// The four ways
+// ---------------------------------------------------------------------------------
+
+/// `claims`, a JSON object, as a token in memory of `alloc`. `kid` tells the other side which of its keys to take; empty, nothing is said. `secret` is 32 bytes at least, and random:
+/// a word can be guessed by whoever has one token.
+up fn sign_hs256(claims: str, secret: []u8, kid: str, alloc: mem.Allocator) -> str {
+    if secret.len < 32 {
+        panic("token: a secret is 32 random bytes at least")
+    }
+    let t = unsigned(claims, "HS256", kid, letters(32), alloc)
+    let s = hmac.sha256(secret, t[0..t.len - letters(32) - 1])
+    return signed(t, s[..], alloc)
+}
+
+/// The claims of a token that is right, as they were signed, in memory of `alloc`.
+up fn check_hs256(text: str, secret: []u8, want: Want, alloc: mem.Allocator) -> str ! TokenErr {
+    var p = try parts(text, alloc)
+    let s = hmac.sha256(secret, p.signed)
+    let right = bytes.eq_constant_time(s[..], p.signature)
+    drop(p.signature, alloc)
+    return if right { proved(&p, "HS256", want, alloc) } else { err(TokenErr.Forged) }
+}
+
+/// As `sign_hs256`, by Ed25519.
+up fn sign_eddsa(claims: str, key: *sign.Key, kid: str, alloc: mem.Allocator) -> str {
+    let t = unsigned(claims, "EdDSA", kid, letters(64), alloc)
+    let s = key.sign(t[0..t.len - letters(64) - 1])
+    return signed(t, s[..], alloc)
+}
+
+/// As `check_hs256`, by Ed25519.
+up fn check_eddsa(text: str, key: *[32]u8, want: Want, alloc: mem.Allocator) -> str ! TokenErr {
+    var p = try parts(text, alloc)
+    let right = p.signature.len == 64 && sign.right(key, p.signed, p.signature)
+    drop(p.signature, alloc)
+    return if right { proved(&p, "EdDSA", want, alloc) } else { err(TokenErr.Forged) }
+}
+
+/// As `sign_hs256`, by P-256.
+up fn sign_es256(claims: str, key: *nist.Key[nist.P256], kid: str, alloc: mem.Allocator) -> str {
+    let t = unsigned(claims, "ES256", kid, letters(64), alloc)
+    let s = key.sign(t[0..t.len - letters(64) - 1])
+    return signed(t, s[..], alloc)
+}
+
+/// As `check_hs256`, by P-256.
+up fn check_es256(text: str, key: *nist.Public[nist.P256], want: Want, alloc: mem.Allocator) -> str ! TokenErr {
+    var p = try parts(text, alloc)
+    let right = key.right(p.signed, p.signature)
+    drop(p.signature, alloc)
+    return if right { proved(&p, "ES256", want, alloc) } else { err(TokenErr.Forged) }
+}
+
+/// As `sign_hs256`, by RSA.
+up fn sign_rs256(claims: str, key: *rsa.Key, kid: str, alloc: mem.Allocator) -> str {
+    let t = unsigned(claims, "RS256", kid, letters(key.size), alloc)
+    let s = key.sign_pkcs1[rsa.SHA256](t[0..t.len - letters(key.size) - 1], alloc)
+    let out = signed(t, s, alloc)
+    drop(s, alloc)
+    return out
+}
+
+/// As `check_hs256`, by RSA.
+up fn check_rs256(text: str, key: *rsa.Public, want: Want, alloc: mem.Allocator) -> str ! TokenErr {
+    var p = try parts(text, alloc)
+    let right = key.right_pkcs1[rsa.SHA256](p.signed, p.signature)
+    drop(p.signature, alloc)
+    return if right { proved(&p, "RS256", want, alloc) } else { err(TokenErr.Forged) }
+}
+
+/// Which key a token says that it is signed with, `kid`, in memory of `alloc`; null if it does not say. **Nothing of this is proved:** it is only for choosing among keys that are trusted.
+up fn key_id(text: str, alloc: mem.Allocator) -> ?str {
+    let point = str.index_of(text, ".")
+    if point == null {
+        return null
+    }
+    let b = plain(text[0..point], alloc) catch {
+        return null
+    }
+    defer drop(b, alloc)
+    var j = Json { b }
+    if !j.take('{') {
+        return null
+    }
+    loop {
+        let name = j.text()
+        if j.bad || !j.take(':') {
+            return null
+        }
+        if is(name, "kid") {
+            let kid = j.text()
+            return if j.bad || bytes.find_byte(kid, '\\') != null { null } else { bytes.copy(kid, alloc) as str }
+        }
+        j.pass()
+        if j.bad || !j.take(',') {
+            return null
+        }
+    }
+}
+
+test use std.json
+test use std.testing
+
+// Node's, by keys made for this test alone. The claims have the two that are in `CLAIMS` written in ways one seldom sees.
+test let THEIR_CLAIMS: str = "{\"iss\":\"https:\\/\\/login.example\\/\",\"aud\":[\"shop\",\"caf\\u00e9\"],\"exp\":2000000000,\"nbf\":1700000000.5,\"n\":{\"a\":[1,\"}]\",{\"exp\":1}]},\"sub\":\"weaver\"}"
+
+test let BY_HS256: str = "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiIsImtpZCI6ImsxIn0.eyJpc3MiOiJodHRwczpcL1wvbG9naW4uZXhhbXBsZVwvIiwiYXVkIjpbInNob3AiLCJjYWZcdTAwZTkiXSwiZXhwIjoyMDAwMDAwMDAwLCJuYmYiOjE3MDAwMDAwMDAuNSwibiI6eyJhIjpbMSwifV0iLHsiZXhwIjoxfV19LCJzdWIiOiJ3ZWF2ZXIifQ.LlE2MYxBtXEvdyej6W0oAlOU3nBvC58n1_nEebqw6N4"
+
+test let BY_EDDSA: str = "eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSIsImtpZCI6ImsxIn0.eyJpc3MiOiJodHRwczpcL1wvbG9naW4uZXhhbXBsZVwvIiwiYXVkIjpbInNob3AiLCJjYWZcdTAwZTkiXSwiZXhwIjoyMDAwMDAwMDAwLCJuYmYiOjE3MDAwMDAwMDAuNSwibiI6eyJhIjpbMSwifV0iLHsiZXhwIjoxfV19LCJzdWIiOiJ3ZWF2ZXIifQ.MhajGFHkoKntONNPrQ37BM9uTq23-j6ft5E5lurGd82wrqXOssy_mFPLI25W3WDwx9lx14Pnorg9WdpjdRD_Dw"
+
+test let BY_ES256: str = "eyJ0eXAiOiJKV1QiLCJhbGciOiJFUzI1NiIsImtpZCI6ImsxIn0.eyJpc3MiOiJodHRwczpcL1wvbG9naW4uZXhhbXBsZVwvIiwiYXVkIjpbInNob3AiLCJjYWZcdTAwZTkiXSwiZXhwIjoyMDAwMDAwMDAwLCJuYmYiOjE3MDAwMDAwMDAuNSwibiI6eyJhIjpbMSwifV0iLHsiZXhwIjoxfV19LCJzdWIiOiJ3ZWF2ZXIifQ.orBMIPbl7DPJTylplETgucN7oFvKJbynW1sVf5pfmbHvBScnqmELFzcVCjpkkAK9EE4m6-X7_va1bICEHtNs3w"
+
+test let BY_RS256: str = "eyJ0eXAiOiJKV1QiLCJhbGciOiJSUzI1NiIsImtpZCI6ImsxIn0.eyJpc3MiOiJodHRwczpcL1wvbG9naW4uZXhhbXBsZVwvIiwiYXVkIjpbInNob3AiLCJjYWZcdTAwZTkiXSwiZXhwIjoyMDAwMDAwMDAwLCJuYmYiOjE3MDAwMDAwMDAuNSwibiI6eyJhIjpbMSwifV0iLHsiZXhwIjoxfV19LCJzdWIiOiJ3ZWF2ZXIifQ.dCfBqsa-vKC3b95Lou_MwOS9Q8v5TkL3QRon8gaRLaKYOrqEZiUedM-0gPcTo_6gRnnxOhTs8NLE1-12PYjT43aiXPL5Rzg4mfEiJcOCWrtGKez3_g2kUqiAnfASVUd6EVRdQBzx3X27WkfykC3SfdMzTjmdhDVI0q6itW2y-hfURsQvLX9ZwGVB8uQ7NEC_zB5tcgHodLxxJw_UQ8adf4qAuVdPstbOA3rW9IY9vz5LwPj-vZADpCpRV_yKY5u5b7ub-4w-HPJRf54JFiTHtE87p5IlUe6K1EXKJ8VbyTyHscBhKPUVaT9QvdBt6qJg8Wu9QUCb-L_gBGEKgtHEgw"
+
+test let ES256_KEY: str = "-----BEGIN EC PARAMETERS-----\nBggqhkjOPQMBBw==\n-----END EC PARAMETERS-----\n-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEIOCIV1xWtlBzKWGX8aM0wSDbwGEDiwv2k4bdz6CfRA+noAoGCCqGSM49\nAwEHoUQDQgAEjqiNgl2hK/5v0QRB62hACPcsSxe69/d59O5IJK5bL/D8vm7bsoWX\nhVJWnUJa9bekOOSDinkljmsKF5xW616R2w==\n-----END EC PRIVATE KEY-----"
+
+test let RS256_KEY: str = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC9wtJ8TgMieW1a\n7eHCT2VfY/s07JJ9FW63HSrozU/Xj4WXhaGrCNqVxrUwl0wezvd6RdVTwfYqb8WX\nSAfvJCvlxphIS7ddpc8xz6pvmEfplOWLedqVpLSaNGN/fENA/u7q0ChHtri7bZbS\n1oBWT4nRJf22A1Y1zEDuQV+/SrfAyhrCe/qfKaBKaJfoXWqhjckjejSHiopi42JE\nwMBX7Dbu+t8s50hNSDYDsARUy0E/w2MDBbODSsU6dbfz70nmgEYLmCllEk7dOBZ0\nInTIPjcCimxtUndqej/8+xtmozCLaNmnZqflvLovzqjJ4q8WhIymiN2cpmwYh+PF\nOw91rcCbAgMBAAECggEANUZ+sL54O9QKgyZZJSQESnE4BEZM5EhBorBSLTUDLvpQ\n39b5Khscv0Mf+InpqZaivVXgzBifA5AI0e27qISnvGVyuI1laCnWj14FtDn1KpuO\njIeD+lJZEBgYPSEGgrdwHUWeoW+n0ps0ZnIpatH+19TKM7EhIY58RkfdWUfhagL2\nx3NbksRSJc/iPJZA1FQGrHbbRHSBR615q96oWWu99OtaU1WrOYKeKqyhcU+ipyra\nJUJ9Rieyu2N3B7TfTdKrlQNXNofc98Zg3aztSsJzy/t5PCy/IqQCrM7Emy5eRc0G\nLihRkpoSLIk61g4ttkiCdxyQK9DAB80b/yI5pEGwPQKBgQD/AQLxaU0sJjoAnHnP\norrRlbKIB1DTKOykEQlByZXfQNqjdFNDYN18UwSXkjxi9vxaWbwbPTQN/2bDK2m3\nRcGp13G0088kL7hhEshH4mxHxHNJiqIdVjQfuZLAjdS0i/QGHh789utqzpNsecUd\n5w7Naas9VqXyBl83oskb8lpX5wKBgQC+gJJdco2PDhSArjqymvgvdUVkbM40FTqW\nQHT223jV6E66gSPncD+uhUFwDuu6Guz8PCtqiAnqvnJzwwGnCwsg29JqRfY9Sr5Y\nQ5LNr4M39HpHwQaOHCkq9VOI3cKWyvMuaouTbyj0LsvsTMMcvM9t8mhcHQAG3DGX\n/dJovaOrLQKBgCO6Io1sMXHEEVBQnAhpRj9i99ZzH/HVxAHgmSlscuEKlxdbjubb\nxWxLvVL3HBrJe+W0uNQgKRDk/aLOjEsvLMj89GNfYaAyR2TiWsknggA0F+rvz3LI\nxxjCyTrNJEX/bbsFsVXDyov2UVVbYjCkVMCW03UOlMVp+yEyX3bY56t1AoGAOzJe\nyRUIshRxAI+jg86uIqkxWASLixmxq/D5p6AJi4b1t/TbQFbcIxIbhIPOcnVdgP/9\nicweMMjfbeOCBvNikOJeH1IAM4mfXnQZETth7ihVOyjbLZvImyXCwHwQtKT6LklD\neBwJwN8t1Q8BblOprYOvNDh6wqb37kAcexm62z0CgYEAzYSjA9wGUEg3cJG5nuqZ\njh9OjmMGDzXetKuWY8hlT9G0ERT7PIY9lzTOtk6m3TFY6t5BQ9M0Uu+anjmlTMVw\nJNKi+t/XsRMQKkLohukK/i9qcljDEgxt5H2qTysTw+BFRg6GFNgSKRUdfDus2av3\neht1d06leLGcZrijlt1LAYo=\n-----END PRIVATE KEY-----"
+
+test let EDDSA_PUBLIC: str = "YIfXGulTdQS4jhKVLffbxZV0WVcELzMz2-K4zWJaz1U"
+
+test let WANT: Want = Want { iss: "https://login.example/", aud: "café", now: 1800000000 }
+
+test fn secret() -> [32]u8 {
+    var s: [32]u8 = [0; 32]
+    loop i in 0..32 {
+        s[i] = i as u8
+    }
+    return s
+}
+
+// 0 for one that is taken, else which error, from 1.
+test fn of_claims(claims: str, want: Want) -> i64 {
+    let e = claims_are_right(^claims[..], want)
+    return if e == null { 0 } else { 1 + e as i64 }
+}
+
+test fn why(text: str, want: Want) -> i64 {
+    var arena = mem.Arena.pages(4096)
+    defer arena.destroy()
+    let s = secret()
+    let _ = check_hs256(text, s[..], want, &arena) catch |e| {
+        return 1 + e as i64
+    }
+    return 0
+}
+
+test "node's tokens, all four, and nothing left behind" {
+    let s = secret()
+    let a = try check_hs256(BY_HS256, s[..], WANT, &testing.alloc)
+    assert(a == THEIR_CLAIMS)
+    drop(^a[..], &testing.alloc)
+    let x = try base64.decode_url(EDDSA_PUBLIC, &testing.alloc)
+    let b = try check_eddsa(BY_EDDSA, ^x[0] as *[32]u8, WANT, &testing.alloc)
+    assert(b == THEIR_CLAIMS)
+    drop(^b[..], &testing.alloc)
+    drop(x, &testing.alloc)
+    var k = try nist.Key.read[nist.P256](^ES256_KEY[..])
+    defer k.free()
+    var p = k.public()
+    defer p.free()
+    let c = try check_es256(BY_ES256, &p, WANT, &testing.alloc)
+    assert(c == THEIR_CLAIMS)
+    drop(^c[..], &testing.alloc)
+    var r = try rsa.Key.read(^RS256_KEY[..])
+    defer r.free()
+    var t = r.public()
+    defer t.free()
+    let d = try check_rs256(BY_RS256, &t, WANT, &testing.alloc)
+    assert(d == THEIR_CLAIMS)
+    drop(^d[..], &testing.alloc)
+    let kid = key_id(BY_RS256, &testing.alloc)
+    assert(kid != null && kid == "k1")
+    drop(^kid[..], &testing.alloc)
+}
+
+test fn is_forged(r: str ! TokenErr) -> bool {
+    let _ = r catch |e| {
+        return e == TokenErr.Forged
+    }
+    return false
+}
+
+test "our own, all four, with and without a key's name" {
+    let claims = "{\"sub\":\"weaver\",\"exp\":2000000000}"
+    let want = Want { now: 1800000000 }
+    let s = secret()
+    var e = sign.Key.new()
+    var k = nist.Key.new[nist.P256]()
+    defer k.free()
+    var p = k.public()
+    defer p.free()
+    var r = try rsa.Key.read(^RS256_KEY[..])
+    defer r.free()
+    var t = r.public()
+    defer t.free()
+    loop kid in ["", "7"][..] {
+        var arena = mem.Arena.pages(4096)
+        defer arena.destroy()
+        let a = sign_hs256(claims, s[..], kid, &testing.alloc)
+        let b = sign_eddsa(claims, &e, kid, &testing.alloc)
+        let c = sign_es256(claims, &k, kid, &testing.alloc)
+        let d = sign_rs256(claims, &r, kid, &testing.alloc)
+        assert(try check_hs256(a, s[..], want, &arena) == claims)
+        assert(try check_eddsa(b, &e.public, want, &arena) == claims)
+        assert(try check_es256(c, &p, want, &arena) == claims)
+        assert(try check_rs256(d, &t, want, &arena) == claims)
+        // None is right by another way.
+        assert(is_forged(check_eddsa(c, &e.public, want, &arena)))
+        assert(is_forged(check_es256(b, &p, want, &arena)))
+        assert(is_forged(check_rs256(a, &t, want, &arena)))
+        loop text in [a, b, c, d][..] {
+            let id = key_id(text, &arena)
+            assert(if kid.len == 0 { id == null } else { id != null && id == kid })
+            drop(^text[..], &testing.alloc)
+        }
+    }
+}
+
+test "the example all know, by a secret that is shorter than we would sign with" {
+    var arena = mem.Arena.pages(4096)
+    defer arena.destroy()
+    let text = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+    let claims = try check_hs256(text, "your-256-bit-secret", Want { endless: true }, &arena)
+    let v = try json.parse(claims, &arena)
+    let name = json.as_str(json.get(&v, "name"))
+    assert(name != null && name == "John Doe")
+    // It never ends.
+    let _ = check_hs256(text, "your-256-bit-secret", Want {}, &arena) catch |e| {
+        assert(e == TokenErr.Expired)
+        return
+    }
+    assert(false)
+}
+
+test "altered anywhere, or by another secret" {
+    var arena = mem.Arena.pages(65536)
+    defer arena.destroy()
+    let whole = bytes.copy(^BY_HS256[..], &arena)
+    loop i in 0..whole.len {
+        let c = whole[i]
+        whole[i] = if c == 'A' { 'B' } else { 'A' }
+        assert(why(whole as str, WANT) != 0)
+        whole[i] = c
+    }
+    assert(why(whole as str, WANT) == 0)
+    var other = secret()
+    other[31] ^= 1
+    let _ = check_hs256(BY_HS256, other[..], WANT, &arena) catch |e| {
+        assert(e == TokenErr.Forged)
+        return
+    }
+    assert(false)
+}
+
+test "what is no token" {
+    loop bad in [
+        "", ".", "..", "...", "a.b", "not.a.valid.token", "e30.e30.", "e30.e30.A",
+        "e30.e30.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
+    ][..] {
+        assert(why(bad, WANT) == 1)
+    }
+    assert(why(BY_HS256[0..BY_HS256.len - 1], WANT) != 0)
+}
+
+test "headers signed by the key that say another way, or ask for what is unknown" {
+    // Nobody's but a careless signer's: the signature is right.
+    loop pair in [
+        ("{\"alg\":\"none\"}", 2),
+        ("{\"alg\":\"HS512\"}", 2),
+        ("{\"alg\":\"hs256\"}", 2),
+        ("{\"typ\":\"JWT\"}", 2),
+        ("{\"alg\":\"HS256\",\"alg\":\"none\"}", 1),
+        ("{\"alg\":\"HS256\",\"crit\":[\"b64\"],\"b64\":false}", 1),
+        ("{\"alg\":\"HS256\"", 1),
+        ("[]", 1),
+        ("{\"\\u0061lg\":\"HS256\"}", 0),
+    ][..] {
+        let (h, want) = pair
+        let e = header_is_right(^h[..], "HS256")
+        assert((if e == null { 0 } else { 1 + e as i64 }) == want)
+    }
+}
+
+test "the clock, and how far it may be off" {
+    let t = "{\"exp\":2000,\"nbf\":1000}"
+    assert(of_claims(t, Want { now: 1500 }) == 0 && of_claims(t, Want { now: 2059 }) == 0 && of_claims(t, Want { now: 940 }) == 0)
+    assert(of_claims(t, Want { now: 2060 }) == 3 && of_claims(t, Want { now: 939 }) == 4)
+    assert(of_claims(t, Want { now: 2000, slack: 0 }) == 3 && of_claims(t, Want { now: 999, slack: 0 }) == 4)
+    // By the computer's own: 1970, and the year 5138.
+    assert(of_claims(t, Want {}) == 3 && of_claims("{\"exp\":99999999999}", Want {}) == 0)
+    assert(of_claims("{}", Want {}) == 3 && of_claims("{}", Want { endless: true }) == 0)
+    assert(of_claims("{\"exp\":-5}", Want {}) == 3)
+}
+
+test "who made it and whom it is for" {
+    let one = Want { endless: true, iss: "a", aud: "b" }
+    assert(of_claims("{\"iss\":\"a\",\"aud\":\"b\"}", one) == 0 && of_claims(
+        "{\"iss\":\"a\",\"aud\":[\"c\",\"b\"]}",
+        one,
+    ) == 0)
+    assert(of_claims("{\"aud\":\"b\"}", one) == 5 && of_claims(
+        "{\"iss\":\"ab\",\"aud\":\"b\"}",
+        one,
+    ) == 5)
+    assert(of_claims("{\"iss\":\"a\"}", one) == 6 && of_claims("{\"iss\":\"a\",\"aud\":[]}", one) == 6 && of_claims(
+        "{\"iss\":\"a\",\"aud\":\"bb\"}",
+        one,
+    ) == 6)
+    // For somebody, and we do not say who we are.
+    assert(of_claims("{\"aud\":\"b\"}", Want { endless: true }) == 6 && of_claims(
+        "{\"aud\":\"\"}",
+        Want { endless: true },
+    ) == 6)
+}
+
+test "claims that are none, or say a thing twice" {
+    let w = Want { endless: true, now: 5 }
+    loop bad in [
+        "", "[]", "{", "{\"exp\"}", "{\"exp\":}", "{\"exp\":\"9\"}", "{\"exp\":1e9}",
+        "{\"exp\":9999999999999999}", "{\"exp\":99,\"exp\":98}", "{\"exp\":99,\"\\u0065xp\":98}",
+        "{\"iss\":1}", "{\"aud\":[1]}", "{\"aud\":[\"a\"}", "{\"a\":[}", "{\"a\":1,}",
+        "{\"a\":1} x", "{\"a\":\"", "{\"a\":\"\\\"}",
+    ][..] {
+        assert(of_claims(bad, w) == 1)
+    }
+    assert(of_claims(" { \"a\" : [ 1 , { \"exp\" : 2 } , \"]\\\"\" ] , \"exp\" : 99 } ", w) == 0)
+}
+
+test "letters written as numbers" {
+    let raw = "\\u0041\\ud83d\\ude00\\/\\n\\\\"
+    assert(is("\\u00aF\\u004a", "\xc2\xafJ"))
+    assert(is(^raw[..], "A\xf0\x9f\x98\x80/\n\\") && !is(^raw[..], "A") && !is(
+        ^raw[..],
+        "A\xf0\x9f\x98\x80/\n\\x",
+    ))
+    loop bad in [
+        "\\", "\\u004/", "\\u004:", "\\u004@", "\\u004G", "\\u004`", "\\u12", "\\u12g4", "\\ud83d",
+        "\\ud83d\\u0041", "\\ude00",
+    ][..] {
+        assert(!is(^bad[..], "") && !is(^bad[..], "A"))
+    }
+}
+
+test "a header nested as deep as one likes is refused for its signature, before it is read" {
+    var arena = mem.Arena.pages(65536)
+    defer arena.destroy()
+    let deep = mem.alloc_bytes(&arena, 30000)[0..30000]
+    loop i in 0..deep.len {
+        deep[i] = '['
+    }
+    let head = base64.encode_url(deep, &arena)
+    assert(why(
+        str.join([head, ".e30.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"][..], "", &arena),
+        WANT,
+    ) == 2)
+}
+
+test "to sign with a word is refused" expects panic("32 random bytes") {
+    let _ = sign_hs256("{}", "a word", "", &testing.alloc)
+}

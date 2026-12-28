@@ -238,9 +238,8 @@ pub struct Asm {
     pub said: Option<(Reg, usize)>,
 }
 
-/// Where a statement's code starts: code position, file, line, column, and for inlined code the
-/// file and line of the call it was inlined at.
-pub type StatementMark = (usize, u32, u32, u32, Option<(u32, u32)>);
+/// Where a statement's code starts, and what it is.
+pub type StatementMark = (usize, crate::ir::PosAt);
 
 /// A jump table still to be written: where the `lea` that finds it keeps its displacement,
 /// and the code position of each entry's target.

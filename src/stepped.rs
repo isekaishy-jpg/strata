@@ -7,7 +7,8 @@
 //!
 //! The question whether there is a turn at all is asked before the loop as it was written. From there
 //! on the number of turns is a number without a sign, and an address that is stepped that many times
-//! is at the end then and not before: to be there sooner it would have to go round all of memory.
+//! is at the end then and not before: to be there sooner it would have to go round all numbers of 64 bits
+//! (`ROUND`).
 
 use crate::quick::{HashMap, HashSet};
 
@@ -19,6 +20,11 @@ use crate::opt::{DomTree, count_defs, instr_def_any, reachable_preds_and_doms};
 
 /// The most addresses stepped in one loop.
 const MOST: usize = 4;
+
+/// The most times 2 goes into a size. Steps of 2^k come back to where they began after 2^(64-k), and what
+/// looks like an address may be a number that nothing is read by: `i << 30` is the same again after 2^34
+/// turns, which are some seconds (BUG 903). 2^56 turns are half a year.
+const ROUND: u32 = 8;
 
 /// A loop that counts for nothing else.
 struct Counted {
@@ -125,8 +131,8 @@ fn counted(f: &IrFn, h: BlockId, inside: &[BlockId], preds: &[Few], doms: &DomTr
     let mut multiples: HashSet<VReg> = HashSet::default();
     for i in within() {
         let (dst, by) = match *i {
-            Instr::MulImm { dst, src, imm } if src == count && imm > 0 => (dst, imm as i64),
-            Instr::ShlImm { dst, src, shift } if src == count && (4..32).contains(&shift) => (dst, 1 << shift),
+            Instr::MulImm { dst, src, imm } if src == count && imm > 0 && imm.trailing_zeros() <= ROUND => (dst, imm as i64),
+            Instr::ShlImm { dst, src, shift } if src == count && (4..=ROUND).contains(&(shift as u32)) => (dst, 1 << shift),
             _ => continue,
         };
         if defs[dst] != 1 || matches!(by, 1 | 2 | 4 | 8) || size.is_some_and(|s| s != by) {

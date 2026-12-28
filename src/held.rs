@@ -214,7 +214,7 @@ pub(crate) fn rooms(prog: &IrProgram, kept: &[u64]) -> Vec<Vec<i64>> {
     type Given = (FnId, usize); // a function and which of its parameters
     let mut on: HashMap<Given, Vec<(FnId, usize, i64)>> = HashMap::default();
     let mut left: Vec<(FnId, usize)> = Vec::new();
-    let others = [prog.entry_fn, prog.trace_stop, prog.trace_stop_from, prog.crashed, prog.panicked, prog.show, prog.load];
+    let others = [prog.entry_fn, prog.trace_stop, prog.trace_stop_from, prog.trace_tell, prog.crashed, prog.panicked, prog.show, prog.load];
     let named = others.into_iter().flatten().chain(prog.stops.iter().copied()).chain(prog.dll_exports.iter().map(|e| e.1));
     for f in named.chain(prog.globals.iter().flat_map(|g| g.init_fns.iter().map(|x| x.1))).chain(each.iter().flat_map(|e| e.1.iter().copied())) {
         rooms[f].fill(0);

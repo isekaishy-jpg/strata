@@ -42,6 +42,17 @@ fn misuse_is_named_with_exit_code_2() {
 }
 
 #[test]
+fn bug824_a_file_in_no_folder_is_named() {
+    let dir = folder("bug824");
+    for file in ["nofolder/x.str", "x.str"] {
+        let out = Command::new(RAILS).args(["--memory", file]).current_dir(&dir).env("STRATA_HOME", home()).env("STRATA_RAILS_COMPILER_BUILD", strata::BUILD).output().unwrap();
+        let (_, err) = text(&out);
+        assert!(out.status.code() == Some(1) && err.starts_with(&format!("{file}: error: failed to open source file: ")), "{err}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_compiler_of_another_build_is_refused() {
     let out = Command::new(RAILS)
         .args(["--memory", "a.str"])

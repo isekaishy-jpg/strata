@@ -7,7 +7,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::rc::{Rc, Weak};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -20,6 +20,7 @@ pub mod err {
     pub const INVALID_HANDLE: u32 = 6;
     pub const NO_MORE_FILES: u32 = 18;
     pub const SHARING_VIOLATION: u32 = 32;
+    pub const HANDLE_EOF: u32 = 38;
     pub const FILE_EXISTS: u32 = 80;
     pub const INVALID_PARAMETER: u32 = 87;
     pub const DISK_FULL: u32 = 112;
@@ -30,6 +31,7 @@ pub mod err {
     pub const NOT_ENOUGH_MEMORY: u32 = 8;
     pub const GEN_FAILURE: u32 = 31;
     pub const TOO_MANY_POSTS: u32 = 298;
+    pub const INVALID_ADDRESS: u32 = 487;
     pub const DIR_NOT_EMPTY: u32 = 145;
     pub const ALREADY_EXISTS: u32 = 183;
     pub const ENVVAR_NOT_FOUND: u32 = 203;
@@ -298,9 +300,13 @@ impl Host {
             return Err(err::INVALID_PARAMETER);
         }
         let as_compared = capitals(name);
-        self.vars.retain(|(n, _)| capitals(n) != as_compared);
-        if let Some(v) = value {
-            self.vars.push((name.to_string(), v.to_string()));
+        let at = self.vars.iter().position(|(n, _)| capitals(n) == as_compared);
+        match (at, value) {
+            // One that is there stays written as it was, whatever letters it is set by.
+            (Some(at), Some(v)) => self.vars[at].1 = v.to_string(),
+            (Some(at), None) => drop(self.vars.remove(at)),
+            (None, Some(v)) => self.vars.push((name.to_string(), v.to_string())),
+            (None, None) => {}
         }
         Ok(())
     }
@@ -440,6 +446,11 @@ impl Host {
 
     /// `path` made whole against the current directory, as `GetFullPathName` gives it.
     pub fn full(&self, path: &str) -> String {
+        self.full_and_room(path).0
+    }
+
+    /// `path` whole, and the room Windows asks for to give it: for what it was before `..` took a folder away.
+    pub fn full_and_room(&self, path: &str) -> (String, u64) {
         // Windows would take the folder rails is in for the program's, so it is put before what is not whole.
         let units: Vec<u16> = path.encode_utf16().take(3).collect();
         let slash = |i: usize| units.get(i).is_some_and(|&u| u == 0x5C || u == 0x2F);
@@ -461,15 +472,19 @@ impl Host {
         // `c:` alone is the folder itself.
         let joined = if path.len() == 2 && path.ends_with(':') && joined.len() > 3 { joined.trim_end_matches('\\').to_string() } else { joined };
         let from = wide(&joined);
+        // SAFETY: `from` ends with a NUL, and there is no room to write to.
+        let room = unsafe { win::GetFullPathNameW(from.as_ptr(), 0, std::ptr::null_mut(), std::ptr::null_mut()) } as u64;
+        // The folder itself is not asked for with its dot.
+        let room = if path == "." { room - 2 } else { room };
         let mut whole = vec![0u16; 300];
         loop {
             // SAFETY: `from` ends with a NUL, and `whole` has the room said.
             let n = unsafe { win::GetFullPathNameW(from.as_ptr(), whole.len() as u32, whole.as_mut_ptr(), std::ptr::null_mut()) } as usize;
             if n == 0 {
-                return path.to_string();
+                return (path.to_string(), path.encode_utf16().count() as u64 + 1);
             }
             if n < whole.len() {
-                return String::from_utf16_lossy(&whole[..n]);
+                return (String::from_utf16_lossy(&whole[..n]), room);
             }
             whole.resize(n + 1, 0);
         }
@@ -507,6 +522,12 @@ impl Host {
     /// Whether `path` is a drive's own folder, which is in no other.
     pub fn is_root(&self, path: &str) -> bool {
         self.resolve(path).ends_with(":\\")
+    }
+
+    /// The folder that folder `path` is in, or a drive's own again.
+    pub fn above(&self, path: &str) -> String {
+        let path = self.resolve(path);
+        format!("{}\\", Self::parent(path.trim_end_matches('\\')))
     }
 
     /// What the file at `path`, a whole path, goes by: `\\?\C:\x`, as `std` writes a long path, is `C:\x`.
@@ -655,6 +676,45 @@ impl Host {
                 Ok(())
             }
         }
+    }
+
+    /// As `read`, from `at` bytes after the start, as an `OVERLAPPED` asks it of a file opened to be waited for:
+    /// the file is then where that ended, and where it was if nothing was read.
+    pub fn read_at(&mut self, f: &mut OpenFile, n: usize, at: u64) -> Result<Vec<u8>, u32> {
+        let got = if let OpenFile::Real(file) = f {
+            let mut buf = vec![0; n];
+            let got = file.seek_read(&mut buf, at).map_err(|e| io_error(&e))?;
+            buf.truncate(got);
+            buf
+        } else {
+            let was = self.seek(f, 0, 1)?;
+            self.seek(f, at as i64, 0).map_err(|_| err::INVALID_PARAMETER)?;
+            let got = self.read(f, n);
+            if got.as_ref().map_or(true, Vec::is_empty) {
+                self.seek(f, was as i64, 0)?;
+            }
+            got?
+        };
+        if got.is_empty() && n > 0 { Err(err::HANDLE_EOF) } else { Ok(got) }
+    }
+
+    /// As `write`, at `at` as `read_at` reads there: `u64::MAX` is the file's end, and the number before it where
+    /// the file is.
+    pub fn write_at(&mut self, f: &mut OpenFile, bytes: &[u8], at: u64) -> Result<usize, u32> {
+        if let OpenFile::Real(file) = f {
+            return file.seek_write(bytes, at).map_err(|e| io_error(&e));
+        }
+        let was = self.seek(f, 0, 1)?;
+        match at {
+            u64::MAX => self.seek(f, 0, 2)?,
+            0xFFFF_FFFF_FFFF_FFFE => was,
+            _ => self.seek(f, at as i64, 0).map_err(|_| err::INVALID_PARAMETER)?,
+        };
+        let done = self.write(f, bytes);
+        if done.is_err() || bytes.is_empty() {
+            self.seek(f, was as i64, 0)?;
+        }
+        done.map(|()| bytes.len())
     }
 
     /// What was written to `f` put on the disk, as `FlushFileBuffers`: only one opened to write.
@@ -837,8 +897,9 @@ impl Host {
     pub fn list(&self, dir: &str, steps: u64) -> Result<Vec<(String, About)>, u32> {
         let dir = self.resolve(dir);
         if self.isolate {
-            if self.memory.get(&Self::key(&dir)).is_none_or(|n| n.data.is_some()) {
-                return Err(err::PATH_NOT_FOUND);
+            let there = self.memory.get(&Self::key(&dir)).ok_or(err::PATH_NOT_FOUND)?;
+            if there.data.is_some() {
+                return Err(err::NOT_A_FOLDER);
             }
             let inside = format!("{}\\", Self::key(&dir));
             let mut out: Vec<(String, About)> = self
@@ -847,7 +908,8 @@ impl Host {
                 .filter(|(k, _)| k.starts_with(&inside) && !k[inside.len()..].contains('\\'))
                 .map(|(_, n)| (n.name.clone(), About { marks: marks_of(n.data.is_none()), times: [self.filetime(steps); 3], size: n.size(), tag: 0 }))
                 .collect();
-            out.sort_by(|a, b| a.0.cmp(&b.0));
+            // As NTFS keeps them.
+            out.sort_by_key(|(name, _)| capitals(name));
             return Ok(out);
         }
         let mut out = Vec::new();
@@ -859,7 +921,6 @@ impl Host {
             let about = About { marks: m.file_attributes(), tag, times: [m.creation_time(), m.last_access_time(), m.last_write_time()], size: m.file_size() };
             out.push((e.file_name().to_string_lossy().into_owned(), about));
         }
-        out.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(out)
     }
 
@@ -876,10 +937,16 @@ impl Host {
                 return Err(err::ACCESS_DENIED);
             }
             self.nameable(new, false).or_else(|e| if self.memory.contains_key(&tk) { Ok(()) } else { Err(e) })?;
+            if let Some(file) = &there.data {
+                file.may(&TAKING_AWAY)?;
+            }
+            let above = Self::key(Self::parent(&to));
+            let into = self.memory.get(&above).ok_or(err::PATH_NOT_FOUND)?;
+            // None goes into itself, and a folder with a file open in it stays where it is.
             match &there.data {
-                Some(file) => file.may(&TAKING_AWAY)?,
-                // A folder with a file open in it stays where it is, and none goes into itself.
-                None if tk.starts_with(&inside) => return Err(err::SHARING_VIOLATION),
+                _ if above == fk => return Err(err::SHARING_VIOLATION),
+                _ if tk.starts_with(&inside) => return Err(err::ACCESS_DENIED),
+                Some(_) => {}
                 None => {
                     let open = |(k, n): (&String, &Node)| k.starts_with(&inside) && n.data.as_ref().is_some_and(|f| f.may(&REPLACING).is_err());
                     if self.memory.iter().any(open) {
@@ -887,10 +954,8 @@ impl Host {
                     }
                 }
             }
-            match self.memory.get(&Self::key(Self::parent(&to))) {
-                Some(n) if n.data.is_none() => {}
-                Some(_) => return Err(err::INVALID_PARAMETER),
-                None => return Err(err::PATH_NOT_FOUND),
+            if into.data.is_some() {
+                return Err(err::INVALID_PARAMETER);
             }
             if fk != tk && let Some(there) = self.memory.get(&tk) {
                 match &there.data {
@@ -915,12 +980,23 @@ impl Host {
         did(unsafe { win::MoveFileExW(self.real(old).as_ptr(), self.real(new).as_ptr(), how) })
     }
 
+    /// A file `CopyFile` opens: with nobody to write to it, and where somebody has it open to write, with them.
+    fn open_to_copy(&mut self, name: &str, access: u32, share: u32, disposition: u32) -> Result<OpenFile, u32> {
+        let opened = match self.open(name, access, share, disposition, 0) {
+            Err(err::SHARING_VIOLATION) => self.open(name, access, share | SHARE_READ | SHARE_WRITE, disposition, 0),
+            opened => opened,
+        };
+        opened.map(|(file, _)| file)
+    }
+
     pub fn copy(&mut self, old: &str, new: &str, fail_if_exists: bool) -> Result<(), u32> {
         if self.isolate {
-            let (mut source, _) = self.open(old, 0x8000_0000, SHARE_READ | SHARE_WRITE | SHARE_DELETE, 3, 0)?;
+            let mut source = self.open_to_copy(old, 0x8000_0000, SHARE_READ | SHARE_DELETE, 3)?;
             let len = self.size(&source)? as usize;
-            let bytes = self.read(&mut source, len)?;
-            let (mut made, _) = self.open(new, 0x4000_0000, 0, if fail_if_exists { 1 } else { 2 }, 0)?;
+            let mut made = self.open_to_copy(new, 0x4000_0000, 0, if fail_if_exists { 1 } else { 2 })?;
+            let mut bytes = self.read(&mut source, len)?;
+            // One copied onto itself was emptied just now, and comes out as so many zeros.
+            bytes.resize(len, 0);
             return self.write(&mut made, &bytes);
         }
         // SAFETY: both paths end with a NUL.

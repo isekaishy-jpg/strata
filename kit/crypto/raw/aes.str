@@ -1,0 +1,721 @@
+//! AES by the processor's own instructions, with keys of 16, 24 and 32 bytes: GCM, which hides a text and proves it, and CTR, CBC and bare
+//! blocks, which only hide it. For formats and protocols that ask for them; to keep something secret of one's own, `kit.crypto.seal`.
+//!
+//!     var g = aes.Gcm.new(key)
+//!     defer g.wipe()
+//!     let tag = g.seal(&nonce, header, text, text)                // where it lies
+//!     if !g.open(&nonce, header, text, tag[..], text) { ... }     // somebody has altered it, and nothing was written
+//!
+//! **A nonce of GCM is for one text under a key, ever.** Two under the same give both texts away, and the means to forge others. Count them, or, if
+//! they are random, take a new key after 2^32 texts, for 12 bytes are few.
+//!
+//! **What only hides can be altered** by anybody, without the key, and often to what they want: CTR, CBC and blocks belong in what proves the
+//! text some other way. Blocks by themselves also show which of them are alike.
+//!
+//! Asks for AES and PCLMULQDQ: a program that calls this does not start on a processor without them, and says so. Time and places tell nothing of
+//! the key and the text, only their lengths.
+//!
+//! With 32 bytes of key, i5-9600K: a key for GCM 240 ns; GCM 16 bytes in 56 ns, long texts 2,900 MB/s; CTR 4,700; CBC 1,100 there, for each block waits for the one
+//! before, and 4,900 back.
+
+use std.bits
+use std.bytes
+use std.cpu
+use std.mem
+use kit.crypto.raw.wipe
+
+type Block = [16]u8
+
+type Row = [4]u32
+
+fn row(x: Block) -> Row {
+    var y = x
+    return (&y as *Row).*
+}
+
+fn block(x: Row) -> Block {
+    var y = x
+    return (&y as *Block).*
+}
+
+fn at(p: ^u8) -> Block {
+    return (p as *Block).*
+}
+
+/// The 16 bytes there, from the last to the first.
+fn turned_at(p: ^u8) -> Block {
+    var y = at(p)
+    loop i in 0..16 {
+        y[i] = p[15 - i]
+    }
+    return y
+}
+
+fn turned(x: Block) -> Block {
+    var y = x
+    return turned_at(^y[0])
+}
+
+/// Fewer than 16 bytes, and zeros behind them.
+fn part(b: []u8) -> Block {
+    var x: Block = [0; 16]
+    loop i in 0..b.len {
+        x[i] = b[i]
+    }
+    return x
+}
+
+/// A key made ready. `wipe` it after.
+up type Key = {
+    k: [15][16]u8 = [[0; 16]; 15],
+    rounds: i64 = 0,
+}
+
+// A word's bytes, each through AES's table.
+fn through(w: u32) -> u32 {
+    return row(cpu.aesenclast(block([w; 4]), [0; 16]))[0]
+}
+
+/// Of 16, 24 or 32 bytes.
+up fn Key.new(key: []u8) -> Key {
+    if key.len != 16 && key.len != 24 && key.len != 32 {
+        panic("aes.Key: a key is 16, 24 or 32 bytes")
+    }
+    let n = key.len / 4
+    var r = Key { rounds: n + 6 }
+    var w: [60]u32 = [0; 60]
+    loop i in 0..n {
+        w[i] = (^key[4 * i] as *u32).*
+    }
+    var c: u32 = 1
+    // `i % n`, counted: a division for each took as long as all the rest.
+    var place = 0
+    loop i in n..4 * (r.rounds + 1) {
+        var t = w[i - 1]
+        if place == 0 {
+            t = through((t >> 8) | (t << 24)) ^ c
+            c = (c << 1) ^ ((c >> 7) *% 0x11B)
+        } else if n > 6 && place == 4 {
+            t = through(t)
+        }
+        w[i] = w[i - n] ^ t
+        place = if place + 1 == n { 0 } else { place + 1 }
+    }
+    loop i in 0..r.rounds + 1 {
+        r.k[i] = block([w[4 * i], w[4 * i + 1], w[4 * i + 2], w[4 * i + 3]])
+    }
+    wipe.bytes((^w[0] as ^u8)[0..240])
+    return r
+}
+
+/// Zeros where it was.
+up fn Key.wipe(k: *Key) {
+    wipe.bytes((^k.k[0] as ^u8)[0..240])
+}
+
+fn whole(b: []u8) {
+    if b.len % 16 != 0 {
+        panic("aes: not a whole number of blocks of 16 bytes")
+    }
+}
+
+fn swapped(x: u32) -> u32 {
+    return (bits.swap_bytes(x as u64) >> 32) as u32
+}
+
+// The count block `by` further: its last four bytes are the number, the highest first.
+fn after(c: Block, by: u32) -> Block {
+    var y = c
+    let n = ^y[12] as *u32
+    n.* = swapped(swapped(n.*) +% by)
+    return y
+}
+
+// Eight blocks at once, for the processor has as many under way: one alone takes 15 ns, and eight 26. `o` is `p` ciphered, or the way back; or `p` ciphered and laid
+// over `under`.
+fn eight[BACK: bool, OVER: bool](k: *Key, p: *[8]Block, under: *[8]Block, o: *[8]Block) {
+    let first = k.k[0]
+    var a = p[0] ^ first
+    var b = p[1] ^ first
+    var c = p[2] ^ first
+    var d = p[3] ^ first
+    var e = p[4] ^ first
+    var f = p[5] ^ first
+    var g = p[6] ^ first
+    var h = p[7] ^ first
+    loop r in 1..k.rounds {
+        let q = k.k[r]
+        a = if BACK { cpu.aesdec(a, q) } else { cpu.aesenc(a, q) }
+        b = if BACK { cpu.aesdec(b, q) } else { cpu.aesenc(b, q) }
+        c = if BACK { cpu.aesdec(c, q) } else { cpu.aesenc(c, q) }
+        d = if BACK { cpu.aesdec(d, q) } else { cpu.aesenc(d, q) }
+        e = if BACK { cpu.aesdec(e, q) } else { cpu.aesenc(e, q) }
+        f = if BACK { cpu.aesdec(f, q) } else { cpu.aesenc(f, q) }
+        g = if BACK { cpu.aesdec(g, q) } else { cpu.aesenc(g, q) }
+        h = if BACK { cpu.aesdec(h, q) } else { cpu.aesenc(h, q) }
+    }
+    let q = k.k[k.rounds]
+    a = if BACK { cpu.aesdeclast(a, q) } else { cpu.aesenclast(a, q) }
+    b = if BACK { cpu.aesdeclast(b, q) } else { cpu.aesenclast(b, q) }
+    c = if BACK { cpu.aesdeclast(c, q) } else { cpu.aesenclast(c, q) }
+    d = if BACK { cpu.aesdeclast(d, q) } else { cpu.aesenclast(d, q) }
+    e = if BACK { cpu.aesdeclast(e, q) } else { cpu.aesenclast(e, q) }
+    f = if BACK { cpu.aesdeclast(f, q) } else { cpu.aesenclast(f, q) }
+    g = if BACK { cpu.aesdeclast(g, q) } else { cpu.aesenclast(g, q) }
+    h = if BACK { cpu.aesdeclast(h, q) } else { cpu.aesenclast(h, q) }
+    o[0] = if OVER { a ^ under[0] } else { a }
+    o[1] = if OVER { b ^ under[1] } else { b }
+    o[2] = if OVER { c ^ under[2] } else { c }
+    o[3] = if OVER { d ^ under[3] } else { d }
+    o[4] = if OVER { e ^ under[4] } else { e }
+    o[5] = if OVER { f ^ under[5] } else { f }
+    o[6] = if OVER { g ^ under[6] } else { g }
+    o[7] = if OVER { h ^ under[7] } else { h }
+}
+
+/// One block.
+up fn Key.block(k: *Key, b: [16]u8) -> [16]u8 {
+    var x = b ^ k.k[0]
+    loop r in 1..k.rounds {
+        x = cpu.aesenc(x, k.k[r])
+    }
+    return cpu.aesenclast(x, k.k[k.rounds])
+}
+
+/// Each 16 bytes of `d` for itself, where they are.
+up fn Key.blocks(k: *Key, d: []u8) {
+    whole(d)
+    var i = 0
+    loop i + 128 <= d.len {
+        let p = ^d[i] as *[8]Block
+        eight[false, false](k, p, p, p)
+        i += 128
+    }
+    loop i < d.len {
+        (^d[i] as *Block).* = k.block(at(^d[i]))
+        i += 16
+    }
+}
+
+/// CBC, where the text lies: whole blocks, so what fills up the last is the caller's. `iv` is left as the next part of the same text wants it.
+/// It has to be such as nobody could foretell: random, for each text.
+up fn Key.cbc(k: *Key, iv: *[16]u8, d: []u8) {
+    whole(d)
+    var x = iv.*
+    var i = 0
+    loop i < d.len {
+        x = k.block(x ^ at(^d[i]))
+        (^d[i] as *Block).* = x
+        i += 16
+    }
+    iv.* = x
+}
+
+let STEPS: [8]Block = [
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2],
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3],
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4],
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5],
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6],
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7],
+]
+
+let EIGHT: Block = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8]
+
+// `from` with the stream that begins at `start`, of which the last four bytes alone are counted, to `to`.
+fn Key.stream(k: *Key, start: Block, from: []u8, to: ^u8) {
+    var c = start
+    var i = 0
+    loop i + 128 <= from.len {
+        // Mostly the last byte has room for eight more. To count in it is one addition, and the number's four bytes would go to memory and back.
+        var p: [8]Block = [
+            c,
+            c +% STEPS[1],
+            c +% STEPS[2],
+            c +% STEPS[3],
+            c +% STEPS[4],
+            c +% STEPS[5],
+            c +% STEPS[6],
+            c +% STEPS[7],
+        ]
+        if c[15] > 248 {
+            loop j in 1..8 {
+                p[j] = after(c, j as u32)
+            }
+        }
+        c = if c[15] < 248 { c +% EIGHT } else { after(c, 8) }
+        eight[false, true](k, &p, ^from[i] as *[8]Block, ^to[i] as *[8]Block)
+        i += 128
+    }
+    loop i < from.len {
+        let x = k.block(c)
+        c = after(c, 1)
+        if i + 16 <= from.len {
+            (^to[i] as *Block).* = at(^from[i]) ^ x
+        } else {
+            loop j in 0..from.len - i {
+                to[i + j] = from[i + j] ^ x[j]
+            }
+        }
+        i += 16
+    }
+}
+
+/// CTR, there and back, where the text lies. `counter` is one number of 128 bits, the highest byte first, and is left at the next block, for the next part of the
+/// same text; a part that is not the last has to be whole blocks. No number may ever be used twice under a key.
+up fn Key.ctr(k: *Key, counter: *[16]u8, d: []u8) {
+    var i = 0
+    loop i < d.len {
+        // As far as the last four bytes can count.
+        let low = swapped((^counter[12] as *u32).*)
+        let most = 0x1_0000_0000 - low as i64
+        let left = (d.len - i + 15) / 16
+        let blocks = if left < most { left } else { most }
+        let n = if left <= most { d.len - i } else { most * 16 }
+        k.stream(counter.*, d[i..i + n], ^d[i])
+        counter.* = after(counter.*, blocks as u32)
+        if blocks == most {
+            var j = 11
+            loop j >= 0 {
+                counter[j] = counter[j] +% 1
+                if counter[j] != 0 {
+                    break
+                }
+                j -= 1
+            }
+        }
+        i += n
+    }
+}
+
+/// The way back, for what `Key.blocks` and `Key.cbc` made. `wipe` it after.
+up type Back = {
+    key: Key = Key {},
+}
+
+/// It has keys of its own, so only who needs them pays for them: 13 ns. The first is no longer needed for it.
+up fn Key.back(k: *Key) -> Back {
+    var r = Key { rounds: k.rounds }
+    loop i in 0..r.rounds + 1 {
+        let q = k.k[r.rounds - i]
+        r.k[i] = if i == 0 || i == r.rounds { q } else { cpu.aesimc(q) }
+    }
+    return Back { key: r }
+}
+
+up fn Back.wipe(b: *Back) {
+    b.key.wipe()
+}
+
+fn Back.one(b: *Back, c: Block) -> Block {
+    var x = c ^ b.key.k[0]
+    loop r in 1..b.key.rounds {
+        x = cpu.aesdec(x, b.key.k[r])
+    }
+    return cpu.aesdeclast(x, b.key.k[b.key.rounds])
+}
+
+/// Each 16 bytes of `d` for itself, where they are.
+up fn Back.blocks(b: *Back, d: []u8) {
+    whole(d)
+    var i = 0
+    loop i + 128 <= d.len {
+        let p = ^d[i] as *[8]Block
+        eight[true, false](&b.key, p, p, p)
+        i += 128
+    }
+    loop i < d.len {
+        (^d[i] as *Block).* = b.one(at(^d[i]))
+        i += 16
+    }
+}
+
+/// What `Key.cbc` made, where it lies; `iv` as there. **To say whether the end was filled up right, to whoever sent it, gives them the text**: prove it first.
+up fn Back.cbc(b: *Back, iv: *[16]u8, d: []u8) {
+    whole(d)
+    var before = iv.*
+    var i = 0
+    loop i + 128 <= d.len {
+        let p = ^d[i] as *[8]Block
+        let was = p.*
+        eight[true, false](&b.key, p, p, p)
+        p[0] = p[0] ^ before
+        loop j in 1..8 {
+            p[j] = p[j] ^ was[j - 1]
+        }
+        before = was[7]
+        i += 128
+    }
+    loop i < d.len {
+        let was = at(^d[i])
+        (^d[i] as *Block).* = b.one(was) ^ before
+        before = was
+        i += 16
+    }
+    iv.* = before
+}
+
+// =================================================================================
+// GCM (NIST SP 800-38D)
+// =================================================================================
+
+// Its field, with the bits in the order they have once a block is turned round. A product is kept in three parts and brought back into 128 bits once for all of a
+// run.
+let POLY: Block = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xC2]
+
+// The two halves changed about.
+fn halves(x: Block) -> Block {
+    var y = x
+    let f = (&y as *[4]f32).*
+    var z = [f[2], f[3], f[0], f[1]]
+    return (&z as *Block).*
+}
+
+fn reduced(low: Block, middle: Block, high: Block) -> Block {
+    let m = middle ^ halves(low) ^ cpu.clmul_cross(low, POLY)
+    return high ^ halves(m) ^ cpu.clmul_cross(m, POLY)
+}
+
+fn times(a: Block, b: Block) -> Block {
+    return reduced(
+        cpu.clmul_low(a, b),
+        cpu.clmul_cross(a, b) ^ cpu.clmul_cross(b, a),
+        cpu.clmul_high(a, b),
+    )
+}
+
+/// The most bytes GCM can do under one nonce: 32 bits count the blocks, and one is for the tag.
+let MOST: i64 = ((1 << 32) - 2) * 16
+
+/// A key made ready for GCM. `wipe` it after.
+up type Gcm = {
+    key: Key = Key {},
+    /// The hash's key and its powers.
+    h: [8][16]u8 = [[0; 16]; 8],
+}
+
+/// Of 16, 24 or 32 bytes.
+up fn Gcm.new(key: []u8) -> Gcm {
+    var g = Gcm { key: Key.new(key) }
+    var t = turned(g.key.block([0; 16]))
+    // Times x: one bit up, and what falls out comes back in.
+    let w = (&t as *[2]u64).*
+    let out = 0 -% (w[1] >> 63)
+    var x: [2]u64 = [(w[0] << 1) ^ (out & 1), ((w[1] << 1) | (w[0] >> 63)) ^ (out & (0xC2 << 56))]
+    g.h[0] = (&x as *Block).*
+    loop i in 1..8 {
+        g.h[i] = times(g.h[i - 1], g.h[0])
+    }
+    return g
+}
+
+/// Zeros where it was.
+up fn Gcm.wipe(g: *Gcm) {
+    g.key.wipe()
+    wipe.bytes((^g.h[0] as ^u8)[0..128])
+}
+
+fn Gcm.hash(g: *Gcm, start: Block, d: []u8) -> Block {
+    var y = start
+    var i = 0
+    loop i + 128 <= d.len {
+        var low: Block = [0; 16]
+        var middle: Block = [0; 16]
+        var high: Block = [0; 16]
+        loop k in 0..8 {
+            var x = turned_at(^d[i + 16 * k])
+            if k == 0 {
+                x = x ^ y
+            }
+            let h = g.h[7 - k]
+            low = low ^ cpu.clmul_low(x, h)
+            high = high ^ cpu.clmul_high(x, h)
+            middle = middle ^ cpu.clmul_cross(x, h) ^ cpu.clmul_cross(h, x)
+        }
+        y = reduced(low, middle, high)
+        i += 128
+    }
+    loop i < d.len {
+        let x = if i + 16 <= d.len { at(^d[i]) } else { part(d[i..]) }
+        y = times(y ^ turned(x), g.h[0])
+        i += 16
+    }
+    return y
+}
+
+// The count block of a nonce, at 1.
+fn first(nonce: *[12]u8) -> Block {
+    let p = ^nonce[0] as ^u32
+    return block([p[0], p[1], p[2], 1 << 24])
+}
+
+fn Gcm.tag(g: *Gcm, c: Block, header: []u8, sealed: []u8) -> Block {
+    let y = g.hash(g.hash([0; 16], header), sealed)
+    var sizes: [2]u64 = [sealed.len as u64 * 8, header.len as u64 * 8]
+    return turned(times(y ^ (&sizes as *Block).*, g.h[0])) ^ g.key.block(c)
+}
+
+/// Writes `text` ciphered to `to`, which has room for as much and is `text` itself or lies apart from it, and returns the tag that proves it and `header`. It stops the
+/// program if `text` is longer than 2^36 - 32 bytes, for then its counter would begin anew.
+up fn Gcm.seal(g: *Gcm, nonce: *[12]u8, header: []u8, text: []u8, to: []u8) -> [16]u8 {
+    if text.len > MOST {
+        panic("aes.Gcm.seal: longer than 2^36 - 32 bytes")
+    }
+    if to.len < text.len {
+        panic("aes.Gcm.seal: `to` is shorter than the text")
+    }
+    let c = first(nonce)
+    g.key.stream(after(c, 1), text, to.ptr)
+    return g.tag(c, header, to[0..text.len])
+}
+
+/// Whether `tag`, of 16 bytes, is right; if so, the plain text of `sealed` is written to `to`, and if not, nothing is. `to` as in `seal`.
+up fn Gcm.open(g: *Gcm, nonce: *[12]u8, header: []u8, sealed: []u8, tag: []u8, to: []u8) -> bool {
+    if tag.len != 16 || sealed.len > MOST {
+        return false
+    }
+    if to.len < sealed.len {
+        panic("aes.Gcm.open: `to` is shorter than the text")
+    }
+    let c = first(nonce)
+    let is = g.tag(c, header, sealed)
+    if !bytes.eq_constant_time(is[..], tag) {
+        return false
+    }
+    g.key.stream(after(c, 1), sealed, to.ptr)
+    return true
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+test use std.hex
+test use std.sha2
+test use std.testing
+test use kit.crypto.steady
+
+test "what FIPS 197 shows, with keys of every length, there and back" {
+    var key: [32]u8 = [0; 32]
+    loop i in 0..32 {
+        key[i] = i as u8
+    }
+    let want = [
+        "69c4e0d86a7b0430d8cdb78070b4c55a", "dda97ca4864cdfe06eaf70a0ec0d7191",
+        "8ea2b7ca516745bfeafc49904b496089",
+    ]
+    loop k in 0..3 {
+        var a = Key.new(key[0..16 + 8 * k])
+        var back = a.back()
+        var d: [160]u8 = [0; 160]
+        loop i in 0..160 {
+            d[i] = (i % 16 * 17) as u8
+        }
+        a.blocks(d[..])
+        var is: [16]u8 = [0; 16]
+        try hex.decode_into(want[k], is[..])
+        loop i in 0..10 {
+            assert(d[16 * i..16 * i + 16] as str == is[..] as str)
+        }
+        assert(back.one(is)[1] == 17)
+        back.blocks(d[..])
+        loop i in 0..160 {
+            assert(d[i] == (i % 16 * 17) as u8)
+        }
+    }
+}
+
+test "what NIST's papers show of CTR and GCM" {
+    var key: [16]u8 = [0; 16]
+    var at: [16]u8 = [0; 16]
+    var d: [32]u8 = [0; 32]
+    var want: [32]u8 = [0; 32]
+    // SP 800-38A, F.5.1.
+    try hex.decode_into("2b7e151628aed2a6abf7158809cf4f3c", key[..])
+    try hex.decode_into("f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff", at[..])
+    try hex.decode_into("6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51", d[..])
+    try hex.decode_into(
+        "874d6191b620e3261bef6864990db6ce9806f66b7970fdff8617187bb9fffdff",
+        want[..],
+    )
+    var k = Key.new(key[..])
+    k.ctr(&at, d[..])
+    assert(d[..] as str == want[..] as str && at[15] == 1 && at[14] == 0xFF)
+    // The first examples of GCM's paper: nothing at all, and 16 zeros.
+    var g = Gcm.new([0 as u8; 16][..])
+    var nonce: [12]u8 = [0; 12]
+    let none = g.seal(&nonce, d[0..0], d[0..0], d[0..0])
+    try hex.decode_into("58e2fccefa7e3061367f1d57a4e7455a", want[0..16])
+    assert(none[..] as str == want[0..16] as str)
+    d = [0; 32]
+    let tag = g.seal(&nonce, d[0..0], d[0..16], d[0..16])
+    try hex.decode_into(
+        "0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf",
+        want[..],
+    )
+    assert(d[0..16] as str == want[0..16] as str && tag[..] as str == want[16..32] as str)
+}
+
+// What OpenSSL 3 (through node) makes of texts of 0 to 599 bytes with keys of all three lengths: SHA-256 of all of it, one after the other. The bytes of a text are
+// `i * 7 + n`, of a key `i * 3 + n`, of a nonce, counter or start `i * 5 + n`; a header is the first `n % 40` bytes of the text; CTR begins so near to the end of its
+// four bytes, and of its eight, that both are passed.
+test let GCM_SUM: str = "bdbb8416bc238a89039c2e651ee80f6d1dd310ba9a1ea25433f9b766e7b55ac9"
+
+test let CTR_SUM: str = "7d89450a7d13a004639486e5d3aae7a9e651bb0532ba41695cad9ecc2ab06000"
+
+test let CBC_SUM: str = "573b9f0903afd38c30e504d43cf1abf415ac90c62e29dc44d7fd9f124680818a"
+
+test fn sum_of(h: *sha2.Sha256) -> [64]u8 {
+    var out: [64]u8 = [0; 64]
+    let d = h.finish()
+    hex.encode_into(d[..], out[..])
+    return out
+}
+
+test "any length, with keys of every length, as OpenSSL has it, and back" {
+    var (gcm, ctr, cbc) = (sha2.Sha256.new(), sha2.Sha256.new(), sha2.Sha256.new())
+    var text: [600]u8 = [0; 600]
+    var d: [600]u8 = [0; 600]
+    var key: [32]u8 = [0; 32]
+    var nonce: [12]u8 = [0; 12]
+    var iv: [16]u8 = [0; 16]
+    let lengths = [16, 24, 32]
+    loop size in lengths[..] {
+        loop n in 0..600 {
+            loop i in 0..n {
+                text[i] = (i * 7 + n) as u8
+            }
+            loop i in 0..32 {
+                key[i] = (i * 3 + n) as u8
+            }
+            loop i in 0..12 {
+                nonce[i] = (i * 5 + n) as u8
+            }
+            loop i in 0..16 {
+                iv[i] = (i * 5 + n) as u8
+            }
+            var g = Gcm.new(key[0..size])
+            let header = text[0..if n % 40 < n { n % 40 } else { n }]
+            let tag = g.seal(&nonce, header, text[0..n], d[..])
+            gcm.update(d[0..n])
+            gcm.update(tag[..])
+            // Back in place.
+            assert(g.open(&nonce, header, d[0..n], tag[..], d[..]) && d[0..n] as str == text[0..n] as str)
+            // In two parts.
+            var c = iv
+            loop i in 4 + n % 5..15 {
+                c[i] = 255
+            }
+            var again = c
+            let half = n / 32 * 16
+            g.key.ctr(&c, d[0..half])
+            g.key.ctr(&c, d[half..n])
+            ctr.update(d[0..n])
+            g.key.ctr(&again, d[0..n])
+            assert(c == again && d[0..n] as str == text[0..n] as str)
+            let whole_part = n / 16 * 16
+            c = iv
+            g.key.cbc(&c, d[0..half])
+            g.key.cbc(&c, d[half..whole_part])
+            cbc.update(d[0..whole_part])
+            var back = g.key.back()
+            c = iv
+            back.cbc(&c, d[0..half])
+            back.cbc(&c, d[half..whole_part])
+            assert(d[0..n] as str == text[0..n] as str)
+        }
+    }
+    let (a, b, c) = (sum_of(&gcm), sum_of(&ctr), sum_of(&cbc))
+    assert(a[..] as str == GCM_SUM)
+    assert(b[..] as str == CTR_SUM)
+    assert(c[..] as str == CBC_SUM)
+}
+
+test "a long text, whose last byte of the counter goes round often" {
+    // 20,000 bytes of OpenSSL's, key and nonce of nines.
+    let d = mem.alloc_bytes(&testing.alloc, 20000)[0..20000]
+    defer mem.free_array(&testing.alloc, d.ptr, d.len)
+    loop i in 0..d.len {
+        d[i] = (i * 7) as u8
+    }
+    var g = Gcm.new([9 as u8; 32][..])
+    var nonce: [12]u8 = [9; 12]
+    let tag = g.seal(&nonce, "head", d, d)
+    var h = sha2.Sha256.new()
+    h.update(d)
+    h.update(tag[..])
+    let s = sum_of(&h)
+    assert(s[..] as str == "63ffacc6c6eaa735958f5aee711473bf1e287dc43a6bf324ca054958de680b8d")
+}
+
+test "what was altered is refused, and nothing written" {
+    var g = Gcm.new([3 as u8; 32][..])
+    var nonce: [12]u8 = [1; 12]
+    var d: [200]u8 = [7; 200]
+    let tag = g.seal(&nonce, "head", d[..], d[..])
+    var to: [200]u8 = [0; 200]
+    loop bit in 0..200 * 8 {
+        d[bit / 8] ^= 1 << (bit % 8) as u8
+        assert(!g.open(&nonce, "head", d[..], tag[..], to[..]))
+        d[bit / 8] ^= 1 << (bit % 8) as u8
+    }
+    loop bit in 0..128 {
+        var other = tag
+        other[bit / 8] ^= 1 << (bit % 8) as u8
+        assert(!g.open(&nonce, "head", d[..], other[..], to[..]))
+    }
+    nonce[11] = 2
+    assert(!g.open(&nonce, "head", d[..], tag[..], to[..]))
+    nonce[11] = 1
+    assert(!g.open(&nonce, "heaD", d[..], tag[..], to[..]) && !g.open(
+        &nonce,
+        "head",
+        d[0..199],
+        tag[..],
+        to[..],
+    ) && !g.open(&nonce, "head", d[..], tag[0..12], to[..]))
+    assert(bytes.count_byte(to[..], 0) == 200)
+    assert(g.open(&nonce, "head", d[..], tag[..], to[..]) && bytes.count_byte(to[..], 7) == 200)
+    g.wipe()
+    assert(bytes.count_byte((&g as ^u8)[0..240], 0) == 240 && bytes.count_byte((^g.h[0] as ^u8)[0..128], 0) == 128)
+}
+
+test "bug212 more than GCM's counter can count is not sealed" expects panic("longer than 2^36 - 32 bytes") {
+    // A slice over a little room says it is longer, and is refused before any byte of it is read.
+    var g = Gcm.new([7 as u8; 16][..])
+    var nonce: [12]u8 = [1; 12]
+    var small: [32]u8 = [5; 32]
+    assert(!g.open(&nonce, "", (^small[0])[0..MOST + 1], small[0..16], (^small[0])[0..MOST + 1]))
+    let _ = g.seal(&nonce, "", (^small[0])[0..MOST + 1], (^small[0])[0..MOST + 1])
+}
+
+test var room: [300]u8 = [0; 300]
+
+test fn gcm_of(k: *[32]u8) {
+    var g = Gcm.new(k[..])
+    var nonce: [12]u8 = [1; 12]
+    loop i in 0..32 {
+        room[i * 7] = k[i]
+    }
+    let tag = g.seal(&nonce, room[0..20], room[..], room[..])
+    room[0] = if g.open(&nonce, room[0..20], room[..], tag[..], room[..]) { 1 } else { 0 }
+    g.wipe()
+}
+
+test fn cbc_of(k: *[32]u8) {
+    var key = Key.new(k[0..24])
+    var back = key.back()
+    var iv: [16]u8 = [1; 16]
+    loop i in 0..32 {
+        room[i * 7] = k[i]
+    }
+    key.cbc(&iv, room[0..288])
+    back.cbc(&iv, room[0..288])
+}
+
+test "nothing is told of the key or the text" {
+    let keys = steady.some[32]()
+    assert(steady.same(gcm_of, keys[..]) && steady.same(cbc_of, keys[..]))
+}

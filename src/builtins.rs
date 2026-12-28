@@ -499,6 +499,9 @@ pub enum Instead {
     /// Its own body for a number. Of arrays of floats that are worked as rows (`crate::ir::IrTy::Wide`),
     /// the row's instructions: lowering makes them, and not a call for each element.
     OnRows(OnRows),
+    /// Of sixteen bytes at once, by an instruction that not every processor of the set has: a program that uses one
+    /// asks for it before it starts (`codegen::processor`).
+    Block(MathOp),
     /// Its own body, but where a side of the table fills a register: that is turned about its diagonal by
     /// shuffles, which lowering makes.
     Turned,
@@ -549,6 +552,19 @@ impl Instead {
 /// the compiler has no instructions for; `sqrt` and `fma` alone are done at once there too, the
 /// bodies being long.
 pub fn instead_of(module: &str, name: &str) -> Option<Instead> {
+    if module == "std.cpu" {
+        return Some(Instead::Block(match name {
+            "aesenc" => MathOp::Aes { back: false, last: false },
+            "aesenclast" => MathOp::Aes { back: false, last: true },
+            "aesdec" => MathOp::Aes { back: true, last: false },
+            "aesdeclast" => MathOp::Aes { back: true, last: true },
+            "aesimc" => MathOp::AesKey,
+            "clmul_low" => MathOp::NoCarry(0x00),
+            "clmul_high" => MathOp::NoCarry(0x11),
+            "clmul_cross" => MathOp::NoCarry(0x10),
+            _ => return None,
+        }));
+    }
     if module == "std.bits" {
         let op = match name {
             "mul_high" => MathOp::MulHigh,
@@ -699,7 +715,7 @@ mod tests {
             let name = |l: &str| Some(l.strip_prefix("up ").unwrap_or(l).strip_prefix("fn ")?.split(['(', '[']).next()?.trim().to_string());
             text.lines().filter_map(name).collect()
         };
-        let modules = ["bits", "map", "hash", "num", "mem", "math", "cmp"].map(|m| (m, declared(m)));
+        let modules = ["bits", "map", "hash", "num", "mem", "math", "cmp", "cpu"].map(|m| (m, declared(m)));
         // Every name `instead_of` has, as it is written there.
         let source = include_str!("builtins.rs");
         let from = source.find("pub fn instead_of(").expect("it is here");

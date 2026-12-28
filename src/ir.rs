@@ -249,6 +249,11 @@ pub enum Instr {
     WideLoad { dst: VReg, addr: VReg, bytes: u8, whole: Option<(MemSize, bool)> },
     /// The first `bytes` of `val`'s lanes to `addr`, and nothing beside them.
     WideStore { addr: VReg, val: VReg, bytes: u8 },
+    /// A row at `addr` read, and one written, only in the lanes that `mask` has all ones in, a row of whole
+    /// numbers as wide as the lanes, of four bytes or eight. The other lanes touch no memory, which may not be
+    /// there, and read as 0. `bytes` is the row's.
+    LoadWhere { dst: VReg, addr: VReg, mask: VReg, bytes: u8 },
+    StoreWhere { addr: VReg, val: VReg, mask: VReg, bytes: u8 },
     /// `op` (`+`, `-`, `*`, `/`) lane by lane.
     WideOp { dst: VReg, op: BinaryOp, lhs: VReg, rhs: VReg, ty: IrTy },
     /// The float `src` in every lane.
@@ -273,7 +278,8 @@ pub enum Instr {
     /// positions were asked for (`--debug`), and moved by no pass.
     /// `called_from`: for code inlined into another function, the file and line of the call
     /// in that function it was inlined at (the outermost, when inlined more than once).
-    Pos { file: u32, line: u32, col: u32, called_from: Option<(u32, u32)> },
+    /// `scope`: which of `IrFn::scopes` names what the program can name there.
+    Pos { file: u32, line: u32, col: u32, called_from: Option<(u32, u32)>, scope: u32 },
     /// The scope the local in `slot` was declared in ends here, or a loop's turn does. Only what is
     /// lowered for an interpreter that keeps account of memory has it ([`IrLowerer::lower_by_elements`]):
     /// no pass and no code generation sees one.
@@ -315,9 +321,17 @@ impl Instr {
     }
 }
 
-/// A source position as `Instr::Pos` holds it: file, line, column and, for inlined code, the file
-/// and line of the call it was inlined at.
-pub type PosAt = (u32, u32, u32, Option<(u32, u32)>);
+/// One name a debugger can show, where all that `up` has can be named too. Of two alike the one here is meant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Named {
+    pub up: u32,
+    /// Where its value is (`StackSlot::local`); none once nothing uses it.
+    pub slot: Option<SlotId>,
+}
+
+/// A source position as `Instr::Pos` holds it: file, line, column, for inlined code the file
+/// and line of the call it was inlined at, and its scope.
+pub type PosAt = (u32, u32, u32, Option<(u32, u32)>, u32);
 
 /// For variants whose tags do not count on from the first: the least tag, and for each number from it
 /// to the greatest the place of the variant with that tag, counted from 1, 0 where there is none.
@@ -347,7 +361,7 @@ fn places_by_tag(tags: &[i64]) -> Option<(i64, Vec<u16>)> {
 pub fn positions_at_block_starts(f: &IrFn) -> Vec<Option<PosAt>> {
     let last_in = |bb: &BasicBlock| -> Option<PosAt> {
         bb.instrs.iter().rev().find_map(|i| match *i {
-            Instr::Pos { file, line, col, called_from } => Some((file, line, col, called_from)),
+            Instr::Pos { file, line, col, called_from, scope } => Some((file, line, col, called_from, scope)),
             _ => None,
         })
     };
@@ -480,6 +494,38 @@ pub enum MathOp {
     Extend,
     /// The whole numbers of a row, each cut to its low bits, as many as `ty`'s have.
     Narrow,
+    /// The same of numbers with a sign, each made the nearest there is in `ty`'s kind.
+    Pack,
+    /// A row's numbers moved down by so many bytes, zeros coming in above: of sixteen bytes or fewer.
+    Past(u8),
+    /// All ones in each lane where the first is so to the second, whole numbers or floats, and 0 in the
+    /// others, `ty`'s being whole numbers as wide; and the third there, and 0 in the others.
+    Where(BinaryOp),
+    Keep(BinaryOp),
+    /// Of two rows of two-byte numbers the high half of each product, with a sign or without as `ty`'s kind
+    /// is; and `(a * b + 0x4000) >> 15` of numbers with a sign.
+    High,
+    HighRound,
+    /// The sum or the difference of numbers of one byte or two, made the nearest there is in `ty`'s kind.
+    Near(BinaryOp),
+    /// `(a + b + 1) >> 1` of numbers of one byte or two without a sign.
+    Average,
+    /// The products of two-byte numbers with a sign, each two beside each other added up; `ty` is a row of four-byte
+    /// numbers, half as many.
+    Pairs,
+    /// How far bytes without a sign are from each other, each eight beside each other added up; `ty` is a row of
+    /// eight-byte numbers, an eighth as many.
+    Apart,
+    /// Of each 16 bytes of two rows the numbers of the lower halves by turns, or of the upper: the first's and then the second's.
+    Weave(u8),
+    /// The `f64`s of a row, each made the nearest `f32`; `ty` is that of the row they make.
+    Single,
+    /// A round of AES forward or backward, of a block and a round key, or the last round of either; what turns a round
+    /// key for the way back; and the product, with no carry between the bits, of one half of the first by one of the
+    /// second, as `vpclmulqdq`'s last byte has it.
+    Aes { back: bool, last: bool },
+    AesKey,
+    NoCarry(u8),
     /// Of the eight-byte numbers of two rows the low halves multiplied, taken with a sign or without: the whole
     /// product, eight bytes again.
     LowHalves(bool),
@@ -503,8 +549,8 @@ impl MathOp {
     /// How many operands it has.
     pub fn takes(self) -> usize {
         match self {
-            MathOp::Fma | MathOp::DivWide | MathOp::Carry | MathOp::Borrow => 3,
-            MathOp::Pick(_) | MathOp::Sides(_) | MathOp::Holds(_) | MathOp::Up | MathOp::Down | MathOp::CopySign | MathOp::LowHalves(_) | MathOp::Join | MathOp::Put(_) | MathOp::Min | MathOp::Max | MathOp::MulHigh | MathOp::MulHighSigned | MathOp::Sum | MathOp::Low | MathOp::AndNot => 2,
+            MathOp::Fma | MathOp::Keep(_) | MathOp::DivWide | MathOp::Carry | MathOp::Borrow => 3,
+            MathOp::Aes { .. } | MathOp::NoCarry(_) | MathOp::High | MathOp::HighRound | MathOp::Near(_) | MathOp::Average | MathOp::Pairs | MathOp::Apart | MathOp::Weave(_) | MathOp::Pick(_) | MathOp::Sides(_) | MathOp::Holds(_) | MathOp::Where(_) | MathOp::Up | MathOp::Down | MathOp::CopySign | MathOp::LowHalves(_) | MathOp::Join | MathOp::Put(_) | MathOp::Min | MathOp::Max | MathOp::MulHigh | MathOp::MulHighSigned | MathOp::Sum | MathOp::Low | MathOp::AndNot => 2,
             MathOp::AddOver | MathOp::SubOver | MathOp::MulOver | MathOp::MulOverUnsigned => 2,
             _ => 1,
         }
@@ -570,6 +616,9 @@ pub struct IrFn {
     /// How that record comes back once `crate::given` has been over the program.
     pub gives: Option<Gives>,
     pub slots: Vec<StackSlot>,
+    /// What can be named where, told by the number an `Instr::Pos` has; each after the one it is in. The
+    /// first has no name. Told only in a build a debugger is to read; otherwise it is empty.
+    pub scopes: Vec<Named>,
     pub blocks: Vec<BasicBlock>,
     pub vreg_types: Vec<IrTy>,
     /// What it gives depends on its arguments and on data nothing writes alone, and giving it is all
@@ -582,6 +631,15 @@ pub struct IrFn {
 }
 
 impl IrFn {
+    /// The scope with one more name than `up` has: what is in `slot`.
+    pub(crate) fn scope_in(&mut self, up: u32, slot: Option<SlotId>) -> u32 {
+        if self.scopes.is_empty() {
+            self.scopes.push(Named { up: 0, slot: None });
+        }
+        self.scopes.push(Named { up, slot });
+        (self.scopes.len() - 1) as u32
+    }
+
     /// Put the processor's instructions in place of the body, for a function that has any.
     pub(crate) fn put_instead(&mut self) {
         // One that is only written in has its own body.
@@ -598,7 +656,7 @@ impl IrFn {
             types.len() - 1
         };
         let answer = match instead {
-            Instead::WrittenIn | Instead::WhenCompiling(_) | Instead::Small | Instead::InPlaceOfSmall | Instead::OnRows(_) | Instead::Turned | Instead::Joined | Instead::Unfilled => unreachable!("asked above"),
+            Instead::WrittenIn | Instead::WhenCompiling(_) | Instead::Small | Instead::InPlaceOfSmall | Instead::OnRows(_) | Instead::Turned | Instead::Joined | Instead::Unfilled | Instead::Block(_) => unreachable!("asked above"),
             Instead::DivWide => put(&|dst| Instr::Math { dst, op: MathOp::DivWide, args, ty: IrTy::I64 }, IrTy::I64),
             Instead::One(op, ty) => put(&|dst| Instr::Math { dst, op, args, ty }, op.gives(ty)),
             Instead::Round(ty) => {
@@ -622,6 +680,7 @@ impl IrFn {
             blocks.push(BasicBlock { id: 0, instrs, term: answers(answer) });
         }
         self.slots.clear();
+        self.scopes.clear();
         self.blocks = blocks;
         self.instead = None;
     }
@@ -694,6 +753,8 @@ pub struct IrProgram {
     pub trace_stop: Option<FnId>,
     /// Its `stop_from`, which the report of a fault calls (`emit::FaultReport`); kept where `stop` is.
     pub trace_stop_from: Option<FnId>,
+    /// Its `tell`, which says why before either is called.
+    pub trace_tell: Option<FnId>,
     /// The functions that a failed check or a `panic` calls: each says why and ends the program. The
     /// compiler's own (`stop_fn`), and `std.trace`'s `panicked` where the program has it.
     pub stops: Vec<FnId>,
@@ -843,14 +904,21 @@ pub fn data_of(types: &TypeTable, g: &TypedGlobal, init: &Init, intern: &mut dyn
     }
 }
 
+/// `std.trace`'s `stop` and `tell`, and its file.
+struct TraceStop {
+    stop: FnId,
+    tell: FnId,
+    file: String,
+}
+
 pub struct IrLowerer<'a> {
     /// The function values that can only be one function, and the function being lowered.
     only: Option<crate::only::Only>,
     here: FnId,
     prog: ProgramView<'a>,
-    /// `std.trace`'s `stop` and its file, in a `--debug` program: its checks stop through it,
-    /// except in that file, whose code ends the process itself.
-    trace_stop: Option<(FnId, String)>,
+    /// What a `--debug` program's checks stop through, except in `std.trace`'s own file, whose code ends the
+    /// process itself.
+    trace_stop: Option<TraceStop>,
     /// `std.trace`'s, which a `panic` of a release program goes to.
     reports: Option<Reports>,
     /// The functions `stop_id` has been asked for.
@@ -884,7 +952,6 @@ pub struct IrLowerer<'a> {
     type_info_global: Option<GlobalId>,
     /// The functions that read a description's `start`: where the program can come to one, the descriptions have theirs.
     ask_starts: HashSet<FnId>,
-    starts: bool,
 }
 
 /// Where a call goes.
@@ -907,6 +974,35 @@ enum Home {
 /// Where an element of an array lies, of one that starts at a register and has elements of a size.
 type At<'e, B> = dyn Fn(&mut B, VReg, usize) -> VReg + 'e;
 
+/// The names of a scope and where their values are.
+#[derive(Default, Clone)]
+struct Names {
+    by_name: HashMap<String, (Home, Ty)>,
+    /// The locals of its own among them, in the order they were declared.
+    slots: Vec<SlotId>,
+    /// `IrFn::scopes` as it was last told of it: the scope around it, how many of `slots` it had, and its number.
+    told: (u32, usize, u32),
+}
+
+impl Names {
+    fn insert(&mut self, name: String, (home, ty): (Home, Ty)) {
+        if let Home::Slot(slot) = home {
+            self.slots.push(slot);
+        }
+        self.by_name.insert(name, (home, ty));
+    }
+
+    fn get(&self, name: &str) -> Option<&(Home, Ty)> {
+        self.by_name.get(name)
+    }
+
+    /// Those of `other` too.
+    fn extend(&mut self, other: Names) {
+        self.slots.extend(other.slots);
+        self.by_name.extend(other.by_name);
+    }
+}
+
 struct FnBuilder<'b, 'a> {
     lowerer: &'b mut IrLowerer<'a>,
     ir_fn: IrFn,
@@ -920,7 +1016,7 @@ struct FnBuilder<'b, 'a> {
     /// Stack of variable scopes: where each name is, and its type. A block has one, and one more
     /// after each `defer` in it, so that what a deferred statement may name is the scopes there
     /// were when it was come to (BUG 553).
-    var_scopes: Vec<HashMap<String, (Home, Ty)>>,
+    var_scopes: Vec<Names>,
     /// Stack of defer scopes (parallel to lexical blocks)
     /// The deferred statements of each open scope, innermost last, each marked true if it is
     /// an `errdefer`, run only when the function returns an error.
@@ -964,8 +1060,8 @@ impl<'a> IrLowerer<'a> {
         let prog = full.view();
         let mut lowerer = Self::new(prog, debug_checks, positions, false);
         lowerer.rows = rows;
-        if debug_checks && let Some(stop) = full.trace_stop {
-            lowerer.trace_stop = Some((stop, full.functions[stop].file.clone()));
+        if debug_checks && let Some((stop, tell)) = full.trace_stop.zip(full.trace_tell) {
+            lowerer.trace_stop = Some(TraceStop { stop, tell, file: full.functions[stop].file.clone() });
         }
         lowerer.reports = full.reports;
         let mut functions = Vec::new();
@@ -975,7 +1071,7 @@ impl<'a> IrLowerer<'a> {
         for f in prog.functions {
             lowerer.here = f.id;
             let mut ir_fn = lowerer.lower_fn(f);
-            ir_fn.outside = f.conv.is_foreign() || full.handed_out.contains(&f.id) || Some(f.id) == full.trace_stop_from;
+            ir_fn.outside = f.conv.is_foreign() || full.handed_out.contains(&f.id) || Some(f.id) == full.trace_stop_from || Some(f.id) == full.trace_tell;
             functions.push(ir_fn);
         }
         let mut stops: Vec<(FnId, bool)> = [false, true].into_iter().filter_map(|m| lowerer.stops[m as usize].map(|id| (id, m))).collect();
@@ -984,8 +1080,10 @@ impl<'a> IrLowerer<'a> {
             assert_eq!(id, functions.len(), "a function's number is its place");
             functions.push(lowerer.stop_fn(id, with_message));
         }
-        lowerer.starts = lowerer.comes_to_starts(full, &functions);
         lowerer.finish_type_infos();
+        if lowerer.comes_to_starts(full, &functions) {
+            lowerer.put_starts(full);
+        }
 
         IrProgram {
             unworked: prog.globals.iter().filter(|g| g.pending.is_some()).map(|g| g.id).collect(),
@@ -1008,7 +1106,8 @@ impl<'a> IrLowerer<'a> {
             module_files: full.module_files.clone(),
             debug_types: lowerer.debug_types.list,
             trace_stop_from: lowerer.trace_stop.as_ref().and(full.trace_stop_from),
-            trace_stop: lowerer.trace_stop.map(|(stop, _)| stop),
+            trace_tell: lowerer.trace_stop.as_ref().map(|t| t.tell),
+            trace_stop: lowerer.trace_stop.map(|t| t.stop),
         }
     }
 
@@ -1047,7 +1146,6 @@ impl<'a> IrLowerer<'a> {
             type_info_ids: HashMap::default(),
             type_info_global: None,
             ask_starts: HashSet::default(),
-            starts: false,
             trace_stop: None,
             stops: [None; 2],
         };
@@ -1191,6 +1289,7 @@ impl<'a> IrLowerer<'a> {
             gives: None,
             outside: false,
             slots: Vec::new(),
+            scopes: Vec::new(),
             blocks: vec![BasicBlock { id: 0, instrs, term: Terminator::Ret(None) }],
             vreg_types: types,
         }
@@ -1355,52 +1454,7 @@ impl<'a> IrLowerer<'a> {
                 blob.slice(base + at(info, "places"), places_at, places.len());
             }
         }
-        // The value of each record as it is when nothing is said, then a byte for each field, 1 where it has a default.
-        let (mut strs, mut fns) = (Vec::new(), Vec::new());
-        if self.starts {
-            for index in 0..n {
-                let Ty::Struct(id) = self.type_infos[index].base() else { continue };
-                let s = &types.structs[*id];
-                let start = blob.reserve(s.size + s.fields.len());
-                let mut any = false;
-                for (k, f) in s.fields.iter().enumerate() {
-                    let Some(e) = self.prog.defaults.get(&(*id, f.name.clone())) else { continue };
-                    if let Some((off, w)) = f.bits {
-                        // Several lie in one word.
-                        let n = types.size_of(&f.ty);
-                        let mut own = vec![0u8; n];
-                        if self.start_into(e, &mut own, 0, &mut Vec::new(), &mut Vec::new()) {
-                            own.resize(8, 0);
-                            let v = u64::from_le_bytes(own.try_into().expect("8 bytes")) & (u64::MAX >> (64 - u32::from(w)));
-                            for (b, x) in (v << off).to_le_bytes().iter().take(n).enumerate() {
-                                blob.bytes[start + f.offset + b] |= x;
-                            }
-                            blob.bytes[start + s.size + k] = 1;
-                            any = true;
-                        }
-                        continue;
-                    }
-                    let (mut st, mut fu) = (Vec::new(), Vec::new());
-                    if self.start_into(e, &mut blob.bytes, start + f.offset, &mut st, &mut fu) {
-                        blob.bytes[start + s.size + k] = 1;
-                        any = true;
-                        strs.extend(st);
-                        fns.extend(fu);
-                    } else {
-                        blob.bytes[start + f.offset..start + f.offset + types.size_of(&f.ty)].fill(0);
-                    }
-                }
-                if any {
-                    blob.ptr(index * info.size + at(info, "start"), start);
-                } else {
-                    blob.bytes.truncate(start);
-                }
-            }
-        }
-        let strs = strs.into_iter().map(|(at, s): (usize, String)| (at, self.intern_string(&s))).collect();
         let g = &mut self.globals[global];
-        g.init_strs = strs;
-        g.init_fns = fns;
         g.size = blob.bytes.len().max(8);
         blob.bytes.resize(g.size, 0);
         g.init_bytes = blob.bytes;
@@ -1432,91 +1486,50 @@ impl<'a> IrLowerer<'a> {
         false
     }
 
-    /// The value of the module-level `let` `gid`, a number or bytes, if it is known without running anything.
-    fn known_let(&self, gid: GlobalId) -> Result<std::sync::Arc<crate::comptime::Value>, crate::comptime::EvalError> {
-        use crate::comptime::Value;
-        let g = &self.prog.globals[gid];
-        let v = match (&g.pending, g.init.int, g.init.float) {
-            _ if g.mutable => None,
-            (Some(p), ..) => {
-                let known = |gid: GlobalId| self.known_let(gid);
-                Some((crate::comptime::Evaluator { types: self.prog.types, fixed: &known, calls: None }).eval(&p.expr)?)
-            }
-            (None, Some(v), _) => Some(Value::Int(v)),
-            (None, _, Some(v)) => Some(Value::Float(v)),
-            _ => g.init.bytes.clone().map(Value::Bytes),
+    /// Write what each record described starts as after the descriptions, and where that is into its own.
+    fn put_starts(&mut self, full: &'a TypedProgram) {
+        let Some(global) = self.type_info_global else { return };
+        let worked = std::cell::RefCell::new(full.worked.clone());
+        let mut machine = None;
+        let mut run = |e: &TypedExpr| {
+            let machine = machine.get_or_insert_with(|| crate::comptime::interp::Machine::new(full.view(), &|_| true, &worked, &full.kept));
+            machine.default(e).expect("every function may be run")
         };
-        v.map(std::sync::Arc::new).ok_or(crate::comptime::EvalError::NotConstantGlobal(gid))
-    }
-
-    /// Write what `e` gives at `at`, if it is known without running anything; `false` otherwise.
-    fn start_into(&self, e: &TypedExpr, out: &mut [u8], at: usize, strs: &mut Vec<(usize, String)>, fns: &mut Vec<(usize, FnId)>) -> bool {
-        use TypedExprKind as K;
-        let types = self.prog.types;
-        match &e.kind {
-            K::Null => true,
-            K::OptWrap(inner) => {
-                if !e.ty.is_optional_pointer() {
-                    out[at + types.opt_flag_offset(&e.ty)] = 1;
-                }
-                self.start_into(inner, out, at, strs, fns)
-            }
-            K::Str(s) => {
-                strs.push((at, s.clone()));
-                out[at + 8..at + 16].copy_from_slice(&(s.chars().count() as i64).to_le_bytes());
-                true
-            }
-            // A slice of nothing: `[]`.
-            K::SliceExpr { end: Some(end), .. } if matches!(end.kind, K::Int(0)) => {
-                out[at..at + 8].copy_from_slice(&(match e.ty.base() { Ty::Slice(t) => types.align_of(t) as i64, _ => 8 }).to_le_bytes());
-                true
-            }
-            K::FnRef(f) => {
-                fns.push((at, *f));
-                true
-            }
-            K::StructLit { fields, .. } => fields.iter().all(|(o, v)| self.start_into(v, out, at + o, strs, fns)),
-            K::ArrayLit(items) => items.iter().enumerate().all(|(i, v)| self.start_into(v, out, at + i * types.size_of(&v.ty), strs, fns)),
-            K::ArrayRepeat { val, len } => {
-                is_zero_value(val) || (0..*len).all(|i| self.start_into(val, out, at + i * types.size_of(&val.ty), strs, fns))
-            }
-            K::UnionLit { tag, payloads, .. } => {
-                let n = types.tag_size(&e.ty);
-                out[at..at + n].copy_from_slice(&tag.to_le_bytes()[..n]);
-                payloads.iter().all(|(o, v)| self.start_into(v, out, at + o, strs, fns))
-            }
-            K::Global(gid) if !self.prog.globals[*gid].mutable => {
-                let g = &self.prog.globals[*gid];
-                if let Some(p) = &g.pending {
-                    return self.start_into(&p.expr, out, at, strs, fns);
-                }
-                let init = &g.init;
-                strs.extend(init.strs.iter().map(|(o, s)| (at + o, s.clone())));
-                fns.extend(init.fns.iter().map(|(o, f)| (at + o, *f)));
-                let n = types.size_of(&e.ty);
-                if let Some(b) = &init.bytes {
-                    out[at..at + n].copy_from_slice(&b[..n]);
-                } else if let Some(v) = init.int {
-                    out[at..at + n].copy_from_slice(&v.to_le_bytes()[..n]);
-                } else if let Some(v) = init.float {
-                    if n == 4 { out[at..at + 4].copy_from_slice(&(v as f32).to_le_bytes()) } else { out[at..at + 8].copy_from_slice(&v.to_le_bytes()) }
-                } else if let Some(s) = &init.text {
-                    strs.push((at, s.clone()));
-                    out[at + 8..at + 16].copy_from_slice(&(s.chars().count() as i64).to_le_bytes());
-                } else {
-                    return false;
-                }
-                true
-            }
-            _ => {
-                let known = |gid: GlobalId| self.known_let(gid);
-                let ev = crate::comptime::Evaluator { types, fixed: &known, calls: None };
-                ev.eval(e).is_ok_and(|v| v.write_to(&e.ty, types, &mut out[at..]))
-            }
+        let g = &mut self.globals[global];
+        let mut blob = Blob { bytes: std::mem::take(&mut g.init_bytes), ptrs: std::mem::take(&mut g.init_self) };
+        let (mut strs, mut fns) = (Vec::new(), Vec::new());
+        for index in 0..self.type_infos.len() {
+            let Some(id) = self.record_described(index) else { continue };
+            let Some(start) = crate::starts::of(self.prog, id, &mut run) else { continue };
+            let to = blob.reserve(start.bytes.len());
+            blob.bytes[to..to + start.bytes.len()].copy_from_slice(&start.bytes);
+            blob.ptr(self.start_word(index), to);
+            strs.extend(start.strs.into_iter().map(|(at, s)| (to + at, self.intern_string(&s))));
+            fns.extend(start.fns.into_iter().map(|(at, f)| (to + at, f)));
         }
+        let g = &mut self.globals[global];
+        (g.init_strs, g.init_fns) = (strs, fns);
+        g.size = blob.bytes.len();
+        (g.init_bytes, g.init_self) = (blob.bytes, blob.ptrs);
     }
 
-    fn intern_string(&mut self, s: &str) -> StringId {
+    /// Whether any function lowered so far reads a description's `start`.
+    pub(crate) fn asks_starts(&self) -> bool {
+        !self.ask_starts.is_empty()
+    }
+
+    /// The record that description `index` is of, if it is of one.
+    pub(crate) fn record_described(&self, index: usize) -> Option<crate::types::StructId> {
+        if let Ty::Struct(id) = self.type_infos[index].base() { Some(*id) } else { None }
+    }
+
+    /// Where among the descriptions the `start` of the one numbered `index` is.
+    pub(crate) fn start_word(&self, index: usize) -> usize {
+        let info = &self.prog.types.structs[self.prog.reflect.expect("types are described").type_info];
+        index * info.size + info.fields.iter().find(|f| f.name == "start").expect("std.reflect's TypeInfo has `start`").offset
+    }
+
+    pub(crate) fn intern_string(&mut self, s: &str) -> StringId {
         let raw: Vec<u8> = s.chars().map(|c| c as u8).collect();
         if let Some(&id) = self.string_map.get(&raw) {
             return id;
@@ -1566,6 +1579,7 @@ impl<'a> IrLowerer<'a> {
             gives: crate::given::gives(self.prog.types, &f.ret),
             outside: false,
             slots: Vec::new(),
+            scopes: Vec::new(),
             blocks: vec![BasicBlock {
                 id: 0,
                 instrs: Vec::new(),
@@ -1582,7 +1596,7 @@ impl<'a> IrLowerer<'a> {
             ret_ty_ast: f.ret.clone(),
             sret_vreg: None,
             foreign_ret: None,
-            var_scopes: vec![HashMap::default()],
+            var_scopes: vec![Names::default()],
             defer_scopes: vec![Vec::new()],
             viewed: viewed(&f.body),
             loop_stack: Vec::new(),
@@ -1712,6 +1726,7 @@ impl<'a> IrLowerer<'a> {
             gives: None,
             outside: false,
             slots: Vec::new(),
+            scopes: Vec::new(),
             blocks: vec![BasicBlock { id: 0, instrs: Vec::new(), term: Terminator::None }],
             vreg_types: Vec::new(),
         };
@@ -1723,7 +1738,7 @@ impl<'a> IrLowerer<'a> {
             ret_ty_ast: f.ret.clone(),
             sret_vreg: None,
             foreign_ret: Some(rp),
-            var_scopes: vec![HashMap::default()],
+            var_scopes: vec![Names::default()],
             defer_scopes: vec![Vec::new()],
             viewed: viewed(&f.body),
             loop_stack: Vec::new(),
@@ -1977,6 +1992,7 @@ pub fn add_export_wrappers(ir: &mut IrProgram, prog: &TypedProgram) {
             gives: None,
             outside: true,
             slots: Vec::new(),
+            scopes: Vec::new(),
             blocks: Vec::new(),
             vreg_types: Vec::new(),
         };
@@ -2243,8 +2259,9 @@ fn same_place(a: &TypedExpr, b: &TypedExpr) -> bool {
 /// Whether two places of one type are the same or lie wholly apart, for certain: parts of one thing,
 /// parts of two variables, or a part of a variable and what a pointer leads to, where nothing points
 /// into the variable (`viewed`). A whole variable has no value of its own type lying across its edge.
-/// Two pointers or rows may lead anywhere, and an array's `*[5]f64` may begin inside another.
-fn same_or_apart(a: &TypedExpr, b: &TypedExpr, viewed: &HashSet<String>) -> bool {
+/// Two pointers or rows may lead anywhere, an array's `*[5]f64` may begin inside another, and what the
+/// members of a `union` hold may lie partly over each other.
+fn same_or_apart(a: &TypedExpr, b: &TypedExpr, viewed: &HashSet<String>, types: &TypeTable) -> bool {
     fn whole(e: &TypedExpr) -> bool {
         matches!(e.kind, TypedExprKind::Local(_) | TypedExprKind::Global(_))
     }
@@ -2260,7 +2277,16 @@ fn same_or_apart(a: &TypedExpr, b: &TypedExpr, viewed: &HashSet<String>) -> bool
     if whole(a) || whole(b) {
         return true;
     }
+    let in_union = |e: &TypedExpr| {
+        around(e).iter().any(|x| {
+            let of = if let Ty::Ptr(to) = x.ty.base() { to.base() } else { x.ty.base() };
+            matches!(of, Ty::Struct(id) if types.structs[*id].overlay)
+        })
+    };
     match (assign_root(a), assign_root(b)) {
+        (AssignRoot::Local(x), AssignRoot::Local(y)) if x != y => true,
+        (AssignRoot::Global(x), AssignRoot::Global(y)) if x != y => true,
+        (AssignRoot::Local(_), AssignRoot::Local(_)) | (AssignRoot::Global(_), AssignRoot::Global(_)) | (AssignRoot::Pointer, AssignRoot::Pointer) if in_union(a) && in_union(b) => same_place(a, b),
         (AssignRoot::Pointer, AssignRoot::Pointer) => around(a).iter().any(|x| around(b).iter().any(|y| same_place(x, y))),
         (AssignRoot::Pointer, AssignRoot::Local(name)) | (AssignRoot::Local(name), AssignRoot::Pointer) => !viewed.contains(name),
         (AssignRoot::Pointer, AssignRoot::Global(_)) | (AssignRoot::Global(_), AssignRoot::Pointer) => false,
@@ -2329,8 +2355,14 @@ enum Kept {
     Parameter,
     /// A loop's copy of an item.
     Item,
+    /// What a loop counts by.
+    Count,
     /// What a loop's iterator gave.
     Given,
+    /// What an arm's pattern binds.
+    Bound,
+    /// The failure a `catch` is given.
+    Failure,
 }
 
 #[derive(Clone)]
@@ -2550,7 +2582,25 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
     fn mark(&mut self, at: Place) {
         let (file, line, col) = at;
         self.marked = Some((self.cur_bb, at));
-        self.ir_fn.blocks[self.cur_bb].instrs.push(Instr::Pos { file, line, col, called_from: None });
+        let scope = if self.shows_locals() { self.scope_here() } else { 0 };
+        self.ir_fn.blocks[self.cur_bb].instrs.push(Instr::Pos { file, line, col, called_from: None, scope });
+    }
+
+    /// The scope of the names that can be read now, for a debugger.
+    fn scope_here(&mut self) -> u32 {
+        let mut here = 0;
+        for names in &mut self.var_scopes {
+            let (up, count, at) = names.told;
+            let (from, mut last) = if up == here && count > 0 { (count, at) } else { (0, here) };
+            for &slot in &names.slots[from..] {
+                if self.ir_fn.slots[slot].local.is_some() {
+                    last = self.ir_fn.scope_in(last, Some(slot));
+                }
+            }
+            names.told = (here, names.slots.len(), last);
+            here = last;
+        }
+        here
     }
 
     /// Lower something with a place of its own, and then go on where this was.
@@ -2645,7 +2695,7 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
     /// Lower what `inside` does in a scope of its own, and then what was deferred in it.
     fn lower_in_scope(&mut self, inside: impl FnOnce(&mut Self)) {
         let scopes = self.var_scopes.len();
-        self.var_scopes.push(HashMap::default());
+        self.var_scopes.push(Names::default());
         self.defer_scopes.push(Vec::new());
         inside(self);
         self.emit_scope_end_defers(self.defer_scopes.len() - 1);
@@ -2657,7 +2707,7 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
     fn defer(&mut self, st: &TypedStmt, error_only: bool) {
         let scopes = self.var_scopes.len();
         self.defer_scopes.last_mut().unwrap().push((AtEnd::Run(Box::new(st.clone()), scopes, self.statement), error_only));
-        self.var_scopes.push(HashMap::default());
+        self.var_scopes.push(Names::default());
     }
 
     /// In a build with checks, for a `let`, a parameter or a loop's item just given its value: keep a copy of it
@@ -2680,6 +2730,9 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
             Kept::Let => (format!("`let {name}` ({})", self.here()), "declare it with `var`".to_string()),
             Kept::Parameter => (format!("the parameter `{name}`"), copied),
             Kept::Item => (format!("`{name}`, a loop's copy of an item ({}),", self.here()), format!("loop over `&{name}`")),
+            Kept::Count => (format!("`{name}`, which a loop counts by ({}),", self.here()), copied),
+            Kept::Bound => (format!("`{name}`, which a pattern binds ({}),", self.here()), format!("write `&{name}` in the pattern for the part itself, or copy it into a `var`,")),
+            Kept::Failure => (format!("`{name}`, the failure a `catch` was given ({}),", self.here()), copied),
             Kept::Given => (format!("`{name}`, which a loop was given ({}),", self.here()), copied),
         };
         self.defer_scopes.last_mut().unwrap().push((AtEnd::Held(Held { what, instead, slot, copy, size }), false));
@@ -2853,7 +2906,7 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
     /// so that every variable the value names is still declared.
     fn lower_expr_block<T>(&mut self, body: &TypedBlock, value: impl FnOnce(&mut Self) -> T) -> T {
         let scopes = self.var_scopes.len();
-        self.var_scopes.push(HashMap::default());
+        self.var_scopes.push(Names::default());
         self.defer_scopes.push(Vec::new());
         let depth = self.defer_scopes.len() - 1;
         self.aside(|b| {
@@ -2929,11 +2982,11 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
                     // `lower_expr_into` writes the value piece by piece, so it needs a
                     // destination the value cannot read. A `let`/`var` slot is always one;
                     // an assignment target is one only when the check below says so.
-                    if is_storage(value) && !same_or_apart(target, value, &self.viewed) {
+                    if is_storage(value) && !same_or_apart(target, value, &self.viewed, self.lowerer.prog.types) {
                         let from = self.lower_lvalue(value);
                         let types = self.lowerer.prog.types;
                         self.emit(Instr::MemCopy { dst: addr, src: from, size: types.size_of(&target.ty), over: true, by_32: types.worked_by_32(&target.ty) });
-                    } else if matches!(&value.kind, TypedExprKind::Call { fn_id, args } if self.turned(*fn_id, args, addr)) {
+                    } else if matches!(&value.kind, TypedExprKind::Call { fn_id, args } if self.turned(*fn_id, args, addr) || self.block_step(*fn_id, args, addr)) {
                         // All of it was read before any was written.
                     } else if value_builds_safely_in(value, target, self.lowerer.prog.functions) {
                         self.lower_expr_into(value, addr);
@@ -3151,55 +3204,7 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
                     self.cur_bb = ok_bb;
                     return;
                 }
-                let get_h = self.lowerer.ensure_kernel32("GetStdHandle");
-                let write_f = self.lowerer.ensure_kernel32("WriteFile");
-                let exit_p = self.lowerer.ensure_kernel32("ExitProcess");
-                let sid = self.lowerer.intern_text(fail_msg);
-
-                let stderr_id = self.new_vreg(IrTy::I64);
-                self.emit(Instr::ConstInt { dst: stderr_id, val: -12 });
-                let h = self.new_vreg(IrTy::I64);
-                self.emit(Instr::CallExtern {
-                    dst: Some(h),
-                    extern_id: get_h,
-                    args: vec![(stderr_id, IrTy::I64)],
-                    ret_ty: Some(IrTy::I64),
-                });
-                let msg_ptr = self.new_vreg(IrTy::I64);
-                self.emit(Instr::StringAddr { dst: msg_ptr, str_id: sid });
-                let msg_len = self.new_vreg(IrTy::I64);
-                self.emit(Instr::ConstInt {
-                    dst: msg_len,
-                    val: fail_msg.len() as i64,
-                });
-                let page = (!fail_msg.is_ascii()).then(|| self.emit_utf8_console());
-                let w_slot = self.new_slot(4, 4);
-                let w_addr = self.new_vreg(IrTy::I64);
-                self.emit(Instr::SlotAddr {
-                    dst: w_addr,
-                    slot: w_slot,
-                });
-                let zero = self.new_vreg(IrTy::I64);
-                self.emit(Instr::ConstInt { dst: zero, val: 0 });
-                self.emit(Instr::CallExtern {
-                    dst: None,
-                    extern_id: write_f,
-                    args: vec![
-                        (h, IrTy::I64),
-                        (msg_ptr, IrTy::I64),
-                        (msg_len, IrTy::I64),
-                        (w_addr, IrTy::I64),
-                        (zero, IrTy::I64),
-                    ],
-                    ret_ty: None,
-                });
-                if let Some(page) = page {
-                    self.emit_console_page(page);
-                }
-                let one = self.new_vreg(IrTy::I64);
-                self.emit(Instr::ConstInt { dst: one, val: 1 });
-                let _ = exit_p;
-                self.emit_exit(one);
+                self.emit_told_stop(fail_msg, None);
                 self.set_term(Terminator::Jump(ok_bb));
 
                 self.cur_bb = ok_bb;
@@ -3310,13 +3315,16 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
                 });
 
                 self.cur_bb = body_bb;
-                self.var_scopes.push(HashMap::default());
+                self.var_scopes.push(Names::default());
                 self.var_scopes
                     .last_mut()
                     .unwrap()
                     .insert(var.clone(), (Home::Slot(i_slot), Ty::I64));
                 self.loop_stack.push((lbl_owned, step_bb, exit_bb, defer_depth));
-                self.lower_block(body);
+                self.lower_in_scope(|b| {
+                    b.hold(var, &Ty::I64, i_slot, Kept::Count);
+                    b.lower_block(body);
+                });
                 self.loop_stack.pop();
                 self.var_scopes.pop();
                 if !self.is_terminated() {
@@ -3469,7 +3477,7 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
                     self.store_as(dst_addr, ev, elem_ty);
                 }
 
-                self.var_scopes.push(HashMap::default());
+                self.var_scopes.push(Names::default());
                 if let Some(iv) = index_var
                     && iv != "_" {
                         self.var_scopes
@@ -3486,6 +3494,9 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
                 self.loop_stack.push((lbl_owned, step_bb, exit_bb, defer_depth));
                 self.lower_in_scope(|b| {
                     b.mark_end(var_slot);
+                    if let Some(iv) = index_var {
+                        b.hold(iv, &Ty::I64, idx_slot, Kept::Count);
+                    }
                     if var != "_" && !*view {
                         b.hold(var, elem_ty, var_slot, Kept::Item);
                     }
@@ -3571,70 +3582,38 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
             self.set_term(Terminator::Ret(None));
             return;
         }
-        // In a `--debug` program it is all here, so that the stack it writes begins where it stopped.
-        let get_h = self.lowerer.ensure_kernel32("GetStdHandle");
-        let write_f = self.lowerer.ensure_kernel32("WriteFile");
-        let konst = |b: &mut Self, val: i64| -> VReg {
-            let v = b.new_vreg(IrTy::I64);
-            b.emit(Instr::ConstInt { dst: v, val });
-            v
-        };
-        let stderr_id = konst(self, -12);
-        let h = self.new_vreg(IrTy::I64);
-        self.emit(Instr::CallExtern {
-            dst: Some(h),
-            extern_id: get_h,
-            args: vec![(stderr_id, IrTy::I64)],
-            ret_ty: Some(IrTy::I64),
-        });
-        let written = self.lowerer.debug_scratch_global();
-        let mut parts: Vec<(VReg, VReg)> = Vec::new();
-        let text_part = |b: &mut Self, t: &str| -> (VReg, VReg) {
-            let sid = b.lowerer.intern_text(t);
-            let p = b.new_vreg(IrTy::I64);
-            b.emit(Instr::StringAddr { dst: p, str_id: sid });
-            (p, konst(b, t.len() as i64))
-        };
-        parts.push(text_part(self, text));
-        if let Some(m) = msg {
-            parts.push(m);
-            parts.push(text_part(self, "\n"));
-        }
-        let page = (msg.is_some() || !text.is_ascii()).then(|| self.emit_utf8_console());
-        for (ptr, len) in parts {
-            let w_addr = self.new_vreg(IrTy::I64);
-            self.emit(Instr::GlobalAddr { dst: w_addr, global_id: written });
-            let zero = konst(self, 0);
-            self.emit(Instr::CallExtern {
-                dst: None,
-                extern_id: write_f,
-                args: vec![(h, IrTy::I64), (ptr, IrTy::I64), (len, IrTy::I64), (w_addr, IrTy::I64), (zero, IrTy::I64)],
-                ret_ty: None,
-            });
-        }
-        if let Some(page) = page {
-            self.emit_console_page(page);
-        }
-        let one = konst(self, 1);
-        self.emit_exit(one);
+        self.emit_told_stop(text, msg);
         self.set_term(Terminator::Ret(None));
     }
 
-    /// Have the console read bytes as UTF-8, and give the code page it read them in, to be put back
-    /// (`stop_fn`).
-    fn emit_utf8_console(&mut self) -> VReg {
-        let page_of = self.lowerer.ensure_kernel32("GetConsoleOutputCP");
-        let page = self.new_vreg(IrTy::I64);
-        self.emit(Instr::CallExtern { dst: Some(page), extern_id: page_of, args: Vec::new(), ret_ty: Some(IrTy::I64) });
-        let utf8 = self.new_vreg(IrTy::I64);
-        self.emit(Instr::ConstInt { dst: utf8, val: 65001 });
-        self.emit_console_page(utf8);
-        page
+    /// Say `text`, and the string at `msg` after it, and stop, in a `--debug` build: through `std.trace`,
+    /// called from here, so that the stack it writes begins where it stopped. A library and an object file
+    /// have no `std.trace`, and its own code does not call itself.
+    fn emit_told_stop(&mut self, text: &str, msg: Option<(VReg, VReg)>) {
+        let tell = match &self.lowerer.trace_stop {
+            Some(trace) if trace.file != self.source_path => trace.tell,
+            _ => return self.emit_stop_call(text, msg),
+        };
+        let mut parts = vec![self.text_part(text)];
+        if let Some(msg) = msg {
+            parts.extend([msg, self.text_part("\n")]);
+        }
+        for (ptr, len) in parts {
+            self.emit(Instr::Call { dst: None, fn_id: tell, args: vec![(ptr, IrTy::I64), (len, IrTy::I64)], ret_ty: None });
+        }
+        let one = self.new_vreg(IrTy::I64);
+        self.emit(Instr::ConstInt { dst: one, val: 1 });
+        self.emit_exit(one);
     }
 
-    fn emit_console_page(&mut self, page: VReg) {
-        let set_page = self.lowerer.ensure_kernel32("SetConsoleOutputCP");
-        self.emit(Instr::CallExtern { dst: None, extern_id: set_page, args: vec![(page, IrTy::I64)], ret_ty: None });
+    /// Where the text `t` is, and how long.
+    fn text_part(&mut self, t: &str) -> (VReg, VReg) {
+        let sid = self.lowerer.intern_text(t);
+        let ptr = self.new_vreg(IrTy::I64);
+        self.emit(Instr::StringAddr { dst: ptr, str_id: sid });
+        let len = self.new_vreg(IrTy::I64);
+        self.emit(Instr::ConstInt { dst: len, val: t.len() as i64 });
+        (ptr, len)
     }
 
     /// Call `std.trace`'s `panicked`, which says `text`, the string at `msg` after it, and the calls
@@ -3653,12 +3632,7 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
     /// Call the function that stops the program saying `text`, and the string at `msg` after it.
     fn emit_stop_call(&mut self, text: &str, msg: Option<(VReg, VReg)>) {
         let fn_id = self.lowerer.stop_id(msg.is_some());
-        let sid = self.lowerer.intern_text(text);
-        let ptr = self.new_vreg(IrTy::I64);
-        self.emit(Instr::StringAddr { dst: ptr, str_id: sid });
-        let len = self.new_vreg(IrTy::I64);
-        self.emit(Instr::ConstInt { dst: len, val: text.len() as i64 });
-        let args = [(ptr, len)].into_iter().chain(msg).flat_map(|(p, n)| [(p, IrTy::I64), (n, IrTy::I64)]).collect();
+        let args = [self.text_part(text)].into_iter().chain(msg).flat_map(|(p, n)| [(p, IrTy::I64), (n, IrTy::I64)]).collect();
         self.emit(Instr::Call { dst: None, fn_id, args, ret_ty: None });
     }
 
@@ -3667,8 +3641,8 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
     /// with `ExitProcess`.
     fn emit_exit(&mut self, code: VReg) {
         match &self.lowerer.trace_stop {
-            Some((stop, file)) if *file != self.source_path => {
-                let stop = *stop;
+            Some(trace) if trace.file != self.source_path => {
+                let stop = trace.stop;
                 self.emit(Instr::Call { dst: None, fn_id: stop, args: vec![(code, IrTy::I64)], ret_ty: None });
             }
             _ => {
@@ -4010,16 +3984,17 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
         }
     }
 
-    /// In a `--debug` build, stop the program if `-src` does not fit in signed type `ty`:
-    /// the lowest value has no positive counterpart.
+    /// In a `--debug` build, stop the program if `-src` does not fit in `ty`: the lowest value of a signed
+    /// type has no positive counterpart, and no number but 0 of an unsigned one has a negative.
     fn emit_negation_check(&mut self, src: VReg, ty: &Ty) {
-        if !ty.is_int() || !ty.is_signed() {
+        if !ty.is_int() {
             return;
         }
-        let lowest = self.new_vreg(IrTy::I64);
-        self.emit(Instr::ConstInt { dst: lowest, val: Self::lowest_signed(IrLowerer::mem_size_of(ty)) });
+        let (op, bound) = if ty.is_signed() { (BinaryOp::Eq, Self::lowest_signed(IrLowerer::mem_size_of(ty))) } else { (BinaryOp::Ne, 0) };
+        let edge = self.new_vreg(IrTy::I64);
+        self.emit(Instr::ConstInt { dst: edge, val: bound });
         let overflowed = self.new_vreg(IrTy::I64);
-        self.emit(Instr::BinOp { dst: overflowed, op: BinaryOp::Eq, lhs: src, rhs: lowest, ty: IrTy::I64, signed: true });
+        self.emit(Instr::BinOp { dst: overflowed, op, lhs: src, rhs: edge, ty: IrTy::I64, signed: true });
         let file = self.source_path.rsplit(['/', '\\']).next().unwrap_or("");
         // The line of the statement the `-` is in.
         let at = match (file.is_empty(), self.last_pos) {
@@ -4302,7 +4277,7 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
             self.lower_void_expr(e);
         } else if e.ty.is_aggregate() {
             let sz = self.lowerer.prog.types.size_of(&e.ty);
-            let slot = self.new_slot(sz, 8);
+            let slot = self.new_slot(sz, self.lowerer.prog.types.align_of(&e.ty).max(8));
             let addr = self.new_vreg(IrTy::I64);
             self.emit(Instr::SlotAddr { dst: addr, slot });
             self.lower_expr_into(e, addr);
@@ -4936,7 +4911,7 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
                 let conv = self.lowerer.prog.functions[*fn_id].conv;
                 self.lower_foreign_call(CallTarget::Direct(*fn_id), conv, args, &expr.ty, Some(dst_addr));
             }
-            TypedExprKind::Call { fn_id, args } if self.turned(*fn_id, args, dst_addr) => {}
+            TypedExprKind::Call { fn_id, args } if self.turned(*fn_id, args, dst_addr) || self.block_step(*fn_id, args, dst_addr) => {}
             _ if self.unfilled(expr) => {}
             TypedExprKind::Call { fn_id, args } => {
                 let mut ir_args = vec![(dst_addr, IrTy::I64)];
@@ -6320,6 +6295,23 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
         true
     }
 
+    /// One of `cpu`'s steps on a block of sixteen bytes, which is there for it even in a program that checks what it
+    /// does; false of any other call.
+    fn block_step(&mut self, fn_id: FnId, args: &[TypedExpr], dst: VReg) -> bool {
+        let Some(Instead::Block(op)) = self.lowerer.prog.functions[fn_id].instead.filter(|_| self.lowerer.rows) else { return false };
+        let row = IrTy::Wide { of: Kind::U8, n: 16 };
+        let rows: Vec<VReg> = args
+            .iter()
+            .map(|a| {
+                let from = self.lower_lvalue(a);
+                self.row_at(from, row, &|_, base, _| base)
+            })
+            .collect();
+        let val = self.math_row(op, &rows, row);
+        self.emit(Instr::Store { addr: dst, val, size: row.row_size() });
+        true
+    }
+
     /// `math`'s sum of a few floats, or of the products of a few pairs, where they fill one register or, eight of
     /// `f64`, two: each number added to its neighbour, then the pairs, then the halves, which is the order the body
     /// has. Nothing for any other call, nor for four of `f32`: those are often in registers of their own (a turn's),
@@ -6390,8 +6382,12 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
         vec![pick(ab, cd, 0x88), pick(ab, cd, 0xDD), pick(ab_on, cd_on, 0x88), pick(ab_on, cd_on, 0xDD)]
     }
 
-    /// The address `by` bytes on from `base`.
+    /// The address `by` bytes on from `base`: `base` itself where it is none, so that a variable read and written whole is
+    /// seen to be, and is kept in a register.
     fn moved_on(&mut self, base: VReg, by: usize) -> VReg {
+        if by == 0 {
+            return base;
+        }
         let dst = self.new_vreg(IrTy::I64);
         self.emit(Instr::AddImm { dst, src: base, imm: by as i64 });
         dst
@@ -6476,11 +6472,7 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
         };
         if len <= most {
             let from = |at: usize| {
-                move |b: &mut Self, base: VReg, size: usize| {
-                    let dst = b.new_vreg(IrTy::I64);
-                    b.emit(Instr::AddImm { dst, src: base, imm: (at * size) as i64 });
-                    dst
-                }
+                move |b: &mut Self, base: VReg, size: usize| b.moved_on(base, at * size)
             };
             let mut made = Vec::with_capacity(len);
             let mut lanes = Vec::with_capacity(len);
@@ -6650,7 +6642,7 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
     /// the current block is left terminated.
     fn branch_on_error(&mut self, eu: &TypedExpr) -> (VReg, BlockId, BlockId) {
         let size = self.lowerer.prog.types.size_of(&eu.ty);
-        let slot = self.new_slot(size, 8);
+        let slot = self.new_slot(size, self.lowerer.prog.types.align_of(&eu.ty).max(8));
         let addr = self.new_vreg(IrTy::I64);
         self.emit(Instr::SlotAddr { dst: addr, slot });
         self.lower_expr_into(eu, addr);
@@ -6738,11 +6730,11 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
 
         self.cur_bb = err_bb;
         let scopes = self.var_scopes.len();
-        self.var_scopes.push(HashMap::default());
+        self.var_scopes.push(Names::default());
         let mut bound = None;
         if let Some((name, bty)) = err_binding {
             let bsize = self.lowerer.prog.types.size_of(bty);
-            let bslot = self.new_slot(bsize, 8);
+            let bslot = self.new_slot(bsize, self.lowerer.prog.types.align_of(bty).max(8));
             self.name_slot(bslot, format!("`{name}`"));
             self.declare_local(bslot, name, bty);
             bound = Some(bslot);
@@ -6752,8 +6744,9 @@ impl<'b, 'a> FnBuilder<'b, 'a> {
             self.var_scopes.last_mut().unwrap().insert(name.clone(), (Home::Slot(bslot), bty.clone()));
         }
         let depth = self.open_handler_scope();
-        if let Some(slot) = bound {
+        if let (Some(slot), Some((name, ty))) = (bound, err_binding) {
             self.mark_end(slot);
+            self.hold(name, ty, slot, Kept::Failure);
         }
         self.aside(|b| {
             for (idx, st) in handler.stmts.iter().enumerate() {
@@ -6996,7 +6989,7 @@ impl Blob {
 /// Whether `e` is a constant whose bytes are all zero: `0`, `false`, `null`, `+0.0`, or a record,
 /// array or repeated array made only of those. Storing one into memory just zeroed changes
 /// nothing, and evaluating it has no effect.
-fn is_zero_value(e: &TypedExpr) -> bool {
+pub(crate) fn is_zero_value(e: &TypedExpr) -> bool {
     match &e.kind {
         TypedExprKind::Int(0) | TypedExprKind::Bool(false) | TypedExprKind::Null => true,
         TypedExprKind::Float(f) => f.to_bits() == 0,

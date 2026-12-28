@@ -240,10 +240,14 @@ impl Machine<'_> {
             "VirtualAlloc" => {
                 let (at, size) = (arg(0), arg(1));
                 if at != 0 {
-                    // Committing what is already there: VirtualAlloc's blocks are committed whole.
+                    // Committing what is already there: VirtualAlloc's blocks are committed whole, in pages.
+                    let into = at & 0xFFFF_FFFF;
                     match self.mem.block(at) {
-                        Some(b) if b.kind == Kind::Heap(Source::Virtual) => Some(at),
-                        _ => self.fail(err::INVALID_PARAMETER, 0),
+                        Some(b) if b.kind == Kind::Heap(Source::Virtual) => match into.checked_add(size) {
+                            Some(end) if end <= (b.bytes.len() as u64).next_multiple_of(4096) => Some(at & !0xFFF),
+                            _ => self.fail(err::INVALID_ADDRESS, 0),
+                        },
+                        _ => self.fail(err::INVALID_ADDRESS, 0),
                     }
                 } else {
                     // Its pages come zeroed.
@@ -321,7 +325,7 @@ impl Machine<'_> {
             }
             "WideCharToMultiByte" => {
                 let (cp, src, len, dst_at, cap) = (arg(0), arg(2), arg(3) as u32 as i32, arg(4), arg(5) as u32 as i32);
-                if cp != UTF8 {
+                if cp != UTF8 || arg(6) != 0 || arg(7) != 0 {
                     return Ok(None);
                 }
                 let units: Vec<u16> = match len {
@@ -442,7 +446,7 @@ impl Machine<'_> {
             }
             "GetEnvironmentStringsW" => {
                 let mut vars = self.host.vars.clone();
-                vars.sort_by_key(|(n, _)| n.to_uppercase());
+                vars.sort_by_key(|(n, _)| super::host::capitals(n));
                 // Each ends with a NUL, and the last with another.
                 let all: String = vars.iter().map(|(n, v)| format!("{n}={v}\0")).collect();
                 Some(self.give_new(Source::Environment, &all)?)
@@ -597,6 +601,7 @@ impl Machine<'_> {
             }
             "ReadFile" => {
                 let (h, buf, n, got_at) = (arg(0), arg(1), arg(2) as u32 as usize, arg(3));
+                let Some(at) = self.asked_place(arg(4), h)? else { return Ok(None) };
                 // Room for all it asks for, however little there is to read.
                 if n > 0 {
                     self.mem.may_write(buf, n)?;
@@ -605,10 +610,14 @@ impl Machine<'_> {
                     Ok(self.host.read_stdin(n))
                 } else {
                     match self.handles.get_mut(&h) {
-                        Some(Handle::File(f)) => self.host.read(f, n),
+                        Some(Handle::File(f)) => match at {
+                            Some(at) => self.host.read_at(f, n, at),
+                            None => self.host.read(f, n),
+                        },
                         _ => return Err(Stop::Finding(format!("reads with ReadFile from handle {h:#x}, which is not an open file"))),
                     }
                 };
+                self.placed(arg(4), bytes.as_ref().map(|b| b.len()))?;
                 match bytes {
                     Ok(b) => {
                         self.write_all(buf, &b)?;
@@ -623,20 +632,29 @@ impl Machine<'_> {
             }
             "WriteFile" => {
                 let (h, buf, n, wrote) = (arg(0), arg(1), arg(2) as u32 as usize, arg(3));
+                let Some(at) = self.asked_place(arg(4), h)? else { return Ok(None) };
                 let bytes = self.read_in(buf, n)?;
+                let mut did = n;
                 if h == STDOUT || h == STDERR {
                     self.emit(h, &bytes)?;
                 } else {
                     let done = match self.handles.get_mut(&h) {
-                        Some(Handle::File(f)) => self.host.write(f, &bytes),
+                        Some(Handle::File(f)) => match at {
+                            Some(at) => self.host.write_at(f, &bytes, at),
+                            None => self.host.write(f, &bytes).map(|()| n),
+                        },
                         _ => return Err(Stop::Finding(format!("writes with WriteFile to handle {h:#x}, which is not an open file"))),
                     };
-                    if let Err(e) = done {
-                        self.put_u32(wrote, 0)?;
-                        return Ok(Some(self.fail(e, 0)));
+                    self.placed(arg(4), done.as_ref().copied())?;
+                    match done {
+                        Ok(n) => did = n,
+                        Err(e) => {
+                            self.put_u32(wrote, 0)?;
+                            return Ok(Some(self.fail(e, 0)));
+                        }
                     }
                 }
-                self.put_u32(wrote, n as u64)?;
+                self.put_u32(wrote, did as u64)?;
                 Some(1)
             }
             "GetFileSizeEx" => match self.handles.get(&arg(0)) {
@@ -777,8 +795,8 @@ impl Machine<'_> {
                 if path.trim_end_matches(' ').is_empty() {
                     self.fail(err::INVALID_NAME, 0)
                 } else {
-                    let full = self.host.full(&path);
-                    Some(self.give_wide(arg(2), arg(1), &full)?)
+                    let (full, room) = self.host.full_and_room(&path);
+                    if arg(1) < room { Some(room) } else { Some(self.give_wide(arg(2), arg(1), &full)?) }
                 }
             }
             "GetComputerNameW" => {
@@ -822,6 +840,14 @@ impl Machine<'_> {
             "FindFirstFileW" | "FindFirstFileA" => {
                 let w = name.ends_with('W');
                 let pattern = if w { self.name_at(arg(0))? } else { self.narrow(arg(0))? };
+                // A folder is not found by its name with a slash after it, unless it is a drive's root.
+                let bare = pattern.trim_end_matches(['\\', '/']);
+                if pattern.is_empty() {
+                    return Ok(Some(self.fail(err::PATH_NOT_FOUND, INVALID)));
+                }
+                if bare.len() < pattern.len() && !bare.is_empty() && !bare.ends_with(':') {
+                    return Ok(Some(self.fail(err::INVALID_PARAMETER, INVALID)));
+                }
                 // `C:*` is what is in the folder the program is in on that drive.
                 let on_drive = pattern.split_at_checked(2).filter(|(d, _)| d.ends_with(':') && !pattern.contains(['\\', '/']));
                 let here = on_drive.map_or(".".to_string(), |(d, _)| format!("{d}."));
@@ -833,8 +859,9 @@ impl Machine<'_> {
                         let mut found: Vec<(String, About)> = Vec::new();
                         // A folder other than a drive's root lists itself and its parent first.
                         if !self.host.is_root(dir) {
-                            for own in [".", ".."] {
-                                if let Ok(about) = self.host.about(&format!("{dir}\\{own}"), self.steps) {
+                            // By their own names, since one begun with `\\?\` has no `.` and `..` in it.
+                            for (own, at) in [(".", dir.clone()), ("..", self.host.above(dir))] {
+                                if let Ok(about) = self.host.about(&at, self.steps) {
                                     found.push((own.into(), about));
                                 }
                             }
@@ -876,6 +903,31 @@ impl Machine<'_> {
             _ => return Ok(None),
         };
         Ok(Some(r))
+    }
+
+    /// Where the `OVERLAPPED` at `over`, if there is one, has a call on `h` read or write. `None` for what rails
+    /// does not do: one with an event to set, and one for a standard stream.
+    fn asked_place(&mut self, over: u64, h: u64) -> Result<Option<Option<u64>>, Stop> {
+        if over == 0 {
+            return Ok(Some(None));
+        }
+        let (at, event) = (self.mem.load_written(over + 16, 8)?, self.mem.load_written(over + 24, 8)?);
+        Ok((event == 0 && ![STDIN, STDOUT, STDERR].contains(&h)).then_some(Some(at)))
+    }
+
+    /// How that went, in the first two words of the `OVERLAPPED`: what kind of end it had, and how many bytes.
+    fn placed(&mut self, over: u64, did: Result<usize, &u32>) -> Result<(), Stop> {
+        if over == 0 {
+            return Ok(());
+        }
+        // STATUS_END_OF_FILE, and STATUS_PENDING, which Windows leaves there with every other error.
+        let (status, n) = match did {
+            Ok(n) => (0, Some(n)),
+            Err(&err::HANDLE_EOF) => (0xC000_0011, Some(0)),
+            Err(_) => (0x103, None),
+        };
+        self.put_u64(over, status)?;
+        if let Some(n) = n { self.put_u64(over + 8, n as u64) } else { Ok(()) }
     }
 
     /// What Windows tells of an open file, into the words at `at`; or why not.
@@ -1077,6 +1129,7 @@ impl Machine<'_> {
             return Ok(0);
         }
         if !may_move {
+            self.set_error(err::NOT_ENOUGH_MEMORY);
             return Ok(0);
         }
         let (bytes, init) = self.mem.read_bytes(p, old.min(size as usize))?;

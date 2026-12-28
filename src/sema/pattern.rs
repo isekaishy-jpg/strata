@@ -138,13 +138,13 @@ impl Sema<'_> {
         match pattern {
             Pattern::Int(v, _) => {
                 if !ty.is_int() {
-                    return Err(self.err(m, span, self.wrong_kind("integer pattern requires integer scrutinee", "a number", ty)));
+                    return Err(self.err(m, span, self.wrong_kind("a whole number", ty)));
                 }
                 Ok(TypedPattern::Int(self.check_pattern_value(m, span, *v, ty)?))
             }
             Pattern::Range { start, end, .. } => {
                 if !ty.is_int() {
-                    return Err(self.err(m, span, self.wrong_kind("range pattern requires integer scrutinee", "a range of numbers", ty)));
+                    return Err(self.err(m, span, self.wrong_kind("a range of whole numbers", ty)));
                 }
                 if start > end {
                     return Err(self.err(m, span, format!("invalid range pattern {start}..={end}: lower bound exceeds upper bound")));
@@ -155,7 +155,7 @@ impl Sema<'_> {
             }
             Pattern::Bool(b) => {
                 if *ty.base() != Ty::Bool {
-                    return Err(self.err(m, span, self.wrong_kind("bool pattern requires bool scrutinee", "`true` or `false`", ty)));
+                    return Err(self.err(m, span, self.wrong_kind("`true` or `false`", ty)));
                 }
                 Ok(TypedPattern::Bool(*b))
             }
@@ -215,8 +215,8 @@ impl Sema<'_> {
     }
 
     /// `plain`, and what it was that stands in the pattern's place where that says more.
-    fn wrong_kind(&self, plain: &str, what: &str, ty: &Ty) -> String {
-        format!("{plain}: {what} does not match {}", self.types.display_ty(ty))
+    fn wrong_kind(&self, what: &str, ty: &Ty) -> String {
+        format!("{what} does not match {}", self.types.display_ty(ty))
     }
 
     /// Bind `name` to a part, a copy of it or a pointer to it.
@@ -315,18 +315,16 @@ impl Sema<'_> {
                 if Self::lookup_var(scopes, name).is_some() {
                     return error(format!("a capitalised name in a pattern is a variant or a constant, and `{name}` is a variable: write `` `{name}` `` to compare with it"));
                 }
-                if self.mod_envs[at.mod_id].symbols.get(name).is_none()
-                    && let Some(line) = self.mod_envs[at.mod_id].all_declared_names.get(name)
-                {
-                    return error(format!("`{name}` is declared at line {line}, below this use; Strata reads a file from the top, so move it above"));
+                if let Some(said) = self.declared_below(at, name) {
+                    return error(said);
                 }
                 if let Some(said) = elsewhere(name) {
                     return error(said);
                 }
                 if let Some(uid) = self.choice_matched(ty) {
                     let u = &self.types.unions[uid];
-                    let hint = did_you_mean(name, u.variants.iter().map(|v| v.name.as_str()));
-                    return error(format!("unknown variant '{name}' for union '{}'{hint}. A capitalised name in a pattern is a variant or a constant; one that binds begins in lower case", u.name));
+                    let hint = near_or_all(name, "variants", u.variants.iter().map(|v| v.name.as_str()));
+                    return error(format!("unknown variant '{name}' for choice '{}'{hint}. A capitalised name in a pattern is a variant or a constant; one that binds begins in lower case", u.name));
                 }
                 let symbols = &self.mod_envs[at.mod_id].symbols;
                 let consts = symbols.keys().map(|k| k.as_str()).filter(|k| matches!(symbols.get(k), Some(Symbol::Global(..))));
@@ -368,7 +366,7 @@ impl Sema<'_> {
                 return Err(self.err(at.mod_id, span, format!("`{}` is of the choice `{}`, and what is matched here is a {}", path.join("."), prefix.join("."), self.types.display_ty(ty))));
             }
             None if choice.is_some() && !self.mod_envs[at.mod_id].imports.contains_key(first) => {
-                let hint = did_you_mean(first, self.mod_envs[at.mod_id].symbols.keys().map(|k| k.as_str()));
+                let hint = did_you_mean(first, self.names_here(at.mod_id));
                 return Err(self.err(at.mod_id, span, format!("nothing here is called `{first}`{hint}")));
             }
             _ => {}
@@ -462,6 +460,13 @@ impl Sema<'_> {
         }))
     }
 
+    /// What to say of a name that the file declares further down.
+    fn declared_below(&self, at: &PatternAt, name: &str) -> Option<String> {
+        let here = &self.mod_envs[at.mod_id];
+        let line = here.all_declared_names.get(name).filter(|_| here.symbols.get(name).is_none())?;
+        Some(format!("`{name}` is declared at line {line}, below this use; Strata reads a file from the top, so move it above"))
+    }
+
     /// `` `name` ``: what is equal to the value `name` has. `None` where it can only be a variant.
     fn equal_pattern(&mut self, at: &PatternAt, name: &str, span: Span, ty: &Ty, scopes: &mut Vec<HashMap<String, LocalVar>>) -> Result<Option<TypedPattern>, Diagnostic> {
         let e = Expr { kind: ExprKind::Ident(name.to_string()), span };
@@ -476,6 +481,9 @@ impl Sema<'_> {
                     Ty::Optional(inner) => self.equal_pattern(at, name, span, &inner.clone(), scopes)?.map(|p| TypedPattern::Some(Box::new(p))),
                     _ => None,
                 });
+            }
+            if let Some(said) = self.declared_below(at, name) {
+                return Err(self.err(at.mod_id, span, said));
             }
             let hint = did_you_mean(name, scopes.iter().flat_map(|s| s.keys().map(|k| k.as_str())).chain(self.mod_envs[at.mod_id].symbols.keys().map(|k| k.as_str())));
             return Err(self.err(at.mod_id, span, format!("nothing here is called `{name}`{hint}; a name in backticks is compared with, and one without them binds")));
@@ -634,12 +642,12 @@ impl Sema<'_> {
         let m = at.mod_id;
         let Ty::Union(uid) = *part.ty.base() else {
             let shown = self.types.display_ty(part.ty);
-            return Err(self.err(m, span, elsewhere(name).unwrap_or(format!("variant pattern requires tagged union scrutinee, found {shown}"))));
+            return Err(self.err(m, span, elsewhere(name).unwrap_or(format!("`{name}` with brackets is a variant of a choice, and what is matched here is {shown}"))));
         };
         let u = &self.types.unions[uid];
         let Some(v) = u.variants.iter().find(|v| v.name == name).cloned() else {
-            let hint = did_you_mean(name, u.variants.iter().map(|v| v.name.as_str()));
-            return Err(self.err(m, span, elsewhere(name).unwrap_or(format!("unknown variant '{name}' for union '{}'{hint}", u.name))));
+            let hint = near_or_all(name, "variants", u.variants.iter().map(|v| v.name.as_str()));
+            return Err(self.err(m, span, elsewhere(name).unwrap_or(format!("unknown variant '{name}' for choice '{}'{hint}", u.name))));
         };
         if args.len() != v.payload_tys.len() {
             return Err(self.err(m, span, format!("variant '{name}' has {} payload field(s), pattern bound {}", v.payload_tys.len(), args.len())));
@@ -668,7 +676,7 @@ impl Sema<'_> {
         let mut parts = Vec::new();
         for f in fields {
             let Some(i) = def.fields.iter().position(|d| d.name == f.name) else {
-                let hint = did_you_mean(&f.name, def.fields.iter().map(|d| d.name.as_str()));
+                let hint = near_or_all(&f.name, "fields", def.fields.iter().map(|d| d.name.as_str()));
                 return Err(self.err(m, f.span, format!("struct '{}' has no field '{}'{hint}", def.name, f.name)));
             };
             if seen.contains(&f.name.as_str()) {
@@ -792,7 +800,7 @@ impl Sema<'_> {
                                 Ty::Union(uid) => {
                                     let u = &self.types.unions[*uid];
                                     let name = u.variants.iter().find(|v| v.tag == *tag).map_or("?", |v| v.name.as_str());
-                                    format!("duplicate match arm for variant '{name}' on union '{}'", u.name)
+                                    format!("duplicate match arm for variant '{name}' on choice '{}'", u.name)
                                 }
                                 _ => format!("duplicate match arm for `{}`", if *tag == 0 { "ok" } else { "err" }),
                             };
@@ -876,7 +884,7 @@ impl Sema<'_> {
                 if left.is_empty() {
                     return Ok(true);
                 }
-                format!("non-exhaustive match on union '{}'; missing variant(s): {}", u.name, left.join(", "))
+                format!("non-exhaustive match on choice '{}'; missing variant(s): {}", u.name, left.join(", "))
             }
             _ => {
                 if !self.useful(&refs, &[EVERY], std::slice::from_ref(ty)) {
@@ -1009,7 +1017,15 @@ impl Sema<'_> {
             Ty::Array { len, .. } => split(Case::Items { n: *len, more: false }),
             Ty::Slice(_) | Ty::Row(_) => {
                 let least = |p: &TypedPattern| if let TypedPattern::List(l) = p { l.front.len() + l.back.len() } else { 0 };
-                let most = open.iter().map(|r| least(r[0])).max().unwrap_or(0).max(least(q[0]));
+                // The most items a list of one length names; and from the longest front and the longest back
+                // together on, no item is both in one arm's front and in another's back (BUG 899).
+                let (mut most, mut front, mut back) = (0, 0, 0);
+                for p in open.iter().map(|r| r[0]).chain([q[0]]) {
+                    if let TypedPattern::List(l) = p {
+                        (most, front, back) = (most.max(least(p)), front.max(l.front.len()), back.max(l.back.len()));
+                    }
+                }
+                let most = most.max(front + back);
                 let open_ended = !matches!(q[0], TypedPattern::List(l) if l.rest.is_none());
                 // A row is as long as it is asked to be.
                 if matches!(base, Ty::Row(_)) {

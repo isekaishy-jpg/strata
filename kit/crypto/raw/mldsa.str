@@ -1,0 +1,1011 @@
+//! ML-DSA-65 (FIPS 204, once called Dilithium): signatures that a quantum computer does not forge either.
+//!
+//!     let key = mldsa.Key.new()                          // keep `key.seed`, 32 bytes, where nobody else reads
+//!     defer key.wipe()
+//!     let signed = key.sign(data, "")                    // 3,309 bytes
+//!     send(key.public.bytes[..])                          // 1,952 bytes
+//!
+//!     let theirs = mldsa.Public.of(received) catch { ... }
+//!     if !theirs.right(data, signed[..], "") { ... }
+//!
+//! **What is promised.** Nobody without the seed makes a signature that is `right`, for this data and this context. Time and places tell nothing of the key: how many attempts a signature took
+//! depends on the data and chance, as the standard has it, and says nothing of what was signed with. **What is not:** two signatures of the same data are not the same bytes.
+//! They are fifty times as long as those of `kit.crypto.sign`, and the mathematics are young: where nothing asks for it, `kit.crypto.sign` is the one to take.
+//!
+//! The key is made by its seed each time it is read, and has all else made ready: 55 KB, and a public half 38.
+//!
+//! i5-9600K, us: a key from its seed 68, a public half read 41, `sign` 113 on the average of many, and a few times that for some; `right` 14. Zig takes 123, 277 and 36.
+
+use std.bytes
+use std.math
+use std.mem
+use std.rand
+use kit.crypto.raw.sha3
+use kit.crypto.raw.wipe
+
+up type KeyErr =
+    /// It is not as long as it should be.
+    | Unreadable
+
+/// How long a signature is.
+up let SIGNED: i64 = 3309
+
+// Of the standard: the matrix, the prime, and the bounds.
+let K: i64 = 6
+
+let L: i64 = 5
+
+let Q: i32 = 8380417
+
+let ONES: i64 = 49
+
+let WIDE: i32 = 1 << 19
+
+let STEP: i32 = 261888
+
+let SLACK: i32 = 196
+
+let HINTS: i64 = 55
+
+// ---------------------------------------------------------------------------------
+// Numbers modulo Q as floats: Q has 23 bits, so a product and the sum of a few have less than 53 and are exact. What is multiplied, added and rounded takes as
+// long for one whole number as for another.
+// ---------------------------------------------------------------------------------
+
+type Row = [4]f64
+
+// 256 numbers: in order, or as `transform` leaves them, where number `16 b + 4 c + r` is in row `4 b + r`, place `c`.
+type Poly = [64]Row
+
+// The same as whole numbers, which is half the room.
+type Held = [256]i32
+
+let PART: Row = [1.0 / 8380417.0; 4]
+
+let LESS: Row = [-8380417.0; 4]
+
+// The same number modulo Q, between -Q / 2 and Q / 2, for one below 2^53.
+fn lowered(x: Row) -> Row {
+    return math.fma(math.round_even(x * PART), LESS, x)
+}
+
+// The factors, 1753 to a power, each layer's after those of the layer above. The last layer's are in the order of the rows that they are for.
+fn factors(back: bool) -> [256]f64 {
+    var powers: [256]i64 = [1; 256]
+    loop i in 1..256 {
+        powers[i] = powers[i - 1] * 1753 % 8380417
+    }
+    var f: [256]f64 = [0.0; 256]
+    loop layer in 0..8 {
+        let first = 1 << layer
+        loop at in 0..first {
+            let i = if layer == 7 { (at & -8) + 2 * (at & 3) + (at >> 2 & 1) } else { at }
+            let k = if back { 2 * first - 1 - i } else { first + i }
+            var turned = 0
+            loop b in 0..8 {
+                turned |= (k >> b & 1) << (7 - b)
+            }
+            let v = powers[turned]
+            f[first + at] = (if v > 4190208 { v - 8380417 } else { v }) as f64
+        }
+    }
+    return f
+}
+
+let DOWN: [256]f64 = factors(false)
+
+let UP: [256]f64 = factors(true)
+
+fn turned(p: *[4]Row) {
+    p.* = math.transpose(p.*)
+}
+
+// To where a product is number by number. What comes in may be as large as 2^26, and what comes out is larger by 4 Q at most.
+fn transform(p: *Poly) {
+    // Two layers at a time, across whole rows.
+    loop pass in 0..3 {
+        let blocks = 1 << (2 * pass)
+        let gap = 16 / blocks
+        loop block in 0..blocks {
+            let z: Row = [DOWN[blocks + block]; 4]
+            let low: Row = [DOWN[2 * (blocks + block)]; 4]
+            let high: Row = [DOWN[2 * (blocks + block) + 1]; 4]
+            let at = 4 * gap * block
+            loop i in at..at + gap {
+                let t0 = lowered(p[i + 2 * gap] * z)
+                let t1 = lowered(p[i + 3 * gap] * z)
+                let a = p[i]
+                let b = p[i + gap]
+                let x0 = a + t0
+                let x1 = lowered((b + t1) * low)
+                let x2 = a - t0
+                let x3 = lowered((b - t1) * high)
+                p[i] = x0 + x1
+                p[i + gap] = x0 - x1
+                p[i + 2 * gap] = x2 + x3
+                p[i + 3 * gap] = x2 - x3
+            }
+        }
+    }
+    loop b in 0..16 {
+        let four = ^p[4 * b] as *[4]Row
+        turned(four)
+        let z = (^DOWN[64 + 4 * b] as *Row).*
+        let low = (^DOWN[128 + 8 * b] as *Row).*
+        let high = (^DOWN[132 + 8 * b] as *Row).*
+        let t0 = lowered(four[2] * z)
+        let t1 = lowered(four[3] * z)
+        let x0 = four[0] + t0
+        let x1 = lowered((four[1] + t1) * low)
+        let x2 = four[0] - t0
+        let x3 = lowered((four[1] - t1) * high)
+        four[0] = x0 + x1
+        four[1] = x0 - x1
+        four[2] = x2 + x3
+        four[3] = x2 - x3
+    }
+}
+
+// And back, between -Q / 2 and Q / 2. From numbers of 23 bits those that are only added have 31 at the end, and a product of them 53: nothing is lowered between.
+fn transform_back(p: *Poly) {
+    loop b in 0..16 {
+        let four = ^p[4 * b] as *[4]Row
+        let z = (^UP[64 + 4 * b] as *Row).*
+        let low = (^UP[128 + 8 * b] as *Row).*
+        let high = (^UP[132 + 8 * b] as *Row).*
+        let x0 = four[0] + four[1]
+        let x1 = lowered((four[1] - four[0]) * low)
+        let x2 = four[2] + four[3]
+        let x3 = lowered((four[3] - four[2]) * high)
+        four[0] = x0 + x2
+        four[1] = x1 + x3
+        four[2] = lowered((x2 - x0) * z)
+        four[3] = lowered((x3 - x1) * z)
+        turned(four)
+    }
+    loop l in 0..3 {
+        let blocks = 16 >> (2 * l)
+        let gap = 16 / blocks
+        loop block in 0..blocks {
+            let z: Row = [UP[blocks + block]; 4]
+            let low: Row = [UP[2 * (blocks + block)]; 4]
+            let high: Row = [UP[2 * (blocks + block) + 1]; 4]
+            let at = 4 * gap * block
+            loop i in at..at + gap {
+                let a = p[i]
+                let b = p[i + gap]
+                let c = p[i + 2 * gap]
+                let d = p[i + 3 * gap]
+                let x0 = a + b
+                let x1 = lowered((b - a) * low)
+                let x2 = c + d
+                let x3 = lowered((d - c) * high)
+                p[i] = x0 + x2
+                p[i + gap] = x1 + x3
+                p[i + 2 * gap] = lowered((x2 - x0) * z)
+                p[i + 3 * gap] = lowered((x3 - x1) * z)
+            }
+        }
+    }
+    // 1 / 256.
+    loop i in 0..64 {
+        p[i] = lowered(p[i] * -32736.0)
+    }
+}
+
+fn floats_of(x: [4]i32) -> Row {
+    var r: Row = [0.0; 4]
+    loop i in 0..4 {
+        r[i] = x[i] as f64
+    }
+    return r
+}
+
+fn floats(from: *Held, to: *Poly) {
+    let all = to as *[256]f64
+    loop i in 0..256 {
+        all[i] = from[i] as f64
+    }
+}
+
+fn wholes(from: *Poly, to: *Held) {
+    let all = from as *[256]f64
+    loop i in 0..256 {
+        to[i] = all[i] as i32
+    }
+}
+
+// From between -Q / 2 and Q / 2 to between 0 and Q - 1.
+fn above(p: *Held) {
+    loop i in 0..256 {
+        p[i] = p[i] +% (p[i] >> 31 & Q)
+    }
+}
+
+// Made ready to be a factor.
+fn factor_of(p: *Held) -> Held {
+    var x: Poly = mem.unfilled()
+    floats(p, &x)
+    transform(&x)
+    loop i in 0..64 {
+        x[i] = lowered(x[i])
+    }
+    var out: Held = mem.unfilled()
+    wholes(&x, &out)
+    wipe.bytes((&x as ^u8)[0..2048])
+    return out
+}
+
+// `a` times `b`, and back.
+fn product(a: *Held, b: *Poly) -> Poly {
+    var out: Poly = mem.unfilled()
+    floats(a, &out)
+    loop i in 0..64 {
+        out[i] = lowered(out[i] * b[i])
+    }
+    transform_back(&out)
+    return out
+}
+
+// The sum of `a[j]` times `b[j]`, not yet back.
+fn dot(a: *[L]Held, b: *[L]Poly) -> Poly {
+    var out: Poly = mem.unfilled()
+    let x = a as *[L][64][4]i32
+    loop i in 0..64 {
+        var sum: Row = [0.0; 4]
+        loop j in 0..L {
+            sum = math.fma(floats_of(x[j][i]), b[j][i], sum)
+        }
+        out[i] = lowered(sum)
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------------
+// Numbers as bytes, and in two parts
+// ---------------------------------------------------------------------------------
+
+// 256 numbers of `D` bits, 4, 10 or 20, as 32 `D` bytes.
+fn pack[D: i64](p: *Held, to: ^u8) {
+    var two: [128]u64 = mem.unfilled()
+    let pairs = p as *[128]u64
+    loop i in 0..128 {
+        two[i] = pairs[i] & 0xffff_ffff | pairs[i] >> 32 << D as u64
+    }
+    var out: [32 * D + 8]u8 = mem.unfilled()
+    if D == 20 {
+        loop i in 0..128 {
+            (^out[5 * i] as ^u64)[0] = two[i]
+        }
+    } else {
+        loop i in 0..64 {
+            (^out[D / 2 * i] as ^u64)[0] = two[2 * i] | two[2 * i + 1] << (2 * D) as u64
+        }
+    }
+    mem.copy_bytes(to, ^out[0], 32 * D)
+}
+
+fn unpack[D: i64](from: ^u8, p: *Held) {
+    var room: [32 * D + 8]u8 = [0; 32 * D + 8]
+    mem.copy_bytes(^room[0], from, 32 * D)
+    let mask = (1 as u64 << D as u64) - 1
+    loop i in 0..64 {
+        let low = (^room[D / 2 * i] as ^u64)[0]
+        let high = if D == 20 { (^room[10 * i + 5] as ^u64)[0] } else { low >> (2 * D) as u64 }
+        p[4 * i] = (low & mask) as i32
+        p[4 * i + 1] = (low >> D as u64 & mask) as i32
+        p[4 * i + 2] = (high & mask) as i32
+        p[4 * i + 3] = (high >> D as u64 & mask) as i32
+    }
+}
+
+// `w`, from 0 to Q - 1, as `high` times 2 STEP and a rest between -STEP and STEP, which stays in `w`. `high` is 0 to 15.
+fn split(w: *Held, high: *Held) {
+    loop i in 0..256 {
+        let a = w[i]
+        let h = ((a +% 127 >> 7) *% 1025 +% (1 << 21)) >> 22 & 15
+        let rest = a -% h *% (2 * STEP)
+        high[i] = h
+        w[i] = rest -% ((Q / 2 -% rest) >> 31 & Q)
+    }
+}
+
+// Whether each is between -limit and limit. All are looked at, wherever one is not.
+fn within(p: *Held, limit: i32) -> bool {
+    var over: i32 = 0
+    loop i in 0..256 {
+        over |= (limit - 1 -% p[i]) | (limit - 1 +% p[i])
+    }
+    return over >= 0
+}
+
+// ---------------------------------------------------------------------------------
+// Numbers by chance
+// ---------------------------------------------------------------------------------
+
+// The matrix, ready to be a factor, four at a time: from three bytes comes a number, and those from Q on are left out. All of it is public.
+fn matrix(seed: *[32]u8, a: *[K][L]Held) {
+    var at = 0
+    loop at < K * L {
+        var from: [4][34]u8 = [[0; 34]; 4]
+        loop k in 0..4 {
+            (^from[k][0] as *[32]u8).* = seed.*
+            from[k][32] = ((at + k) % L) as u8
+            from[k][33] = ((at + k) / L) as u8
+        }
+        var x = sha3.Shake4.new(128, [from[0][..], from[1][..], from[2][..], from[3][..]])
+        var found: [4][312]i32 = mem.unfilled()
+        // Where fewer than four are left the others are done from the start.
+        var n: [4]i64 = [0; 4]
+        loop k in 0..4 {
+            if at + k >= K * L {
+                n[k] = 256
+            }
+        }
+        loop n[0] < 256 || n[1] < 256 || n[2] < 256 || n[3] < 256 {
+            var block: [85]u64 = mem.unfilled()
+            x.next(&block as *[4][168]u8)
+            loop k in 0..4 {
+                if n[k] >= 256 {
+                    continue
+                }
+                let bytes = ^(^block[21 * k] as ^u8)[0]
+                let to = &found[k]
+                var m = n[k]
+                loop i in 0..28 {
+                    let two = (^bytes[6 * i] as ^u64)[0]
+                    let one = (two & 0x7fffff) as i64
+                    to[m] = one as i32
+                    m += (one < 8380417) as i64
+                    let other = (two >> 24 & 0x7fffff) as i64
+                    to[m] = other as i32
+                    m += (other < 8380417) as i64
+                }
+                n[k] = m
+            }
+        }
+        loop k in 0..4 {
+            if at + k == K * L {
+                break
+            }
+            let from = &found[k] as *[16][4][4]f32
+            let to = &a[(at + k) / L][(at + k) % L] as *[16][4][4]f32
+            loop b in 0..16 {
+                to[b] = math.transpose(from[b])
+            }
+        }
+        at += 4
+    }
+}
+
+// Small ones, -4 to 4. How many of the numbers by chance are left out shows in the time, and says nothing of those that are not.
+fn small(seed: *[64]u8, to: *[L + K]Held) {
+    var at = 0
+    loop at < L + K {
+        var from: [4][66]u8 = [[0; 66]; 4]
+        loop k in 0..4 {
+            (^from[k][0] as *[64]u8).* = seed.*
+            from[k][64] = (at + k) as u8
+        }
+        var x = sha3.Shake4.new(256, [from[0][..], from[1][..], from[2][..], from[3][..]])
+        var found: [4][528]i32 = mem.unfilled()
+        var block: [4][168]u8 = mem.unfilled()
+        var n: [4]i64 = [0; 4]
+        loop k in 0..4 {
+            if at + k >= L + K {
+                n[k] = 256
+            }
+        }
+        loop n[0] < 256 || n[1] < 256 || n[2] < 256 || n[3] < 256 {
+            x.next(&block)
+            loop k in 0..4 {
+                if n[k] >= 256 {
+                    continue
+                }
+                let to = &found[k]
+                var m = n[k]
+                loop b in block[k][0..136] {
+                    let low = b as i64 & 15
+                    to[m] = 4 - low as i32
+                    m += (low < 9) as i64
+                    let high = b as i64 >> 4
+                    to[m] = 4 - high as i32
+                    m += (high < 9) as i64
+                }
+                n[k] = m
+            }
+        }
+        loop k in 0..4 {
+            if at + k < L + K {
+                to[at + k] = (^found[k][0] as *Held).*
+            }
+        }
+        x.wipe()
+        wipe.bytes((^block[0][0] as ^u8)[0..672])
+        wipe.bytes((^found[0][0] as ^u8)[0..sizeof([4][528]i32)])
+        wipe.bytes((^from[0][0] as ^u8)[0..264])
+        at += 4
+    }
+}
+
+// Four of those that hide the key in a signature, from the `first` on: 1 - WIDE to WIDE.
+fn masks(seed: *[64]u8, first: i64, to: *[4]Held) {
+    var from: [4][66]u8 = [[0; 66]; 4]
+    loop k in 0..4 {
+        (^from[k][0] as *[64]u8).* = seed.*
+        from[k][64] = (first + k) as u8
+        from[k][65] = (first + k >> 8) as u8
+    }
+    var x = sha3.Shake4.new(256, [from[0][..], from[1][..], from[2][..], from[3][..]])
+    var bytes: [4][680]u8 = mem.unfilled()
+    var block: [4][168]u8 = mem.unfilled()
+    loop i in 0..5 {
+        x.next(&block)
+        loop k in 0..4 {
+            (^bytes[k][136 * i] as *[136]u8).* = (^block[k][0] as *[136]u8).*
+        }
+    }
+    loop k in 0..4 {
+        unpack[20](^bytes[k][0], &to[k])
+        let p = &to[k]
+        loop i in 0..256 {
+            p[i] = WIDE - p[i]
+        }
+    }
+    x.wipe()
+    wipe.bytes((^bytes[0][0] as ^u8)[0..2720])
+    wipe.bytes((^block[0][0] as ^u8)[0..672])
+    wipe.bytes((^from[0][0] as ^u8)[0..264])
+}
+
+// 49 ones and minus ones, the rest zeros, made ready to be a factor. `sum` is part of the signature, so places may depend on it.
+fn challenge(sum: *[48]u8) -> Poly {
+    var c: Held = [0; 256]
+    var x = sha3.Shake.new(256)
+    x.update(sum[..])
+    var signs: [8]u8 = [0; 8]
+    x.read(signs[..])
+    var bits = (&signs as *u64).*
+    var room: [64]u8 = [0; 64]
+    var at = 64
+    loop i in 256 - ONES..256 {
+        var j = 256
+        loop j > i {
+            if at == 64 {
+                x.read(room[..])
+                at = 0
+            }
+            j = room[at] as i64
+            at += 1
+        }
+        c[i] = c[j]
+        c[j] = 1 - 2 * (bits & 1) as i32
+        bits >>= 1
+    }
+    var out: Poly = mem.unfilled()
+    floats(&c, &out)
+    transform(&out)
+    return out
+}
+
+// What stands for the data, the context and the key in all that follows.
+fn stands_for(key: *[64]u8, data: []u8, context: str) -> [64]u8 {
+    if context.len > 255 {
+        panic("mldsa: a context has at most 255 bytes")
+    }
+    let head: [2]u8 = [0, context.len as u8]
+    var x = sha3.Shake.new(256)
+    x.update(key[..])
+    x.update(head[..])
+    x.update(^context[..])
+    x.update(data)
+    var out: [64]u8 = [0; 64]
+    x.read(out[..])
+    return out
+}
+
+fn sum_of(mu: *[64]u8, high: *[K][128]u8) -> [48]u8 {
+    var x = sha3.Shake.new(256)
+    x.update(mu[..])
+    x.update((^high[0][0] as ^u8)[0..768])
+    var out: [48]u8 = [0; 48]
+    x.read(out[..])
+    return out
+}
+
+// ---------------------------------------------------------------------------------
+// The keys
+// ---------------------------------------------------------------------------------
+
+/// The half that everybody may have.
+up type Public = {
+    /// As it is sent.
+    bytes: [1952]u8,
+    hash: [64]u8,
+    a: [K][L]Held,
+    // Times 2^13, and turned about: what is taken away.
+    t: [K]Held,
+}
+
+// All else, once `bytes` and `a` are there.
+fn Public.finish(p: *Public) {
+    var x = sha3.Shake.new(256)
+    x.update(p.bytes[..])
+    x.read(p.hash[..])
+    loop i in 0..K {
+        var t: Held = mem.unfilled()
+        unpack[10](^p.bytes[32 + 320 * i], &t)
+        loop j in 0..256 {
+            t[j] = t[j] << 13
+        }
+        p.t[i] = factor_of(&t)
+    }
+}
+
+/// From what was sent.
+up fn Public.of(bytes: []u8) -> Public ! KeyErr {
+    if bytes.len != 1952 {
+        return err(KeyErr.Unreadable)
+    }
+    var p: Public = mem.unfilled()
+    mem.copy_bytes(^p.bytes[0], bytes.ptr, bytes.len)
+    matrix(^p.bytes[0] as *[32]u8, &p.a)
+    p.finish()
+    return ok(p)
+}
+
+/// Whether `signed` was made of this data and this context by whoever has the other half.
+up fn Public.right(p: *Public, data: []u8, signed: []u8, context: str) -> bool {
+    if signed.len != SIGNED {
+        return false
+    }
+    // The hints: how many there are up to each row's end, and their places, each larger than the one before. Only one way to write them is taken.
+    let hints = signed[3248..]
+    var hinted: [K][256]i32 = [[0; 256]; K]
+    var n = 0
+    loop i in 0..K {
+        let end = hints[HINTS + i] as i64
+        if end < n || end > HINTS {
+            return false
+        }
+        loop k in n..end {
+            if k > n && hints[k] <= hints[k - 1] {
+                return false
+            }
+            hinted[i][hints[k] as i64] = 1
+        }
+        n = end
+    }
+    loop k in n..HINTS {
+        if hints[k] != 0 {
+            return false
+        }
+    }
+    var z: [L]Poly = mem.unfilled()
+    loop j in 0..L {
+        var one: Held = mem.unfilled()
+        unpack[20](^signed[48 + 640 * j], &one)
+        loop i in 0..256 {
+            one[i] = WIDE - one[i]
+        }
+        if !within(&one, WIDE - SLACK) {
+            return false
+        }
+        floats(&one, &z[j])
+        transform(&z[j])
+    }
+    let sum = ^signed[0] as *[48]u8
+    let c = challenge(sum)
+    var packed: [K][128]u8 = mem.unfilled()
+    loop i in 0..K {
+        var w = dot(&p.a[i], &z)
+        let all = &w as *[256]f64
+        let t = &p.t[i]
+        let by = &c as *[256]f64
+        loop k in 0..256 {
+            all[k] = all[k] - t[k] as f64 * by[k]
+        }
+        loop k in 0..64 {
+            w[k] = lowered(w[k])
+        }
+        transform_back(&w)
+        var rest: Held = mem.unfilled()
+        var high: Held = mem.unfilled()
+        wholes(&w, &rest)
+        above(&rest)
+        split(&rest, &high)
+        // One up or down where there is a hint: up where the rest is above 0.
+        let h = &hinted[i]
+        loop k in 0..256 {
+            high[k] = high[k] +% h[k] *% (((0 -% rest[k]) >> 31 & 2) - 1) & 15
+        }
+        pack[4](&high, ^packed[i][0])
+    }
+    let mu = stands_for(&p.hash, data, context)
+    return sum_of(&mu, &packed) == sum.*
+}
+
+/// Both halves.
+up type Key = {
+    /// All that has to be kept.
+    seed: [32]u8,
+    public: Public,
+    chance: [32]u8,
+    s1: [L]Held,
+    s2: [K]Held,
+    t0: [K]Held,
+}
+
+/// From its seed.
+up fn Key.of(seed: *[32]u8) -> Key {
+    var key: Key = mem.unfilled()
+    key.seed = seed.*
+    var x = sha3.Shake.new(256)
+    x.update(seed[..])
+    x.update([K as u8, L as u8][..])
+    var room: [128]u8 = [0; 128]
+    x.read(room[..])
+    let p = &key.public
+    (^p.bytes[0] as *[32]u8).* = (^room[0] as *[32]u8).*
+    key.chance = (^room[96] as *[32]u8).*
+    matrix(^room[0] as *[32]u8, &p.a)
+    var s: [L + K]Held = mem.unfilled()
+    small(^room[32] as *[64]u8, &s)
+    var s1: [L]Poly = mem.unfilled()
+    loop j in 0..L {
+        key.s1[j] = factor_of(&s[j])
+        floats(&key.s1[j], &s1[j])
+    }
+    loop i in 0..K {
+        let small = &s[L + i]
+        key.s2[i] = factor_of(small)
+        var w = dot(&p.a[i], &s1)
+        transform_back(&w)
+        var t: Held = mem.unfilled()
+        wholes(&w, &t)
+        loop k in 0..256 {
+            t[k] = t[k] +% small[k]
+        }
+        above(&t)
+        // The upper ten bits are public, the lower thirteen, between -2^12 and 2^12, are not needed to check.
+        var high: Held = mem.unfilled()
+        loop k in 0..256 {
+            let v = t[k]
+            let h = v +% 4095 >> 13
+            high[k] = h
+            t[k] = v -% (h << 13)
+        }
+        pack[10](&high, ^p.bytes[32 + 320 * i])
+        key.t0[i] = factor_of(&t)
+        wipe.bytes((&t as ^u8)[0..1024])
+        wipe.bytes((&w as ^u8)[0..2048])
+    }
+    p.finish()
+    x.wipe()
+    wipe.bytes(room[..])
+    wipe.bytes((^s[0] as ^u8)[0..1024 * (L + K)])
+    wipe.bytes((^s1[0] as ^u8)[0..2048 * L])
+    return key
+}
+
+/// A new one, which nobody can guess.
+up fn Key.new() -> Key {
+    var seed: [32]u8 = [0; 32]
+    rand.fill_secure(seed[..])
+    let k = Key.of(&seed)
+    wipe.bytes(seed[..])
+    return k
+}
+
+// With what chance gives besides: zeros make the same signature of the same data each time.
+fn Key.sign_by(key: *Key, data: []u8, context: str, chance: *[32]u8) -> [SIGNED]u8 {
+    let mu = stands_for(&key.public.hash, data, context)
+    var x = sha3.Shake.new(256)
+    x.update(key.chance[..])
+    x.update(chance[..])
+    x.update(mu[..])
+    var seed: [64]u8 = [0; 64]
+    x.read(seed[..])
+    x.wipe()
+    var out: [SIGNED]u8 = mem.unfilled()
+    var four: [4]Held = mem.unfilled()
+    var y: [L]Held = mem.unfilled()
+    var ready: [L]Poly = mem.unfilled()
+    var rest: [K]Held = mem.unfilled()
+    var high: [K]Held = mem.unfilled()
+    var used = 0
+    // Until one comes out that tells nothing of the key, about every fifth.
+    loop {
+        loop j in 0..L {
+            if (used & 3) == 0 {
+                masks(&seed, used, &four)
+            }
+            y[j] = four[used & 3]
+            used += 1
+            floats(&y[j], &ready[j])
+            transform(&ready[j])
+        }
+        var packed: [K][128]u8 = mem.unfilled()
+        loop i in 0..K {
+            var w = dot(&key.public.a[i], &ready)
+            transform_back(&w)
+            wholes(&w, &rest[i])
+            above(&rest[i])
+            split(&rest[i], &high[i])
+            pack[4](&high[i], ^packed[i][0])
+        }
+        let sum = sum_of(&mu, &packed)
+        let c = challenge(&sum)
+        (^out[0] as *[48]u8).* = sum
+        var good = true
+        loop j in 0..L {
+            var z = product(&key.s1[j], &c)
+            var one: Held = mem.unfilled()
+            wholes(&z, &one)
+            let hide = &y[j]
+            loop k in 0..256 {
+                one[k] = one[k] +% hide[k]
+            }
+            good = within(&one, WIDE - SLACK)
+            if !good {
+                break
+            }
+            loop k in 0..256 {
+                one[k] = WIDE - one[k]
+            }
+            pack[20](&one, ^out[48 + 640 * j])
+        }
+        if !good {
+            continue
+        }
+        let hints = out[3248..]
+        loop k in 0..hints.len {
+            hints[k] = 0
+        }
+        var n = 0
+        loop i in 0..K {
+            var one: Held = mem.unfilled()
+            let r = &rest[i]
+            var by = product(&key.s2[i], &c)
+            wholes(&by, &one)
+            loop k in 0..256 {
+                r[k] = r[k] -% one[k]
+            }
+            by = product(&key.t0[i], &c)
+            wholes(&by, &one)
+            good = within(r, STEP - SLACK) && within(&one, STEP)
+            if !good {
+                break
+            }
+            // Where the upper part becomes another without `t0`, which who checks does not have.
+            let h = &high[i]
+            loop k in 0..256 {
+                let v = r[k] +% one[k]
+                if v > STEP || v < -STEP || v == -STEP && h[k] != 0 {
+                    if n < HINTS {
+                        hints[n] = k as u8
+                    }
+                    n += 1
+                }
+            }
+            hints[HINTS + i] = n as u8
+        }
+        if good && n <= HINTS {
+            break
+        }
+    }
+    wipe.bytes(seed[..])
+    wipe.bytes((^four[0] as ^u8)[0..4096])
+    wipe.bytes((^y[0] as ^u8)[0..1024 * L])
+    wipe.bytes((^ready[0] as ^u8)[0..2048 * L])
+    wipe.bytes((^rest[0] as ^u8)[0..1024 * K])
+    return out
+}
+
+/// The signature of `data`. `context` is what it is for, at most 255 bytes, and has to be the same to be `right`: "" where a protocol names none.
+up fn Key.sign(key: *Key, data: []u8, context: str) -> [SIGNED]u8 {
+    var chance: [32]u8 = [0; 32]
+    rand.fill_secure(chance[..])
+    let out = key.sign_by(data, context, &chance)
+    wipe.bytes(chance[..])
+    return out
+}
+
+up fn Key.wipe(key: *Key) {
+    wipe.bytes(key.seed[..])
+    wipe.bytes(key.chance[..])
+    wipe.bytes((^key.s1[0] as ^u8)[0..1024 * L])
+    wipe.bytes((^key.s2[0] as ^u8)[0..1024 * K])
+    wipe.bytes((^key.t0[0] as ^u8)[0..1024 * K])
+}
+
+test use std.hex
+test use kit.crypto.steady
+
+test fn is(b: []u8, h: str) -> bool {
+    let sum = sha3.sum[32](b)
+    var room: [64]u8 = [0; 64]
+    hex.encode_into(sum[..], room[..])
+    return room[..] as str == h
+}
+
+test fn counted[N: i64](a: i64, b: i64) -> [N]u8 {
+    var d: [N]u8 = [0; N]
+    loop i in 0..N {
+        d[i] = (i * a + b) as u8
+    }
+    return d
+}
+
+test "what OpenSSL makes of the same seed, where nothing is left to chance" {
+    // Each by its SHA3-256.
+    let seed = counted[32](7, 1)
+    var key = Key.of(&seed)
+    assert(is(
+        key.public.bytes[..],
+        "16d248ccc3ca9f97663c2e51e91c5f9419014b1345c07a074a0e27c3eba50636",
+    ))
+    let none: [32]u8 = [0; 32]
+    let one = counted[100](11, 5)
+    var signed = key.sign_by(one[..], "", &none)
+    assert(is(signed[..], "94312de8a50890cbeaafd4791db83cec50cf248829ef199afe115e9455fd025d"))
+    assert(key.public.right(one[..], signed[..], ""))
+    let long = counted[1000](3, 2)
+    signed = key.sign_by(long[..], "strata", &none)
+    assert(is(signed[..], "9a1912214a46b996c5375318ff2d43af590a1ed9e2a39ec17b8ed2da0637596d"))
+    assert(key.public.right(long[..], signed[..], "strata"))
+}
+
+test "there and back, and nothing else is right" {
+    var key = Key.new()
+    defer key.wipe()
+    var theirs = try Public.of(key.public.bytes[..])
+    var other = Key.new()
+    loop n in 0..12 {
+        var data = counted[64](n, 3)
+        var signed = key.sign(data[..], "a")
+        assert(theirs.right(data[..], signed[..], "a"))
+        assert(!theirs.right(data[..], signed[..], "b") && !theirs.right(data[..], signed[..], ""))
+        assert(!theirs.right(data[..63], signed[..], "a") && !other.public.right(data[..], signed[..], "a"))
+        assert(!theirs.right(data[..], signed[..3308], "a"))
+        data[n] ^= 1
+        assert(!theirs.right(data[..], signed[..], "a"))
+        data[n] ^= 1
+        loop at in [0, 47, 48, 700, 3247, 3248, 3303, 3308][..] {
+            signed[at] ^= 1
+            assert(!theirs.right(data[..], signed[..], "a"))
+            signed[at] ^= 1
+        }
+        assert(theirs.right(data[..], signed[..], "a"))
+    }
+}
+
+test "a public half that is none" {
+    let b: [1951]u8 = [1; 1951]
+    let _ = Public.of(b[..]) catch |e| {
+        assert(e == KeyErr.Unreadable)
+        return
+    }
+    assert(false)
+}
+
+test "a number is split as the standard says" {
+    // Every one that is near where the upper part changes, and some between.
+    var at = 0
+    var done = false
+    loop !done {
+        var w: Held = mem.unfilled()
+        loop i in 0..256 {
+            w[i] = math.min(at, Q as i64 - 1) as i32
+            done = at >= Q as i64 - 1
+            let from = (at + STEP as i64) % (2 * STEP as i64)
+            at += if from < 4 || from > 2 * STEP as i64 - 5 { 1 } else { math.min(2 * STEP as i64 - 4 - from, 9973) }
+        }
+        let was = w
+        var high: Held = mem.unfilled()
+        split(&w, &high)
+        loop i in 0..256 {
+            let all = was[i] as i64
+            let step = 2 * STEP as i64
+            var rest = all % step
+            if rest > step / 2 {
+                rest -= step
+            }
+            var upper = (all - rest) / step
+            if all - rest == Q as i64 - 1 {
+                upper = 0
+                rest -= 1
+            }
+            assert(w[i] as i64 == rest && high[i] as i64 == upper)
+        }
+    }
+}
+
+test fn packs[D: i64]() -> bool {
+    var p: Held = [0; 256]
+    loop i in 0..256 {
+        p[i] = (i * 274177 + 13) as i32 & ((1 << D) - 1) as i32
+    }
+    var b: [640]u8 = [0; 640]
+    pack[D](&p, ^b[0])
+    loop i in 0..256 {
+        loop j in 0..D {
+            if (b[(i * D + j) / 8] >> ((i * D + j) % 8) as u8 & 1) as i32 != (p[i] >> j as i32 & 1) {
+                return false
+            }
+        }
+    }
+    var q: Held = [0; 256]
+    unpack[D](^b[0], &q)
+    return p == q
+}
+
+test "each bit of a number where it belongs" {
+    assert(packs[4]() && packs[10]() && packs[20]())
+}
+
+test "the numbers are exact at their largest" {
+    // As large as a public half times 2^13 comes in; and back from the largest that `lowered` leaves, by the sum of all.
+    loop start in [67108863 as i64, -67108863, 1][..] {
+        var p: Poly = mem.unfilled()
+        let all = &p as *[256]f64
+        loop i in 0..256 {
+            all[i] = (if i % 7 == 3 { -start } else { start }) as f64
+        }
+        let from = p
+        transform(&p)
+        loop i in 0..256 {
+            assert(math.abs(all[i]) <= 67108863.0 + 4.0 * 8380417.0 + 4.0)
+        }
+        loop i in 0..64 {
+            p[i] = lowered(p[i])
+        }
+        transform_back(&p)
+        let before = &from as *[256]f64
+        loop i in 0..256 {
+            assert((all[i] as i64 - before[i] as i64) % 8380417 == 0 && math.abs(all[i]) <= 4190208.0)
+        }
+    }
+    var p: Poly = [[4190208.0; 4]; 64]
+    transform_back(&p)
+    let all = &p as *[256]f64
+    // The sum of all, divided by 256, is the first number, and the numbers were all the same: it is what they were.
+    assert(all[0] == 4190208.0)
+    loop i in 1..256 {
+        assert(all[i] == 0.0)
+    }
+}
+
+test var made: Held = [0; 256]
+
+// Every step of a signature on what nobody may know, but for the sums, which `sha3` watches. That `small` leaves some out, and that `sign` begins again, is seen,
+// and tells nothing of what is kept.
+test fn hides(b: *[64]u8) {
+    var four: [4]Held = mem.unfilled()
+    masks(b, 0, &four)
+}
+
+test fn signs(b: *[64]u8) {
+    var s: Held = mem.unfilled()
+    loop i in 0..256 {
+        s[i] = (b[i % 64] & 7) as i32 - 4
+    }
+    let ready = factor_of(&s)
+    var y: Poly = mem.unfilled()
+    floats(&s, &y)
+    transform(&y)
+    var z = product(&ready, &y)
+    wholes(&z, &s)
+    let good = within(&s, WIDE - SLACK)
+    var out: [640]u8 = mem.unfilled()
+    pack[20](&s, ^out[0])
+    above(&s)
+    split(&s, &made)
+    pack[4](&made, ^out[0])
+}
+
+test "nothing is told of the key, nor of what hides it" {
+    let secrets = steady.some[64]()
+    assert(steady.same(hides, secrets[..]))
+    assert(steady.same(signs, secrets[..]))
+}

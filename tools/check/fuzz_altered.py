@@ -23,13 +23,13 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from common import remove_soon  # noqa: E402
 
-SOURCES = ['fuzz_arrays', 'fuzz_copies', 'fuzz_down', 'fuzz_float', 'fuzz_generic', 'fuzz_given', 'fuzz_held', 'fuzz_int', 'fuzz_kept', 'fuzz_lanes', 'fuzz_leave',
-           'fuzz_loop', 'fuzz_many', 'fuzz_parts', 'fuzz_pattern', 'fuzz_rows', 'fuzz_same', 'fuzz_search', 'fuzz_steps', 'fuzz_stmt', 'fuzz_sweep', 'fuzz_turns']
+SOURCES = ['fuzz_always', 'fuzz_arrays', 'fuzz_back', 'fuzz_copies', 'fuzz_down', 'fuzz_ends', 'fuzz_float', 'fuzz_frames', 'fuzz_generic', 'fuzz_given', 'fuzz_held', 'fuzz_int', 'fuzz_kept', 'fuzz_lanes', 'fuzz_leave',
+           'fuzz_loop', 'fuzz_many', 'fuzz_nearly', 'fuzz_parts', 'fuzz_pattern', 'fuzz_rows', 'fuzz_same', 'fuzz_search', 'fuzz_small', 'fuzz_steps', 'fuzz_stmt', 'fuzz_sweep', 'fuzz_turns']
 ENOUGH = 1 << 20  # the bytes a program may print
 # Memory that is asked for: altered, it could be all there is.
 TAKES = re.compile(r'\bmem\.|\ballocator|\bAlloc|\bextern\b')
 # All that a program may use: it works things out and prints them, and can touch nothing else.
-USES = {'std.io', 'std.fmt', 'std.math', 'std.iter', 'std.hash', 'std.bits'}
+USES = {'std.io', 'std.fmt', 'std.math', 'std.iter', 'std.hash', 'std.bits', 'std.reflect'}
 
 ALIKE = [['+%', '-%', '*%', '&', '|', '^'], ['<', '<=', '>', '>=', '==', '!='], ['&&', '||'], ['<<', '>>'], ['+', '-', '*'], ['/', '%'], ['+%=', '-%='], ['+=', '-=']]
 OPERATOR = re.compile(r' (\+%=|-%=|\+=|-=|\+%|-%|\*%|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%&|^<>]) ')

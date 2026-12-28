@@ -130,7 +130,10 @@ impl Ty {
         matches!(self.base(), Ty::F32 | Ty::F64)
     }
 
-    /// The type of the language called `name`.
+    /// What the types of the language are called.
+    pub const NAMES: [&'static str; 13] = ["void", "bool", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64", "str"];
+
+    /// The type of the language called `name`, one of `NAMES`.
     pub fn named(name: &str) -> Option<Ty> {
         Some(match name {
             "void" => Ty::Void,

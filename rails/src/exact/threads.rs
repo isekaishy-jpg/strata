@@ -42,6 +42,8 @@ pub enum Wait {
     Event(u64),
     /// A semaphore (by its handle) to have a count to take.
     Semaphore(u64),
+    /// A timer (by its handle) to go off, which another thread may set only now.
+    Timer(u64),
     /// The lock at this address to be free, to take it.
     Lock(u64),
     /// The lock at this address to be held by no writer, to hold it to read.
@@ -92,12 +94,14 @@ pub struct Thread {
     pub ended: Option<i64>,
     /// What `SetThreadDescription` named it.
     pub name: String,
+    /// Another thread has seen that it ended.
+    pub waited_for: bool,
 }
 
 impl Thread {
     pub fn new(index: usize, frames: Vec<super::machine::Frame>) -> Thread {
         // Windows numbers threads by fours; rails' start where a small program's would.
-        Thread { id: 4 + 4 * index as u32, frames, state: State::Running, last_error: 0, locals: HashMap::new(), fls: Vec::new(), ended: None, name: String::new() }
+        Thread { id: 4 + 4 * index as u32, frames, state: State::Running, last_error: 0, locals: HashMap::new(), fls: Vec::new(), ended: None, name: String::new(), waited_for: false }
     }
 }
 
@@ -128,6 +132,7 @@ impl Machine<'_> {
                 if !matches!(self.threads[other].state, State::Done(_)) {
                     return None;
                 }
+                self.threads[other].waited_for = true;
                 if let Some(r) = &mut self.race {
                     r.acquire(t, Sync::End(other));
                 }
@@ -156,6 +161,20 @@ impl Machine<'_> {
                 }
                 *count -= 1;
                 let h = *h;
+                if let Some(r) = &mut self.race {
+                    r.acquire(t, Sync::Handle(h));
+                }
+                Some(done)
+            }
+            Wait::Timer(h) => {
+                let (h, done) = (*h, b.done);
+                if !self.gone_off(h) {
+                    return None;
+                }
+                // This wait has what it went off for, unless it stays so.
+                if !matches!(self.handles.get(&h), Some(super::shims::Handle::Timer(true))) {
+                    self.timers.remove(&h);
+                }
                 if let Some(r) = &mut self.race {
                     r.acquire(t, Sync::Handle(h));
                 }
@@ -190,12 +209,12 @@ impl Machine<'_> {
                 }
                 // Memory looked at when the wait began.
                 let over = self.mem.load(once, 8).is_ok_and(|(v, _)| v == SET_UP);
-                if over {
-                    if let Some(r) = &mut self.race {
-                        r.acquire(t, Sync::Lock(once));
-                    }
-                } else {
+                if !over {
                     self.setups.insert(once, t);
+                }
+                // One that failed comes before the next one too.
+                if let Some(r) = &mut self.race {
+                    r.acquire(t, Sync::Lock(once));
                 }
                 let _ = self.mem.store(pending, 4, !over as u64, 0xFF);
                 Some(done)
@@ -209,6 +228,11 @@ impl Machine<'_> {
         }
     }
 
+    /// Whether the time the timer `h` was set to has passed.
+    fn gone_off(&self, h: u64) -> bool {
+        self.timers.get(&h).is_some_and(|due| self.host.millis(self.steps) >= *due)
+    }
+
     /// Whether thread `t` could run now, changing nothing: running, or its wait over.
     pub(super) fn can_go(&self, t: usize) -> bool {
         match &self.threads[t].state {
@@ -218,6 +242,7 @@ impl Machine<'_> {
                 Wait::Thread(o) => matches!(self.threads[*o].state, State::Done(_)),
                 Wait::Event(h) => self.events.get(h).is_some_and(|e| e.set),
                 Wait::Semaphore(h) => self.semaphores.get(h).is_some_and(|(c, _)| *c > 0),
+                Wait::Timer(h) => self.gone_off(*h),
                 Wait::Lock(srw) => !self.locks.contains_key(srw) && !self.readers.contains_key(srw),
                 Wait::ReadLock(srw) => !self.locks.contains_key(srw),
                 Wait::Setup { once, .. } => !self.setups.contains_key(once),
@@ -326,6 +351,10 @@ impl Machine<'_> {
             if let Some(d) = deadline.filter(|d| *d > now) {
                 self.host.wait(d - now);
             }
+            // A timer may have gone off by then.
+            if self.can_go(t) {
+                continue;
+            }
             if !self.time_out(t) {
                 let State::Blocked(b) = &mut self.threads[t].state else { unreachable!() };
                 (b.wait, b.done) = (Wait::Sleep, b.timed_out);
@@ -398,7 +427,10 @@ impl Machine<'_> {
         // None can go on: the nearest time limit runs out.
         let next = (0..n)
             .filter_map(|t| match &self.threads[t].state {
-                State::Blocked(b) => b.deadline.map(|d| (d, t)),
+                State::Blocked(b) => {
+                    let due = if let Wait::Timer(h) = &b.wait { self.timers.get(h).copied() } else { None };
+                    b.deadline.into_iter().chain(due).min().map(|d| (d, t))
+                }
                 _ => None,
             })
             .min();
@@ -408,7 +440,7 @@ impl Machine<'_> {
             if deadline > now {
                 self.host.wait(deadline - now);
             }
-            if self.time_out(t) {
+            if matches!(&self.threads[t].state, State::Blocked(Blocked { wait: Wait::Timer(h), .. }) if self.gone_off(*h)) || self.time_out(t) {
                 return self.schedule();
             }
             let State::Blocked(b) = &self.threads[t].state else { unreachable!() };
@@ -444,6 +476,7 @@ impl Machine<'_> {
                 Wait::Thread(o) => format!("waits for thread {} to end", self.threads[*o].id),
                 Wait::Event(_) => "waits for an event no thread will set".to_string(),
                 Wait::Semaphore(_) => "waits for a semaphore no thread will release".to_string(),
+                Wait::Timer(_) => "waits for a timer no thread will set".to_string(),
                 Wait::Lock(srw) | Wait::ReadLock(srw) => match (self.locks.get(srw), self.readers.get(srw).and_then(|r| r.first())) {
                     (Some(&o), _) => format!("waits for a lock thread {} holds", self.threads[o].id),
                     (None, Some(&o)) => format!("waits for a lock thread {} holds to read", self.threads[o].id),
@@ -517,6 +550,7 @@ impl Machine<'_> {
                     let t = *t;
                     let code = match self.threads[t].state {
                         State::Done(code) => {
+                            self.threads[t].waited_for = true;
                             if let Some(r) = &mut self.race {
                                 r.acquire(self.cur, Sync::End(t));
                             }
@@ -535,27 +569,11 @@ impl Machine<'_> {
             },
             "WaitForSingleObject" => {
                 let (h, ms) = (arg(0), arg(1) & 0xFFFF_FFFF);
-                if let Some(&super::shims::Handle::Timer(stays)) = self.handles.get(&h) {
-                    // A sleep until it goes off, or for the limit where that is sooner. This wait has what
-                    // it went off for, unless it stays so.
-                    let left = self.timers.get(&h).map(|d| d.saturating_sub(self.host.millis(self.steps)));
-                    let (wait, result) = match left {
-                        Some(left) if ms == INFINITE || left <= ms => (left, WAIT_OBJECT_0),
-                        _ => (ms, WAIT_TIMEOUT),
-                    };
-                    if result == WAIT_OBJECT_0 && left.is_some() && !stays {
-                        self.timers.remove(&h);
-                    }
-                    if wait != 0 && (wait == INFINITE || self.others_alive()) {
-                        return Err(self.block(Wait::Sleep, wait, dst, result, result));
-                    }
-                    self.host.wait(wait);
-                    return Ok(Some(Some(result)));
-                }
                 let wait = match self.handles.get(&h) {
                     Some(super::shims::Handle::Thread(t)) => Wait::Thread(*t),
                     Some(super::shims::Handle::Event) => Wait::Event(h),
                     Some(super::shims::Handle::Semaphore) => Wait::Semaphore(h),
+                    Some(super::shims::Handle::Timer(_)) => Wait::Timer(h),
                     _ => return Err(Stop::Finding(format!("waits on handle {h:#x}, which is neither a thread nor an event"))),
                 };
                 let blocked = Blocked { wait: wait.clone(), deadline: None, last_step: None, dst, done: WAIT_OBJECT_0, timed_out: WAIT_TIMEOUT, tail: None };
@@ -600,7 +618,7 @@ impl Machine<'_> {
             "FlsGetValue" => {
                 let slot = arg(0) as u32 as usize;
                 // It says so even where it gives what was kept, which may be 0.
-                self.threads[self.cur].last_error = 0;
+                self.threads[self.cur].last_error = if slot < self.fls.len() { 0 } else { err::INVALID_PARAMETER };
                 Some(self.threads[self.cur].fls.iter().find(|f| f.0 == slot).map_or(0, |f| f.1))
             }
             "FlsSetValue" => {
@@ -614,6 +632,9 @@ impl Machine<'_> {
                 mine.push((slot, value));
                 Some(1)
             }
+            // Two of one name are one and the same, in another program too.
+            "CreateWaitableTimerExW" if arg(1) != 0 => return Ok(None),
+            "CreateEventW" | "CreateEventA" | "CreateSemaphoreA" | "CreateSemaphoreW" if arg(3) != 0 => return Ok(None),
             "CreateWaitableTimerExW" => Some(self.new_handle(super::shims::Handle::Timer(arg(2) & 1 != 0))),
             "SetWaitableTimer" => {
                 let (h, due_at, period, call) = (arg(0), arg(1), arg(2) as u32, arg(3));
@@ -626,6 +647,10 @@ impl Machine<'_> {
                 };
                 let at = self.host.millis(self.steps) + due.unsigned_abs().div_ceil(10_000);
                 self.timers.insert(h, at);
+                if let Some(r) = &mut self.race {
+                    r.release(self.cur, Sync::Handle(h));
+                }
+                self.choice_point();
                 Some(1)
             }
             "CreateEventW" | "CreateEventA" => {
@@ -779,6 +804,9 @@ impl Machine<'_> {
                     Some(_) => return Err(self.block(Wait::Setup { once, pending }, INFINITE, dst, 1, 1)),
                     None => {
                         self.setups.insert(once, self.cur);
+                        if let Some(r) = &mut self.race {
+                            r.acquire(self.cur, Sync::Lock(once));
+                        }
                         self.mem.store(pending, 4, 1, 0xFF)?;
                         self.choice_point();
                         Some(1)

@@ -196,6 +196,11 @@ fn what_a_lock_keeps_and_an_errdefer_frees_is_no_finding() {
     };
     let err = run("right", RIGHT);
     assert!(err.contains("unchecked in a.str: 2 integer-to-pointer casts (0 of them arithmetic)") && err.contains("0 findings") && !err.contains("module-level var"), "{err}");
+    // BUG 815: nor is `[]` a cast from an integer, though made from one.
+    let empty = RIGHT.replace("    let c = first[i64]", "    let none: []i64 = []\n    let c = none.len + first[i64]");
+    assert!(empty != RIGHT);
+    let err = run("empty", &empty);
+    assert!(err.contains("unchecked in a.str: 2 integer-to-pointer casts (0 of them arithmetic)"), "{err}");
     // An `errdefer` does nothing for a `return` that is no error.
     let early = RIGHT.replace("    let x = try may(n)\n", "    let x = try may(n)\n    if x == 3 { return ok(x) }\n");
     let err = run("early", &early);
@@ -562,4 +567,141 @@ fn only_the_panic_with_the_words_a_test_expects_is_reached() {
     let _ = fs::remove_dir_all(&dir);
     let err = String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n");
     assert!(err.contains("p.str:3: the program stops in check") && err.contains("static: 1 finding,"), "{err}");
+}
+
+/// Each line that copies a lock, or makes what nothing frees, ends in `// !`.
+const COPIED_AND_DROPPED: &str = r#"use std.fmt
+use std.mem
+use std.sync
+use std.vec
+type G = { m: sync.Mutex = sync.Mutex {}, n: i64 = 0 }
+type R = { l: sync.RwLock = sync.RwLock {}, n: i64 = 0 }
+type Many = { l: [2]sync.Mutex = [sync.Mutex {}; 2], n: i64 = 0 }
+type Held = | Lock(sync.Mutex) | None
+type K = { g: G }
+type E = | Bad
+var GG = G {}
+fn made() -> G { return G { n: 1 } }
+fn left_behind() -> G ! E {
+    var g = G {}
+    g.n = 2
+    return ok(g)
+}
+fn given_back() -> G {
+    return GG // !
+}
+fn behind(p: *G) -> G {
+    return p.* // !
+}
+fn each(a: []G) {
+    loop g in a { fmt.println("{}", g.n) } // !
+    loop &g in a { g.n = 1 }
+}
+fn in_values(p: *G, b: bool) {
+    var a = [p.*] // !
+    a[0].n = 1
+    let t = (p.*, 1) // !
+    var k = K { g: p.* } // !
+    k.g.n = t.1
+    let o: ?G = p.* // !
+    if o == null { return }
+    var c = if b { p.* } else { made() } // !
+    c.n = 2
+}
+fn matched(o: *?G, h: *Held) {
+    match o.* {
+        null => {}
+        g => fmt.println("{}", g.n)
+    } // ^
+    match h.* { Lock(&l) => l.lock()  None => {} }
+}
+fn others(r: *R, m: *Many, h: *Held) {
+    let a = r.* // !
+    let b = m.* // !
+    let c = h.* // !
+    fmt.println("{} {}", a.n, b.n)
+    match c { Lock(_) => {}  None => {} }
+}
+fn list() -> vec.Vec[i64] { return vec.Vec.new[i64](&mem.heap) }
+fn maybe(b: bool) -> ?vec.Vec[i64] { return if b { list() } else { null } }
+fn may(b: bool) -> vec.Vec[i64] ! E {
+    if b { return err(E.Bad) }
+    return ok(list())
+}
+fn pair() -> (vec.Vec[i64], i64) { return (list(), 1) }
+fn choose(b: bool) {
+    let v = if b { list() } else { list() } // !
+    let w = match v.len { 0 => list()  _ => list() } // !
+    fmt.println("{}", w.len)
+}
+fn may_be(b: bool) {
+    let v = maybe(b) // !
+    if v == null { return }
+    fmt.println("{}", v.len)
+}
+fn may_be_freed(b: bool) {
+    var v = maybe(b)
+    if v != null { v.free() }
+}
+fn arms(b: bool) {
+    match may(b) {
+        ok(v) => fmt.println("{}", v.len)
+        err(_) => {}
+    } // ^
+    match may(b) {
+        ok(v) => {
+            var it = v
+            it.free()
+        }
+        err(_) => {}
+    }
+}
+fn in_a_pair() {
+    let (v, n) = pair() // !
+    fmt.println("{} {}", v.len, n)
+}
+fn nameless() {
+    fmt.println("{}", list().len) // !
+    list().push(1) // !
+}
+fn beside(v: *vec.Vec[i64]) -> vec.Vec[i64] { return vec.Vec.new[i64](v.alloc) }
+fn in_an_arena() {
+    var room = mem.Arena.new(&mem.heap)
+    defer room.destroy()
+    var v = vec.Vec.new[i64](&room)
+    v.push(1)
+    var w = beside(&v)
+    w.push(vec.Vec.new[i64](&room).len)
+}
+fn no_hints(n: i32) -> i64 {
+    let _spare = n
+    if n > 0 {
+        let _spare = 1
+        return n as i64
+    }
+    return 0
+}
+fn main() {
+    var none: ?G = null
+    matched(&none, &Held.None)
+}
+"#;
+
+#[test]
+fn a_lock_copied_and_a_value_dropped_are_seen_however_it_is_done() {
+    // BUG 847.
+    let dir = std::env::temp_dir().join(format!("strata_rails_static_copies_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("w.str"), COPIED_AND_DROPPED).unwrap();
+    let out = Command::new(RAILS).args(["--static", "w.str"]).current_dir(&dir).env("STRATA_HOME", home()).env("STRATA_RAILS_COMPILER_BUILD", strata::BUILD).output().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    let err = String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n");
+    let mut found: Vec<usize> = err.lines().filter_map(|l| l.strip_prefix("rails static: finding: w.str:")?.split(':').next()?.parse().ok()).collect();
+    found.dedup();
+    let lines: Vec<&str> = COPIED_AND_DROPPED.lines().collect();
+    // One of a `match` is told where the `match` begins, three lines up.
+    let want: Vec<usize> = (0..lines.len()).filter_map(|i| if lines[i].ends_with("// !") { Some(i + 1) } else { lines[i].ends_with("// ^").then(|| i - 2) }).collect();
+    assert_eq!(found, want, "{err}");
+    assert!(err.contains(" 0 hints"), "{err}");
 }

@@ -1,0 +1,571 @@
+//! BLAKE3: a sum of any length, with a key or without, the quickest there is here for long data. To name things by what is in them, to
+//! see whether they changed, and to prove with a key who made them.
+//!
+//!     let d = blake3.sum[32](data)                       // of all at once
+//!     var h = blake3.Blake3.new()                        // or as it comes
+//!     h.update(part)
+//!     h.finish(out[..])                                  // as many bytes as `out` has
+//!
+//!     var h = blake3.Blake3.keyed(&key)                  // only who has the key gets the same
+//!     var h = blake3.Blake3.deriving("my program 2026 what it is for")    // then `update` with a secret, and `finish` gives a key
+//!
+//! 32 bytes are enough against anybody; a longer answer begins with the shorter one, and is no stronger. Compare what was made with a key by
+//! `std.bytes.eq_constant_time`. Not for passwords: `kit.crypto.password`.
+//!
+//! Time and places tell nothing of the key and the data, only how long they are. i5-9600K: up to 64 bytes 131 ns, 1 KB 1,600, long data 2,400 MB/s.
+
+use std.bits
+use std.math
+use std.mem
+use kit.crypto.raw.wipe
+
+let IV: [8]u32 = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+]
+
+// Which word of a block is taken when: each round the last one's order put through one and the same change.
+fn orders() -> [7][16]u8 {
+    let change: [16]i64 = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8]
+    var out: [7][16]u8 = [[0; 16]; 7]
+    loop i in 0..16 {
+        out[0][i] = i as u8
+    }
+    loop r in 1..7 {
+        loop i in 0..16 {
+            out[r][i] = out[r - 1][change[i]]
+        }
+    }
+    return out
+}
+
+// Worked out when compiling.
+let ORDER: [7][16]u8 = orders()
+
+// What a block is: the first or the last of its piece, a joint of two sums, the last of all; and what the whole is.
+let FIRST: u32 = 1
+
+let LAST: u32 = 2
+
+let JOINT: u32 = 4
+
+let ROOT: u32 = 8
+
+let KEYED: u32 = 16
+
+let CONTEXT: u32 = 32
+
+let SECRET: u32 = 64
+
+// Data is cut into pieces of 1,024 bytes, and their sums are joined two by two.
+let PIECE: i64 = 1024
+
+type Sum = [8]u32
+
+type Four = [4]u32
+
+fn turned(x: Four, n: u32) -> Four {
+    return (x >> n) | (x << (32 - n))
+}
+
+// A row's words moved on by one, two and three places. By way of `f32`s, for of those it is one instruction (PERFORMANCE 211).
+fn on1(x: Four) -> Four {
+    var y = x
+    var z = (&y as *[4]f32).yzwx
+    return (&z as *Four).*
+}
+
+fn on2(x: Four) -> Four {
+    var y = x
+    var z = (&y as *[4]f32).zwxy
+    return (&z as *Four).*
+}
+
+fn on3(x: Four) -> Four {
+    var y = x
+    var z = (&y as *[4]f32).wxyz
+    return (&z as *Four).*
+}
+
+// One block, as BLAKE3 has it before its two halves are put together.
+fn block(sum: *Sum, m: ^u32, number: u64, len: i64, flags: u32) -> [4]Four {
+    let from = ^sum[0] as ^Four
+    var a = from[0]
+    var b = from[1]
+    var c = (^IV[0] as ^Four)[0]
+    var d = [number as u32, (number >> 32) as u32, len as u32, flags]
+    loop r in 0..7 {
+        let o = ^ORDER[r][0]
+        a = a +% [m[o[0] as i64], m[o[2] as i64], m[o[4] as i64], m[o[6] as i64]] +% b
+        d = turned(d ^ a, 16)
+        c = c +% d
+        b = turned(b ^ c, 12)
+        a = a +% [m[o[1] as i64], m[o[3] as i64], m[o[5] as i64], m[o[7] as i64]] +% b
+        d = turned(d ^ a, 8)
+        c = c +% d
+        b = turned(b ^ c, 7)
+        b = on1(b)
+        c = on2(c)
+        d = on3(d)
+        a = a +% [m[o[8] as i64], m[o[10] as i64], m[o[12] as i64], m[o[14] as i64]] +% b
+        d = turned(d ^ a, 16)
+        c = c +% d
+        b = turned(b ^ c, 12)
+        a = a +% [m[o[9] as i64], m[o[11] as i64], m[o[13] as i64], m[o[15] as i64]] +% b
+        d = turned(d ^ a, 8)
+        c = c +% d
+        b = turned(b ^ c, 7)
+        b = on3(b)
+        c = on2(c)
+        d = on1(d)
+    }
+    return [a, b, c, d]
+}
+
+fn folded(sum: *Sum, m: ^u32, number: u64, len: i64, flags: u32) -> Sum {
+    let v = block(sum, m, number, len, flags)
+    var out: [2]Four = [v[0] ^ v[2], v[1] ^ v[3]]
+    return (^out[0] as *Sum).*
+}
+
+// Eight blocks side by side: number `i` of each row is of block `i`.
+type Row = [8]u32
+
+fn by(x: Row, n: u32) -> Row {
+    return (x >> n) | (x << (32 - n))
+}
+
+fn eight(sums: *[8]Row, m: *[16]Row, low: *Row, high: *Row, flags: u32) {
+    var v0 = sums[0]
+    var v1 = sums[1]
+    var v2 = sums[2]
+    var v3 = sums[3]
+    var v4 = sums[4]
+    var v5 = sums[5]
+    var v6 = sums[6]
+    var v7 = sums[7]
+    sums[0] = [IV[0]; 8]
+    sums[1] = [IV[1]; 8]
+    sums[2] = [IV[2]; 8]
+    sums[3] = [IV[3]; 8]
+    var v12 = low.*
+    var v13 = high.*
+    var v14: Row = [64; 8]
+    var v15: Row = [flags; 8]
+    loop r in 0..7 {
+        let o = ^ORDER[r][0]
+        v0 = v0 +% m[o[0] as i64] +% v4
+        v1 = v1 +% m[o[2] as i64] +% v5
+        v2 = v2 +% m[o[4] as i64] +% v6
+        v3 = v3 +% m[o[6] as i64] +% v7
+        v12 = by(v12 ^ v0, 16)
+        v13 = by(v13 ^ v1, 16)
+        v14 = by(v14 ^ v2, 16)
+        v15 = by(v15 ^ v3, 16)
+        sums[0] = sums[0] +% v12
+        sums[1] = sums[1] +% v13
+        sums[2] = sums[2] +% v14
+        sums[3] = sums[3] +% v15
+        v4 = by(v4 ^ sums[0], 12)
+        v5 = by(v5 ^ sums[1], 12)
+        v6 = by(v6 ^ sums[2], 12)
+        v7 = by(v7 ^ sums[3], 12)
+        v0 = v0 +% m[o[1] as i64] +% v4
+        v1 = v1 +% m[o[3] as i64] +% v5
+        v2 = v2 +% m[o[5] as i64] +% v6
+        v3 = v3 +% m[o[7] as i64] +% v7
+        v12 = by(v12 ^ v0, 8)
+        v13 = by(v13 ^ v1, 8)
+        v14 = by(v14 ^ v2, 8)
+        v15 = by(v15 ^ v3, 8)
+        sums[0] = sums[0] +% v12
+        sums[1] = sums[1] +% v13
+        sums[2] = sums[2] +% v14
+        sums[3] = sums[3] +% v15
+        v4 = by(v4 ^ sums[0], 7)
+        v5 = by(v5 ^ sums[1], 7)
+        v6 = by(v6 ^ sums[2], 7)
+        v7 = by(v7 ^ sums[3], 7)
+        v0 = v0 +% m[o[8] as i64] +% v5
+        v1 = v1 +% m[o[10] as i64] +% v6
+        v2 = v2 +% m[o[12] as i64] +% v7
+        v3 = v3 +% m[o[14] as i64] +% v4
+        v15 = by(v15 ^ v0, 16)
+        v12 = by(v12 ^ v1, 16)
+        v13 = by(v13 ^ v2, 16)
+        v14 = by(v14 ^ v3, 16)
+        sums[2] = sums[2] +% v15
+        sums[3] = sums[3] +% v12
+        sums[0] = sums[0] +% v13
+        sums[1] = sums[1] +% v14
+        v5 = by(v5 ^ sums[2], 12)
+        v6 = by(v6 ^ sums[3], 12)
+        v7 = by(v7 ^ sums[0], 12)
+        v4 = by(v4 ^ sums[1], 12)
+        v0 = v0 +% m[o[9] as i64] +% v5
+        v1 = v1 +% m[o[11] as i64] +% v6
+        v2 = v2 +% m[o[13] as i64] +% v7
+        v3 = v3 +% m[o[15] as i64] +% v4
+        v15 = by(v15 ^ v0, 8)
+        v12 = by(v12 ^ v1, 8)
+        v13 = by(v13 ^ v2, 8)
+        v14 = by(v14 ^ v3, 8)
+        sums[2] = sums[2] +% v15
+        sums[3] = sums[3] +% v12
+        sums[0] = sums[0] +% v13
+        sums[1] = sums[1] +% v14
+        v5 = by(v5 ^ sums[2], 7)
+        v6 = by(v6 ^ sums[3], 7)
+        v7 = by(v7 ^ sums[0], 7)
+        v4 = by(v4 ^ sums[1], 7)
+    }
+    sums[0] = v0 ^ sums[0]
+    sums[1] = v1 ^ sums[1]
+    sums[2] = v2 ^ sums[2]
+    sums[3] = v3 ^ sums[3]
+    sums[4] = v4 ^ v12
+    sums[5] = v5 ^ v13
+    sums[6] = v6 ^ v14
+    sums[7] = v7 ^ v15
+}
+
+// Eight rows by eight, columns for rows. By way of `f32`s, for of those it takes few instructions.
+fn turned_about(x: *[8]Row, out: *[8]Row) {
+    (out as *[8][8]f32).* = math.transpose((x as *[8][8]f32).*)
+}
+
+// The sums of eight whole pieces, from number `n` on. Where there are only `count`, the last is worked out again in place of those missing.
+fn pieces(key: *Sum, data: ^u8, count: i64, n: u64, flags: u32, out: *[8]Row) {
+    loop i in 0..8 {
+        out[i] = [key[i]; 8]
+    }
+    var low: Row = [0; 8]
+    var high: Row = [0; 8]
+    loop i in 0..8 {
+        low[i] = (n + i as u64) as u32
+        high[i] = ((n + i as u64) >> 32) as u32
+    }
+    var m = mem.unfilled[[16]Row]()
+    loop b in 0..16 {
+        loop half in 0..2 {
+            var x = mem.unfilled[[8]Row]()
+            loop i in 0..8 {
+                x[i] = (^data[PIECE * (if i < count { i } else { count - 1 }) + 64 * b + 32 * half] as ^Row)[0]
+            }
+            turned_about(&x, ^m[8 * half] as *[8]Row)
+        }
+        eight(
+            out,
+            &m,
+            &low,
+            &high,
+            flags | (if b == 0 { FIRST } else if b == 15 { LAST } else { 0 }),
+        )
+    }
+}
+
+// Sixteen sums, eight in each, joined into eight.
+fn joined(key: *Sum, a: *[8]Row, b: *[8]Row, flags: u32, out: *[8]Row) {
+    var m = mem.unfilled[[16]Row]()
+    // Sum 0 of `a` and sum 1 are the first pair.
+    loop w in 0..8 {
+        let (x, y) = (a[w], b[w])
+        m[w] = [x[0], x[2], x[4], x[6], y[0], y[2], y[4], y[6]]
+        m[8 + w] = [x[1], x[3], x[5], x[7], y[1], y[3], y[5], y[7]]
+    }
+    loop i in 0..8 {
+        out[i] = [key[i]; 8]
+    }
+    var none: Row = [0; 8]
+    eight(out, &m, &none, &none, flags | JOINT)
+}
+
+// `count` whole pieces, 8 or twice, four times that and so on, down to eight sums.
+fn many(key: *Sum, data: ^u8, count: i64, n: u64, flags: u32, out: *[8]Row) {
+    if count == 8 {
+        pieces(key, data, 8, n, flags, out)
+        return
+    }
+    let half = count / 2
+    var a = mem.unfilled[[8]Row]()
+    var b = mem.unfilled[[8]Row]()
+    many(key, data, half, n, flags, &a)
+    many(key, ^data[half * PIECE], half, n + half as u64, flags, &b)
+    joined(key, &a, &b, flags, out)
+}
+
+/// A sum under way.
+up type Blake3 = {
+    key: [8]u32,
+    flags: u32,
+    /// The piece that is being filled: its sum so far, its last block, how much of that there is, and how many went before it.
+    sum: [8]u32,
+    block: [64]u8 = [0; 64],
+    held: i64 = 0,
+    blocks: i64 = 0,
+    /// How many whole pieces went before, and what their sums were joined into: one for each bit set in that number, the greatest first.
+    done: u64 = 0,
+    sums: [54][8]u32,
+    depth: i64 = 0,
+}
+
+fn begun(key: [8]u32, flags: u32) -> Blake3 {
+    return Blake3 { key, flags, sum: key, sums: mem.unfilled[[54][8]u32]() }
+}
+
+/// Without a key.
+up fn Blake3.new() -> Blake3 {
+    return begun(IV, 0)
+}
+
+/// With a key, which makes of it a proof.
+up fn Blake3.keyed(key: *[32]u8) -> Blake3 {
+    var words: [8]u32 = [0; 8]
+    mem.copy_bytes(^words[0] as ^u8, ^key[0], 32)
+    return begun(words, KEYED)
+}
+
+// Puts the sum of 2^k pieces to those there are, `done` being how many went before it: two of one size are joined.
+fn Blake3.push(h: *Blake3, sum: Sum, count: u64) {
+    var s = sum
+    var size = count
+    loop (h.done & size) != 0 {
+        h.depth -= 1
+        var both: [2]Sum = [h.sums[h.depth], s]
+        s = folded(&h.key, ^both[0][0], 0, 64, h.flags | JOINT)
+        size <<= 1
+    }
+    h.sums[h.depth] = s
+    h.depth += 1
+    h.done += count
+}
+
+fn Blake3.mark(h: *Blake3) -> u32 {
+    return h.flags | (if h.blocks == 0 { FIRST } else { 0 })
+}
+
+/// Takes what comes next.
+up fn Blake3.update(h: *Blake3, data: []u8) {
+    var i = 0
+    loop i < data.len {
+        // A full block, and a full piece, wait until there is more: the last of all is told apart.
+        if h.held == 64 {
+            if h.blocks == 15 {
+                let s = folded(&h.sum, ^h.block[0] as ^u32, h.done, 64, h.flags | LAST)
+                h.push(s, 1)
+                h.sum = h.key
+                h.blocks = 0
+            } else {
+                h.sum = folded(&h.sum, ^h.block[0] as ^u32, h.done, 64, h.mark())
+                h.blocks += 1
+            }
+            h.held = 0
+        }
+        let left = data.len - i
+        if h.held == 0 && h.blocks == 0 && left > 2 * PIECE {
+            // As many pieces at once as make eight sums that belong together here, and leave something behind; or else up to eight pieces.
+            var eight_sums = mem.unfilled[[8]Row]()
+            var count = 8
+            var each: u64 = 1
+            if left > 8 * PIECE && (h.done & 7) == 0 {
+                loop count * 2 * PIECE < left && (h.done & (count * 2 - 1) as u64) == 0 {
+                    count *= 2
+                }
+                each = count as u64 / 8
+                many(&h.key, ^data[i], count, h.done, h.flags, &eight_sums)
+            } else {
+                count = math.min(8, (left - 1) / PIECE)
+                pieces(&h.key, ^data[i], count, h.done, h.flags, &eight_sums)
+            }
+            loop k in 0..math.min(count, 8) {
+                var s: Sum = [0; 8]
+                loop w in 0..8 {
+                    s[w] = eight_sums[w][k]
+                }
+                h.push(s, each)
+            }
+            i += count * PIECE
+            continue
+        }
+        let n = math.min(64 - h.held, left)
+        mem.copy_bytes(^h.block[h.held], ^data[i], n)
+        h.held += n
+        i += n
+    }
+}
+
+/// Fills `out`, whatever its length, and wipes what it kept.
+up fn Blake3.finish(h: *Blake3, out: []u8) {
+    loop i in h.held..64 {
+        h.block[i] = 0
+    }
+    var sum = h.sum
+    var words: [16]u32 = [0; 16]
+    mem.copy_bytes(^words[0] as ^u8, ^h.block[0], 64)
+    var (number, len, flags) = (h.done, h.held, h.mark() | LAST)
+    loop h.depth > 0 {
+        let s = folded(&sum, ^words[0], number, len, flags)
+        h.depth -= 1
+        loop i in 0..8 {
+            words[i] = h.sums[h.depth][i]
+            words[8 + i] = s[i]
+        }
+        sum = h.key
+        number = 0
+        len = 64
+        flags = h.flags | JOINT
+    }
+    var at = 0
+    var turn: u64 = 0
+    loop at < out.len {
+        var v = block(&sum, ^words[0], turn, len, flags | ROOT)
+        v[0] = v[0] ^ v[2]
+        v[1] = v[1] ^ v[3]
+        v[2] = v[2] ^ (^sum[0] as ^Four)[0]
+        v[3] = v[3] ^ (^sum[4] as ^Four)[0]
+        let n = math.min(out.len - at, 64)
+        mem.copy_bytes(^out[at], ^v[0] as ^u8, n)
+        at += n
+        turn += 1
+    }
+    wipe.bytes((^h.key[0] as ^u8)[0..32])
+    wipe.bytes((^h.sum[0] as ^u8)[0..32])
+    wipe.bytes(h.block[..])
+    // (Of the sums there were never more than `done` has bits, and one that waited to be joined.)
+    wipe.bytes(
+        (^h.sums[0][0] as ^u8)[0..32 * (if h.done == 0 { 0 } else { 65 - bits.clz(h.done) })],
+    )
+}
+
+/// For a key made of a secret, which is then given to `update`. `context` says what the key is for, the same in every run and in no other
+/// program: it is written into the source, and nothing from outside goes into it.
+up fn Blake3.deriving(context: str) -> Blake3 {
+    var h = begun(IV, CONTEXT)
+    h.update(^context[..])
+    var words: [8]u32 = [0; 8]
+    h.finish((^words[0] as ^u8)[0..32])
+    return begun(words, SECRET)
+}
+
+/// The sum of `data` in `N` bytes, 32 for all but special needs.
+up fn sum[N: i64](data: []u8) -> [N]u8 {
+    var h = Blake3.new()
+    h.update(data)
+    var out: [N]u8 = [0; N]
+    h.finish(out[..])
+    return out
+}
+
+test use std.hex
+test use kit.crypto.steady
+
+test fn is(b: []u8, h: str) -> bool {
+    var room: [64]u8 = [0; 64]
+    hex.encode_into(b, room[..])
+    return room[0..2 * b.len] as str == h
+}
+
+test var counted: [300000]u8 = [0; 300000]
+
+test fn count_up() {
+    loop i in 0..300000 {
+        counted[i] = (i * 7 + i / 251 + 3) as u8
+    }
+}
+
+test "nothing, and either side of where pieces and joints end: what Zig's makes of the same" {
+    count_up()
+    let none = sum[32]("")
+    assert(is(none[..], "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"))
+    let sizes = [1023, 1024, 1025, 8192, 8193, 16384, 16385, 131072, 131073]
+    let sums = [
+        "19336a8678115d45f06592574582e24a461b34cca828721841d66ea1786568b1",
+        "41fd40472ce2fca4fe77f666fef82b89a803247ce9bd83f55393410577fd8828",
+        "8f8bb4c033be8d3986c53e6db442dd7b3886e9c462785596e0661aa5500bea18",
+        "cbe38f36e1a05e21e85c766db80ab810b33a09b5e763bdd5ce3e0f5469f3f626",
+        "7be5f1d05f6f1685400891de40f56965d8b56a045a1490c8d0e232e4430de307",
+        "c2883f2439e3d94cbed7145368a432228976bb6df09e3d1d8ce0ff0abb06c7e2",
+        "6a07a60003b266fa4ae6024dca34e114ce6173e12347c3f663c24a455fec5de1",
+        "60136fc14f86cff03bf5fe8e00e0580620e807f3576478d6ee48b5315f46b46b",
+        "972e8dd48935f549e9a27d6719ef013e8652ed892140ac80aea2872ef1fe6b6c",
+    ]
+    loop i, n in sizes[..] {
+        let d = sum[32](counted[0..n])
+        assert(is(d[..], sums[i]))
+    }
+}
+
+test "88 lengths to 300,000, bare, with a key and for a key, 200 bytes long: what Zig's makes of the same" {
+    count_up()
+    var key: [32]u8 = [0; 32]
+    loop i in 0..32 {
+        key[i] = (i * 5 + 1) as u8
+    }
+    var all = Blake3.new()
+    var out: [200]u8 = [0; 200]
+    var n = 0
+    loop n <= 300000 {
+        var a = Blake3.new()
+        a.update(counted[0..n])
+        a.finish(out[..])
+        all.update(out[..])
+        var b = Blake3.keyed(&key)
+        b.update(counted[0..n])
+        b.finish(out[0..32])
+        all.update(out[0..32])
+        var c = Blake3.deriving("kit.crypto 2026 a test")
+        c.update(counted[0..n])
+        c.finish(out[0..32])
+        all.update(out[0..32])
+        n += 1 + n / 9
+    }
+    all.finish(out[0..32])
+    assert(is(out[0..32], "3ec978af8e320dea7ee3d8ca697d78f9a04ec09cf281302fcbb5da251535fef8"))
+}
+
+test "in parts of any size it is the same" {
+    count_up()
+    let whole = sum[32](counted[0..100000])
+    loop part in [1, 63, 64, 65, 1000, 1024, 5000, 8192, 8193, 40000][..] {
+        // (A byte at a time is slow under `rails`.)
+        let to = if part == 1 { 3000 } else { 100000 }
+        let want = if part == 1 { sum[32](counted[0..3000]) } else { whole }
+        var h = Blake3.new()
+        var at = 0
+        loop at < to {
+            let n = math.min(part, to - at)
+            h.update(counted[at..at + n])
+            at += n
+        }
+        var out: [32]u8 = [0; 32]
+        h.finish(out[..])
+        assert(out == want)
+    }
+}
+
+test "finish leaves nothing" {
+    count_up()
+    var h = Blake3.keyed(^counted[0] as *[32]u8)
+    // 7 pieces and more: three sums are kept, and there were four.
+    h.update(counted[0..7500])
+    var out: [32]u8 = [0; 32]
+    h.finish(out[..])
+    assert(h.key == [0; 8] && h.sum == [0; 8] && h.block == [0; 64])
+    loop i in 0..4 {
+        assert(h.sums[i] == [0; 8])
+    }
+}
+
+test var kept: u8 = 0
+
+test fn proved(k: *[32]u8) {
+    var h = Blake3.keyed(k)
+    h.update(k[..])
+    var out: [32]u8 = [0; 32]
+    h.finish(out[..])
+    kept ^= out[0]
+}
+
+test "nothing is told of the key or the data" {
+    let keys = steady.some[32]()
+    assert(steady.same(proved, keys[..]))
+}

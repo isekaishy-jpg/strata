@@ -1,0 +1,714 @@
+//! Keeping something secret under a key, and knowing that nobody has altered it: a text in one call, a file as it is written and read.
+//! Where the key is a password, `kit.crypto.password` makes one of it; where only somebody else is to read it, `kit.crypto.box`.
+//!
+//!     var key = seal.Key.new()                                  // from the system; keep `key.bytes` where nobody else reads
+//!     defer key.wipe()
+//!     let sealed = seal.seal(&key, text, "letter 12", alloc)
+//!     let back = seal.open(&key, sealed, "letter 12", alloc) catch { ... }   // `Forged`: another key or header, or altered
+//!
+//!     var w = seal.Writer.new(&key, file, "backup", alloc)       // over any `io.Writer`
+//!     defer w.free()
+//!     w.write_some(part)
+//!     w.finish() catch { ... }                                   // without it a `Reader` says at the end that there is more
+//!
+//! **What is promised.** Without the key nothing is learnt but the length. What was altered, cut short or put together from others is
+//! `Forged`. Any number of texts may be sealed under one key. Time and places tell nothing of the key or the text. Nobody can make
+//! something that opens under two keys, unless they may choose the header too. **What is not:** that a text is new. An old one, sent once more, opens
+//! once more: put a number or a time in the header where that matters.
+//!
+//! The header is not hidden and not kept: whoever opens has to know it. It says what this is, so that a sealed thing cannot be put
+//! where another belongs. It may be empty.
+//!
+//! The cipher is AEGIS-256 (RFC 10032), so a program that calls this does not start on a processor without AES, and says so. What is sealed is
+//! laid out in one way, whether by `seal` or by a `Writer`:
+//!
+//!     24 random bytes, then the text in pieces of 65,536 bytes, the last as long as what is left, each with its tag of 32 bytes behind it.
+//!     A piece's nonce is those 24 bytes and then its number, from 0, as a `u64` with the lowest byte first and the top bit set in the last.
+//!     The header goes with the first piece. Only a text of no bytes has an empty piece.
+//!
+//! i5-9600K: 16 bytes sealed in 100 ns, 60 of them the system's for the random bytes, and opened in 135; long texts sealed at 9,000 MB/s and
+//! opened at 4,000, as each piece is gone over twice.
+
+use std.io
+use std.mem
+use std.rand
+use kit.crypto.raw.aegis
+use kit.crypto.raw.wipe
+
+/// How much of a text is sealed at a time.
+let PIECE: i64 = 65536
+
+let START: i64 = 24
+
+let TAG: i64 = 32
+
+/// What 32 random bytes open. Whoever has them has everything sealed under them.
+up type Key = {
+    bytes: [32]u8,
+}
+
+/// One from the system, which nobody can guess.
+up fn Key.new() -> Key {
+    var k = Key { bytes: [0; 32] }
+    rand.fill_secure(k.bytes[..])
+    return k
+}
+
+/// Puts zeros where the key was, which the compiler never leaves out.
+up fn Key.wipe(k: *Key) {
+    wipe.bytes(k.bytes[..])
+}
+
+/// It is not what was sealed under this key and this header. Why, it does not say: that would help who forges.
+up type SealErr =
+    | Forged
+
+/// How many bytes a text of `n` is when sealed: 56 more, and 32 for every 65,536 past the first.
+up fn sealed_len(n: i64) -> i64 {
+    return START + n + TAG * (if n == 0 { 1 } else { (n + PIECE - 1) / PIECE })
+}
+
+/// How many bytes the text is that `n` sealed bytes hold; `null` if nothing sealed is that long.
+up fn opened_len(n: i64) -> ?i64 {
+    let left = n - START
+    if left < TAG {
+        return null
+    }
+    let pieces = (left + PIECE + TAG - 1) / (PIECE + TAG)
+    let text = left - pieces * TAG
+    // The last has at least one byte, unless it is the first.
+    return if sealed_len(text) == n && text >= 0 { text } else { null }
+}
+
+fn nonce_of(start: *[24]u8, number: i64, last: bool) -> [32]u8 {
+    var n: [32]u8 = [0; 32]
+    mem.copy_bytes(^n[0], ^start[0], START)
+    (^n[24] as *u64).* = number as u64 | (if last { 1 << 63 } else { 0 })
+    return n
+}
+
+// One piece, to `to`, with its tag behind it.
+fn put(key: *Key, start: *[24]u8, number: i64, last: bool, header: []u8, text: []u8, to: []u8) {
+    var nonce = nonce_of(start, number, last)
+    var tag = aegis.seal(
+        &key.bytes,
+        &nonce,
+        if number == 0 { header } else { header[0..0] },
+        text,
+        to[0..text.len],
+    )
+    mem.copy_bytes(^to[text.len], ^tag[0], TAG)
+}
+
+fn seal_from(key: *Key, start: *[24]u8, header: []u8, text: []u8, to: []u8) {
+    mem.copy_bytes(^to[0], ^start[0], START)
+    var (i, o, number) = (0, START, 0)
+    loop {
+        let n = if text.len - i > PIECE { PIECE } else { text.len - i }
+        let last = i + n == text.len
+        put(key, start, number, last, header, text[i..i + n], to[o..o + n + TAG])
+        if last {
+            return
+        }
+        i += n
+        o += n + TAG
+        number += 1
+    }
+}
+
+/// `text` sealed, `sealed_len(text.len)` bytes at the front of `to`, which has to be as long and lie apart from `text`: those bytes.
+up fn seal_into(key: *Key, text: []u8, header: []u8, to: []u8) -> []u8 {
+    let n = sealed_len(text.len)
+    if to.len < n {
+        panic("seal.seal_into: `to` is shorter than `sealed_len` says")
+    }
+    var start: [24]u8 = [0; 24]
+    rand.fill_secure(start[..])
+    seal_from(key, &start, header, text, to)
+    return to[0..n]
+}
+
+/// `text` sealed, in bytes of `alloc`.
+up fn seal(key: *Key, text: []u8, header: []u8, alloc: mem.Allocator) -> []u8 {
+    let n = sealed_len(text.len)
+    return seal_into(key, text, header, mem.alloc_bytes(alloc, n)[0..n])
+}
+
+// All pieces, in the first round only looked at, and in the second written.
+fn opened(key: *Key, sealed: []u8, header: []u8, to: []u8, look: bool) -> bool {
+    let start = sealed.ptr as *[24]u8
+    var (i, o, number) = (START, 0, 0)
+    loop {
+        let left = sealed.len - i - TAG
+        let n = if left > PIECE { PIECE } else { left }
+        let last = n == left
+        var nonce = nonce_of(start, number, last)
+        let head = if number == 0 { header } else { header[0..0] }
+        let text = sealed[i..i + n]
+        if look {
+            if !aegis.right(&key.bytes, &nonce, head, text, sealed[i + n..i + n + TAG]) {
+                return false
+            }
+        } else {
+            aegis.plain(&key.bytes, &nonce, head, text, to[o..o + n])
+        }
+        if last {
+            return true
+        }
+        i += n + TAG
+        o += n
+        number += 1
+    }
+}
+
+/// The text of `sealed`, at the front of `to`, which has to have room for `opened_len(sealed.len)` bytes and lie apart from `sealed`. All of
+/// it is proved before any is written: after `Forged`, `to` is as it was.
+up fn open_into(key: *Key, sealed: []u8, header: []u8, to: []u8) -> []u8 ! SealErr {
+    let n = match opened_len(sealed.len) {
+        null => return err(SealErr.Forged)
+        n => n
+    }
+    if to.len < n {
+        panic("seal.open_into: `to` is shorter than `opened_len` says")
+    }
+    if !opened(key, sealed, header, to, true) {
+        return err(SealErr.Forged)
+    }
+    let _ = opened(key, sealed, header, to, false)
+    return ok(to[0..n])
+}
+
+/// The text of `sealed`, in bytes of `alloc`, which is asked for nothing if it is forged.
+up fn open(key: *Key, sealed: []u8, header: []u8, alloc: mem.Allocator) -> []u8 ! SealErr {
+    let n = match opened_len(sealed.len) {
+        null => return err(SealErr.Forged)
+        n => n
+    }
+    if !opened(key, sealed, header, [], true) {
+        return err(SealErr.Forged)
+    }
+    let to = mem.alloc_bytes(alloc, n)[0..n]
+    let _ = opened(key, sealed, header, to, false)
+    return ok(to)
+}
+
+/// Seals what is written to it, and writes that to another. It keeps 64 KB of `alloc`.
+up type Writer = {
+    to: io.Writer,
+    key: Key,
+    start: [24]u8,
+    header: []u8,
+    alloc: mem.Allocator,
+    room: []u8,
+    held: i64 = 0,
+    number: i64 = 0,
+    failed: bool = false,
+    done: bool = false,
+}
+
+/// `header` has to stay until the first piece is written, which is after 65,536 bytes or at `finish`.
+up fn Writer.new(key: *Key, to: io.Writer, header: []u8, alloc: mem.Allocator) -> Writer {
+    var w = Writer {
+        to,
+        key: key.*,
+        start: [0; 24],
+        header,
+        alloc,
+        room: mem.alloc_bytes(alloc, PIECE + TAG)[0..PIECE + TAG],
+    }
+    rand.fill_secure(w.start[..])
+    return w
+}
+
+/// Gives back its room, and wipes it and its key. It does not finish.
+up fn Writer.free(w: *Writer) {
+    wipe.bytes(w.room)
+    w.key.wipe()
+    mem.free_array(w.alloc, w.room.ptr, w.room.len)
+}
+
+fn Writer.pass(w: *Writer, b: []u8) {
+    var at = 0
+    loop at < b.len && !w.failed {
+        let n = w.to.write_some(b[at..b.len])
+        if n <= 0 {
+            w.failed = true
+        }
+        at += n
+    }
+}
+
+fn Writer.piece(w: *Writer, last: bool) {
+    if w.number == 0 {
+        w.pass(w.start[..])
+    }
+    put(&w.key, &w.start, w.number, last, w.header, w.room[0..w.held], w.room)
+    w.pass(w.room[0..w.held + TAG])
+    w.held = 0
+    w.number += 1
+}
+
+/// Takes all of `b`, or nothing once the other has stopped taking, which `finish` tells.
+up fn Writer.write_some(w: *Writer, b: []u8) -> i64 {
+    if w.done {
+        panic("seal.Writer: written to after `finish`")
+    }
+    var at = 0
+    loop at < b.len {
+        // A full piece waits until there is more, for only then is it not the last.
+        if w.held == PIECE {
+            w.piece(false)
+        }
+        if w.failed {
+            return 0
+        }
+        let n = if b.len - at < PIECE - w.held { b.len - at } else { PIECE - w.held }
+        mem.copy_bytes(^w.room[w.held], ^b[at], n)
+        w.held += n
+        at += n
+    }
+    return b.len
+}
+
+/// Writes the last piece, without which what was written is `Forged`. It fails if the other writer took less than all.
+up fn Writer.finish(w: *Writer) -> void ! io.IoErr {
+    if w.done {
+        panic("seal.Writer: finished twice")
+    }
+    w.done = true
+    if !w.failed {
+        w.piece(true)
+    }
+    return if w.failed { err(io.IoErr.Failed) } else { ok() }
+}
+
+/// The text of what is sealed in another reader. It keeps 64 KB of `alloc`.
+///
+/// Each piece is given out once it is proved. That the end has been cut off it can only say when it comes there: what it gave until then is
+/// right, but not all. Whoever must not act on a part has to read to the end first, or use `open`.
+up type Reader = {
+    from: io.Reader,
+    key: Key,
+    start: [24]u8,
+    header: []u8,
+    alloc: mem.Allocator,
+    room: []u8,
+    /// Of `room`: what is given out next, up to where, and up to where there are bytes at all.
+    at: i64 = 0,
+    end: i64 = 0,
+    filled: i64 = 0,
+    number: i64 = 0,
+    last: bool = false,
+    forged: bool = false,
+    failed: bool = false,
+}
+
+/// `header` has to stay until the first bytes are read.
+up fn Reader.new(key: *Key, from: io.Reader, header: []u8, alloc: mem.Allocator) -> Reader {
+    // One byte more than a piece, to know whether it is the last.
+    let n = PIECE + TAG + 1
+    return Reader {
+        from,
+        key: key.*,
+        start: [0; 24],
+        header,
+        alloc,
+        room: mem.alloc_bytes(alloc, n)[0..n],
+    }
+}
+
+/// Gives back its room, and wipes it and its key.
+up fn Reader.free(r: *Reader) {
+    wipe.bytes(r.room)
+    r.key.wipe()
+    mem.free_array(r.alloc, r.room.ptr, r.room.len)
+}
+
+/// Whether it stopped because what it reads is not what was sealed. If not, and it stopped, the other reader did.
+up fn Reader.is_forged(r: *Reader) -> bool {
+    return r.forged
+}
+
+// As much as there is, until `room` is full up to `n`.
+fn Reader.fill(r: *Reader, n: i64) -> void ! io.IoErr {
+    loop r.filled < n {
+        let got = try r.from.read_some(r.room[r.filled..n])
+        if got == 0 {
+            return ok()
+        }
+        r.filled += got
+    }
+    return ok()
+}
+
+fn Reader.next(r: *Reader) -> void ! io.IoErr {
+    if r.number == 0 {
+        try r.fill(START)
+        if r.filled < START {
+            r.forged = true
+            return err(io.IoErr.Failed)
+        }
+        mem.copy_bytes(^r.start[0], r.room.ptr, START)
+        r.filled = 0
+    }
+    try r.fill(r.room.len)
+    r.last = r.filled < r.room.len
+    let n = (if r.last { r.filled } else { r.room.len - 1 }) - TAG
+    var nonce = nonce_of(&r.start, r.number, r.last)
+    if n < 0 || n == 0 && r.number > 0 || !aegis.open(
+        &r.key.bytes,
+        &nonce,
+        if r.number == 0 { r.header } else { r.header[0..0] },
+        r.room[0..n],
+        r.room[n..n + TAG],
+        r.room[0..n],
+    ) {
+        r.forged = true
+        return err(io.IoErr.Failed)
+    }
+    r.at = 0
+    r.end = n
+    r.number += 1
+    return ok()
+}
+
+/// The next bytes of the text, as many as there are at once and `buf` has room for; 0 at the end, once all of it was right.
+up fn Reader.read_some(r: *Reader, buf: []u8) -> i64 ! io.IoErr {
+    if buf.len == 0 {
+        return ok(0)
+    }
+    if r.failed {
+        return err(io.IoErr.Failed)
+    }
+    if r.at == r.end {
+        if r.last {
+            return ok(0)
+        }
+        // The byte past the piece that was given out is the first of the next.
+        if r.number > 0 {
+            r.room[0] = r.room[r.room.len - 1]
+            r.filled = 1
+        }
+        r.next() catch |e| {
+            r.failed = true
+            return err(e)
+        }
+    }
+    let n = if r.end - r.at < buf.len { r.end - r.at } else { buf.len }
+    mem.copy_bytes(buf.ptr, ^r.room[r.at], n)
+    r.at += n
+    return ok(n)
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+test use std.bytes
+test use std.buf
+test use std.testing
+test use kit.crypto.steady
+
+test let WHOLE: i64 = PIECE + TAG
+
+test fn filled(n: i64) -> []u8 {
+    let d = mem.alloc_bytes(&testing.alloc, n)[0..n]
+    loop i in 0..n {
+        d[i] = (i * i * 7 + i / 251) as u8
+    }
+    return d
+}
+
+test fn give(b: []u8) {
+    mem.free_array(&testing.alloc, b.ptr, b.len)
+}
+
+test let LENGTHS: [10]i64 = [
+    0,
+    1,
+    16,
+    100,
+    PIECE - 1,
+    PIECE,
+    PIECE + 1,
+    2 * PIECE - 1,
+    2 * PIECE,
+    2 * PIECE + 777,
+]
+
+test "lengths" {
+    loop n in LENGTHS[..] {
+        let m = sealed_len(n)
+        assert(match opened_len(m) {
+            null => false
+            x => x == n
+        })
+    }
+    loop n in 0..56 {
+        assert(opened_len(n) == null)
+    }
+    // A last piece of no bytes, or of less than its tag.
+    loop n in 1..33 {
+        assert(opened_len(START + WHOLE + n - 1) == null || n == 1)
+    }
+    assert(opened_len(START + WHOLE + TAG + 1) != null)
+}
+
+test "there and back, in one call and in parts" {
+    var key = Key.new()
+    loop n in LENGTHS[..] {
+        let text = filled(n)
+        defer give(text)
+        let sealed = seal(&key, text, "head", &testing.alloc)
+        defer give(sealed)
+        assert(sealed.len == sealed_len(n))
+        let back = open(&key, sealed, "head", &testing.alloc) catch []
+        defer give(back)
+        assert(back as str == text as str)
+        // Written in parts of every size, and opened in one; read in parts what was sealed in one.
+        var out = buf.ByteBuf.new(&testing.alloc)
+        defer out.free()
+        var w = Writer.new(&key, &out, "head", &testing.alloc)
+        var (at, step) = (0, 1)
+        loop at < n {
+            let k = if n - at < step { n - at } else { step }
+            assert(w.write_some(text[at..at + k]) == k)
+            at += k
+            step = step * 3 + 1
+        }
+        w.finish() catch {
+            assert(false)
+        }
+        w.free()
+        assert(out.slice().len == sealed.len)
+        let other = open(&key, out.slice(), "head", &testing.alloc) catch []
+        defer give(other)
+        assert(other as str == text as str)
+        var from = io.Bytes { left: sealed }
+        var r = Reader.new(&key, &from, "head", &testing.alloc)
+        defer r.free()
+        at = 0
+        step = 1
+        var room = filled(40000)
+        defer give(room)
+        loop {
+            let k = if step > room.len { room.len } else { step }
+            let got = r.read_some(room[0..k]) catch -1
+            assert(got >= 0)
+            if got == 0 {
+                break
+            }
+            assert(room[0..got] as str == text[at..at + got] as str)
+            at += got
+            step = step * 3 + 1
+        }
+        assert(at == n && !r.is_forged())
+    }
+}
+
+// Refused by `open`, which writes nothing, and by a `Reader`, which gives no more than whole pieces that are right.
+test fn refused(key: *Key, sealed: []u8, header: []u8, text: []u8) {
+    var room = filled(4 * PIECE)
+    defer give(room)
+    mem.zero_bytes(room.ptr, room.len)
+    let forged = open_into(key, sealed, header, room) catch []
+    assert(forged.len == 0 && bytes.count_byte(room, 0) == room.len)
+    var from = io.Bytes { left: sealed }
+    var r = Reader.new(key, &from, header, &testing.alloc)
+    defer r.free()
+    var at = 0
+    loop {
+        let got = r.read_some(room) catch -1
+        if got == -1 {
+            break
+        }
+        assert(got > 0 && at + got <= text.len && room[0..got] as str == text[at..at + got] as str)
+        at += got
+    }
+    assert(r.is_forged() && at < text.len || text.len == 0)
+    assert((r.read_some(room) catch -1) == -1)
+}
+
+test "what was altered is forged" {
+    var key = Key.new()
+    let sizes = [0, 100, PIECE, 2 * PIECE + 777]
+    loop n in sizes[..] {
+        let text = filled(n)
+        defer give(text)
+        let sealed = seal(&key, text, "head", &testing.alloc)
+        defer give(sealed)
+        let m = sealed.len
+        // One bit, in each part of it.
+        let places = [0, 23, 24, m / 2, m - 33, m - 32, m - 1]
+        loop p in places[..] {
+            sealed[p] ^= 16
+            refused(&key, sealed, "head", text)
+            sealed[p] ^= 16
+        }
+        refused(&key, sealed, "Head", text)
+        refused(&key, sealed, "", text)
+        var other = Key.new()
+        refused(&other, sealed, "head", text)
+        // Cut off, at the edges of pieces and between.
+        let cuts = [
+            0,
+            10,
+            24,
+            55,
+            56,
+            24 + WHOLE - 1,
+            24 + WHOLE,
+            24 + WHOLE + 31,
+            24 + WHOLE + 32,
+            24 + 2 * WHOLE,
+            m - 1,
+        ]
+        loop c in cuts[..] {
+            if c < m {
+                refused(&key, sealed[0..c], "head", text)
+            }
+        }
+    }
+}
+
+test "pieces keep their place" {
+    var key = Key.new()
+    let n = 2 * PIECE + 777
+    let text = filled(n)
+    defer give(text)
+    let sealed = seal(&key, text, "head", &testing.alloc)
+    defer give(sealed)
+    let room = filled(sealed.len + WHOLE)
+    defer give(room)
+    let last = 777 + TAG
+    let start = sealed[0..24]
+    let pieces: [3][]u8 = [
+        sealed[24..24 + WHOLE],
+        sealed[24 + WHOLE..24 + 2 * WHOLE],
+        sealed[24 + 2 * WHOLE..24 + 2 * WHOLE + last],
+    ]
+    // Which pieces, in which order: left out, changed about, doubled, alone. 3 is none.
+    let orders: [12][4]i64 = [
+        [0, 1, 3, 3],
+        [0, 2, 3, 3],
+        [1, 2, 3, 3],
+        [1, 0, 2, 3],
+        [0, 0, 1, 2],
+        [0, 1, 1, 2],
+        [0, 1, 2, 2],
+        [0, 3, 3, 3],
+        [1, 3, 3, 3],
+        [2, 3, 3, 3],
+        [2, 1, 0, 3],
+        [0, 2, 1, 3],
+    ]
+    loop o in orders[..] {
+        mem.copy_bytes(room.ptr, start.ptr, 24)
+        var at = 24
+        loop i in 0..4 {
+            if o[i] < 3 {
+                mem.copy_bytes(^room[at], pieces[o[i]].ptr, pieces[o[i]].len)
+                at += pieces[o[i]].len
+            }
+        }
+        refused(&key, room[0..at], "head", text)
+        // Nor without a header, which only the first piece has.
+        refused(&key, room[0..at], "", text)
+    }
+}
+
+test "the layout is what the head of this file says" {
+    // Made by a program in Zig from those lines: key 1, 4, 7..., the 24 bytes 2, 7, 12..., header "head", and 20 bytes, and the tags of a text of 65,537.
+    var key = Key { bytes: [0; 32] }
+    var start: [24]u8 = [0; 24]
+    loop i in 0..32 {
+        key.bytes[i] = (i * 3 + 1) as u8
+    }
+    loop i in 0..24 {
+        start[i] = (i * 5 + 2) as u8
+    }
+    let text = filled(PIECE + 1)
+    defer give(text)
+    let to = filled(sealed_len(PIECE + 1))
+    defer give(to)
+    seal_from(&key, &start, "head", text[0..20], to)
+    let SHORT: [76]u8 = [
+        2, 7, 12, 17, 22, 27, 32, 37, 42, 47, 52, 57, 62, 67, 72, 77, 82, 87, 92, 97, 102, 107, 112,
+        117, 137, 194, 33, 228, 124, 176, 206, 82, 190, 62, 232, 146, 109, 55, 209, 209, 54, 124,
+        231, 143, 138, 207, 36, 149, 82, 155, 79, 57, 181, 189, 122, 57, 161, 122, 156, 108, 110,
+        114, 232, 71, 1, 108, 218, 110, 176, 117, 178, 214, 128, 245, 99, 58,
+    ]
+    assert(to[0..76] as str == SHORT[..] as str)
+    var room: [20]u8 = [0; 20]
+    let back = open_into(&key, SHORT[..], "head", room[..]) catch []
+    assert(back as str == text[0..20] as str)
+    seal_from(&key, &start, "head", text, to)
+    let FIRST: [32]u8 = [
+        98, 239, 227, 222, 174, 173, 166, 59, 213, 53, 105, 110, 240, 59, 193, 83, 7, 23, 186, 57,
+        240, 229, 178, 162, 241, 20, 59, 216, 233, 163, 48, 142,
+    ]
+    let SECOND: [33]u8 = [
+        30, 123, 223, 39, 247, 58, 36, 157, 164, 75, 66, 165, 116, 91, 231, 240, 20, 29, 125, 31,
+        26, 221, 37, 187, 53, 5, 178, 240, 54, 121, 182, 251, 7,
+    ]
+    assert(to[24 + PIECE..24 + WHOLE] as str == FIRST[..] as str)
+    assert(to[24 + WHOLE..] as str == SECOND[..] as str)
+}
+
+test type Narrow = {
+    takes: i64,
+}
+
+test fn Narrow.write_some(s: *Narrow, b: []u8) -> i64 {
+    let n = if b.len < s.takes { b.len } else { s.takes }
+    s.takes -= n
+    return n
+}
+
+test "one that stops taking is told of" {
+    var key = Key.new()
+    let text = filled(2 * PIECE)
+    defer give(text)
+    let much = [0, 23, 24, 1000, PIECE + 60, sealed_len(2 * PIECE) - 1]
+    loop n in much[..] {
+        var to = Narrow { takes: n }
+        var w = Writer.new(&key, &to, "", &testing.alloc)
+        defer w.free()
+        let _ = w.write_some(text)
+        assert(match w.finish() {
+            ok() => false
+            err(_) => true
+        })
+    }
+}
+
+test "two of the same are not alike" {
+    var key = Key.new()
+    let a = seal(&key, "the same", "", &testing.alloc)
+    defer give(a)
+    let b = seal(&key, "the same", "", &testing.alloc)
+    defer give(b)
+    assert(a[0..24] as str != b[0..24] as str && a[24..] as str != b[24..] as str)
+    key.wipe()
+    assert(bytes.count_byte(key.bytes[..], 0) == 32)
+}
+
+test var room_a: [400]u8 = [0; 400]
+
+test var room_b: [400]u8 = [0; 400]
+
+test fn there(k: *[32]u8) {
+    var key = Key { bytes: k.* }
+    var d: [300]u8 = [0; 300]
+    loop i in 0..32 {
+        d[i * 9] = k[i]
+    }
+    var start: [24]u8 = [1; 24]
+    seal_from(&key, &start, "head", d[..], room_a[..])
+    let _ = open_into(&key, room_a[0..356], "head", room_b[..]) catch []
+}
+
+test "nothing is told of the key or the text" {
+    let keys = steady.some[32]()
+    assert(steady.same(there, keys[..]))
+}

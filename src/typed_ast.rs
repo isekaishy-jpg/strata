@@ -26,6 +26,8 @@ pub struct TypedProgram {
     pub trace_stop: Option<FnId>,
     /// Its `stop_from`, the same for a fault.
     pub trace_stop_from: Option<FnId>,
+    /// Its `tell`, which says why, before either.
+    pub trace_tell: Option<FnId>,
     /// Its `crashed`, `panicked` and `show`, by which every program says why it ends.
     pub reports: Option<Reports>,
     /// The DLLs the program brings with it, and `std.dlls`' `load`, which loads them.
@@ -1089,6 +1091,14 @@ impl TypedExpr {
         }
     }
 
+    /// Whether this is `[]`, a slice of nothing: the checker makes it from a number as an address, one that is no
+    /// item's and that nothing reads by, which is no cast of the program's.
+    pub fn is_empty_slice(&self) -> bool {
+        let TypedExprKind::SliceExpr { base, start: Some(start), end: Some(end) } = &self.kind else { return false };
+        matches!(&base.kind, TypedExprKind::Cast { expr, .. } if matches!(expr.kind, TypedExprKind::Int(_)))
+            && matches!((&start.kind, &end.kind), (TypedExprKind::Int(0), TypedExprKind::Int(0)))
+    }
+
     /// Whether this names storage that something else can write to, rather than a value made here.
     pub fn is_place(&self) -> bool {
         use TypedExprKind as K;
@@ -1099,6 +1109,12 @@ impl TypedExpr {
             K::OptValue(e) => e.is_place(),
             _ => false,
         }
+    }
+
+    /// Leave in it no type and no read that only the checker knows, before it is run or lowered.
+    pub fn made_ready(&mut self) {
+        self.lower_bit_fields();
+        self.erase_distinct();
     }
 
     /// Rewrite every bit field read into shifts of its unit.

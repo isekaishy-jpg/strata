@@ -63,7 +63,7 @@ impl Names<'_, '_> {
                     Some(alias) if Sema::mark_var_used(self.scopes, alias).is_some() => {}
                     Some(alias) => {
                         let Some(target) = self.module(alias) else {
-                            return Err(self.sema.err(self.mod_id, te.span, format!("unknown module '{alias}'")));
+                            return Err(self.sema.err(self.mod_id, te.span, self.sema.no_module(self.mod_id, alias)));
                         };
                         self.sema.lookup_up_export(self.mod_id, target, name, te.span)?;
                     }
@@ -358,9 +358,9 @@ impl<'a> Sema<'a> {
             let type_subst: HashMap<String, Ty> = tmpl.type_params.iter().map(|t| (t.name.clone(), Ty::Void)).collect();
             let body = tmpl.body.clone();
             let mut scopes = vec![tmpl.params.iter().map(|p| (p.name.clone(), LocalVar::new(Ty::Void, false))).collect()];
-            let limit = std::mem::replace(&mut self.mod_envs[mod_id].symbols.limit, tmpl.visible);
+            let outer = self.see_names_of(Some((mod_id, tmpl.visible)));
             let walked = self.untaken_block(mod_id, &body, &mut scopes, &type_subst);
-            self.mod_envs[mod_id].symbols.limit = limit;
+            self.see_names_of(outer);
             if let Err(why) = walked {
                 self.tell(why);
             }

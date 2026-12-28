@@ -267,7 +267,7 @@ fn clear_before(f: &IrFn, defs: &[usize], at: &[Option<(usize, i64)>], kept: &Ha
         // Whether it is clear after `ins`, where it was as `clear` says before.
         let after = |ins: &Instr, clear: bool| match *ins {
             Instr::Store { addr, val, size: s } if at.get(addr) == Some(&Some(place)) => s == size && zero.contains(&val),
-            Instr::Store { addr: to, .. } | Instr::WideStore { addr: to, .. } | Instr::MemCopy { dst: to, .. } | Instr::MemZero { dst: to, .. } => {
+            Instr::Store { addr: to, .. } | Instr::WideStore { addr: to, .. } | Instr::StoreWhere { addr: to, .. } | Instr::MemCopy { dst: to, .. } | Instr::MemZero { dst: to, .. } => {
                 let (from, to) = (place.1, at.get(to).copied().flatten());
                 let len = match *ins {
                     Instr::Store { size, .. } => mem_size_bytes(size),

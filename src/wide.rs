@@ -22,6 +22,7 @@ use crate::ast::BinaryOp;
 use crate::choices::ways_on;
 use crate::few::Few;
 use crate::ir::*;
+use crate::joined::writes_memory;
 use crate::opt::mem_size_bytes;
 
 /// The most bytes a register holds.
@@ -66,21 +67,6 @@ enum Tree {
 /// The operations of `std.math` worked on lanes, and how many operands each has.
 fn on_lanes(op: MathOp) -> bool {
     matches!(op, MathOp::Min | MathOp::Max | MathOp::Sqrt | MathOp::Abs | MathOp::CopySign | MathOp::Floor | MathOp::Ceil | MathOp::Trunc | MathOp::Even | MathOp::Fma)
-}
-
-/// Whether an instruction may write memory.
-pub(crate) fn writes(ins: &Instr) -> bool {
-    matches!(
-        ins,
-        Instr::Store { .. }
-            | Instr::MemCopy { .. }
-            | Instr::MemZero { .. }
-            | Instr::Call { .. }
-            | Instr::CallExtern { .. }
-            | Instr::CallIndirect { .. }
-            | Instr::Intrinsic { .. }
-            | Instr::WideStore { .. }
-    )
 }
 
 /// Work the groups of `f` in registers where they are still whole, and take out every note. Whether
@@ -382,7 +368,7 @@ fn widen_group(f: &mut IrFn, bi: usize, group: Group, vals: &[VReg], all: &All, 
     // is written or somewhere else (`elements_stay_put`), so that the same order does for it.
     let theirs: Vec<usize> = if row.is_some() { vec![note] } else { stores.iter().map(|s| s.0).collect() };
     let before = *theirs.iter().min().unwrap();
-    let writes = |k: usize| writes(&instrs[k]) && !theirs.contains(&k);
+    let writes = |k: usize| writes_memory(&instrs[k]) && !theirs.contains(&k);
     // A named value is worked out where it was given its name, which the note marks, so that what else
     // uses it finds it; one stored as it is made, before its store.
     let spot = if note < before && vals.iter().all(|v| def_at.get(v).is_some_and(|&k| k < note)) { note } else { before };
@@ -435,7 +421,7 @@ fn widen_group(f: &mut IrFn, bi: usize, group: Group, vals: &[VReg], all: &All, 
         let reads_it = |k: usize| {
             let (dst, addr, bytes) = match instrs[k] {
                 Instr::Load { dst, addr, size, .. } => (dst, addr, mem_size_bytes(size)),
-                Instr::WideLoad { dst, addr, bytes, .. } => (dst, addr, bytes as i64),
+                Instr::WideLoad { dst, addr, bytes, .. } | Instr::LoadWhere { dst, addr, bytes, .. } => (dst, addr, bytes as i64),
                 _ => return false,
             };
             let (from, at) = base_of(&sums, addr);
@@ -594,24 +580,11 @@ fn widen_mask(f: &mut IrFn, bi: usize, end: usize, vals: &[VReg], all: &All, mad
         registers.push((lanes, Some((a, b))));
     }
     let start = made_of.iter().filter_map(|v| def_at.get(v).copied()).min().unwrap_or(last);
-    let writes = |ins: &Instr| {
-        matches!(
-            ins,
-            Instr::Store { .. }
-                | Instr::MemCopy { .. }
-                | Instr::MemZero { .. }
-                | Instr::Call { .. }
-                | Instr::CallExtern { .. }
-                | Instr::CallIndirect { .. }
-                | Instr::Intrinsic { .. }
-                | Instr::WideStore { .. }
-        )
-    };
     let steady_leaf = |v: VReg| {
         let mut at = instrs.iter().enumerate().filter(|(_, i)| crate::codegen::emit::instr_def(i) == Some(v)).map(|(k, _)| k);
         if defs[v] <= 1 { at.all(|k| k <= last) } else { at.all(|k| k < start || k > last) }
     };
-    if instrs[start..last].iter().any(writes) || !leaves.into_iter().all(steady_leaf) {
+    if instrs[start..last].iter().any(writes_memory) || !leaves.into_iter().all(steady_leaf) {
         return false;
     }
 
@@ -755,8 +728,14 @@ struct Code {
 
 /// Every value the lanes of `node` are made of: their arithmetic, their loads and where those read.
 fn parts(node: &Node, instrs: &[Instr], def_at: &HashMap<VReg, usize>, out: &mut Vec<VReg>) {
-    if matches!(node.tree, Tree::Splat(_) | Tree::Made(_)) {
-        return;
+    match node.tree {
+        Tree::Splat(_) => return,
+        // The items of a row, taken from what it was there: it may be a variable that is written after.
+        Tree::Made(row) => {
+            let item = |v: &&VReg| def_at.get(v).is_some_and(|&k| matches!(instrs[k], Instr::Math { op: MathOp::Item(_), args, .. } if args[0] == row));
+            return out.extend(node.lanes.iter().filter(item));
+        }
+        _ => {}
     }
     out.extend_from_slice(&node.lanes);
     for v in &node.lanes {

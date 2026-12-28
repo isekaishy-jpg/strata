@@ -1,0 +1,522 @@
+//! ChaCha20-Poly1305 (RFC 8439) and XChaCha20-Poly1305: a text hidden and proved, without asking anything of the processor. For protocols and formats that name them;
+//! to keep something secret of one's own, `kit.crypto.seal`, and for somebody else `kit.crypto.box`.
+//!
+//!     let tag = chacha.seal(&key, &nonce, header, text, text)                // where it lies
+//!     if !chacha.open(&key, &nonce, header, text, tag[..], text) { ... }     // somebody has altered it, and nothing was written
+//!
+//! **A nonce is for one text under a key, ever.** Two under the same give both texts away, and the means to forge others. One of 12 bytes is for who counts them;
+//! one of 24 bytes makes it XChaCha20, and may be random.
+//!
+//! `xor` is ChaCha20 by itself, which hides and proves nothing: whoever alters it alters the text to what they want. `poly1305` is a proof whose key is for one text, ever.
+//!
+//! Time and places tell nothing of the key and the text, only their lengths.
+//!
+//! i5-9600K: 16 bytes sealed in 330 ns, with a nonce of 24 bytes 540, 1 KB in 1.2 us, long texts 1,100 MB/s. A short text takes nearly as long as one of 448 bytes, for eight blocks
+//! are made at a time. ChaCha20 by itself 2,100 MB/s, Poly1305 2,360.
+
+use std.bits
+use std.bytes
+use std.math
+use std.mem
+use kit.crypto.raw.wipe
+
+// ---------------------------------------------------------------------------------
+// ChaCha20, eight blocks at a time
+// ---------------------------------------------------------------------------------
+
+// One word of each of eight blocks.
+type Row = [8]u32
+
+type Rows = [16]Row
+
+fn quarter(s: *Rows, i: i64, j: i64, k: i64, l: i64) {
+    var a = s[i]
+    var b = s[j]
+    var c = s[k]
+    var d = s[l]
+    a = a +% b
+    d = d ^ a
+    d = (d << 16) | (d >> 16)
+    c = c +% d
+    b = b ^ c
+    b = (b << 12) | (b >> 20)
+    a = a +% b
+    d = d ^ a
+    d = (d << 8) | (d >> 24)
+    c = c +% d
+    b = b ^ c
+    b = (b << 7) | (b >> 25)
+    s[i] = a
+    s[j] = b
+    s[k] = c
+    s[l] = d
+}
+
+fn rounds(s: *Rows) {
+    loop _ in 0..10 {
+        quarter(s, 0, 4, 8, 12)
+        quarter(s, 1, 5, 9, 13)
+        quarter(s, 2, 6, 10, 14)
+        quarter(s, 3, 7, 11, 15)
+        quarter(s, 0, 5, 10, 15)
+        quarter(s, 1, 6, 11, 12)
+        quarter(s, 2, 7, 8, 13)
+        quarter(s, 3, 4, 9, 14)
+    }
+}
+
+// Eight blocks, and behind them what they are made of. Rows that lie across two lines of the cache take half as long again, so they begin where one does. That is why a `Stream`
+// stays where it was filled.
+type Stream = {
+    room: [33]Row,
+}
+
+fn Stream.rows(s: *Stream) -> *[2]Rows {
+    return ^(((^s.room[0] as i64 + 31) & -32) as ^Row)[0] as *[2]Rows
+}
+
+fn Stream.fill(s: *Stream, key: *[32]u8, last: *[4]u32) {
+    let from = &s.rows()[1]
+    let names: [4]u32 = [0x61707865, 0x3320646e, 0x79622d32, 0x6b206574]
+    let k = key as *[8]u32
+    loop i in 0..4 {
+        from[i] = [names[i]; 8]
+    }
+    loop i in 0..8 {
+        from[4 + i] = [k[i]; 8]
+    }
+    loop i in 0..4 {
+        from[12 + i] = [last[i]; 8]
+    }
+    let count: Row = [0, 1, 2, 3, 4, 5, 6, 7]
+    from[12] = from[12] +% count
+}
+
+// The next eight: row `r` of 32 bytes is `rows[r / 2]`, or eight on if `r` is odd.
+fn Stream.next(s: *Stream) {
+    let to = &s.rows()[0]
+    let from = &s.rows()[1]
+    to.* = from.*
+    rounds(to)
+    loop i in 0..16 {
+        to[i] = to[i] +% from[i]
+    }
+    let turned = to as *[2][8][8]f32
+    turned[0] = math.transpose(turned[0])
+    turned[1] = math.transpose(turned[1])
+    from[12] = from[12] +% 8
+}
+
+// `text` with the blocks to `to`, where the first `skip` rows of those that are made are left out.
+fn Stream.xor(s: *Stream, skip: i64, text: []u8, to: ^u8) {
+    let made = &s.rows()[0]
+    var row = skip
+    var at = 0
+    loop at < text.len {
+        if row == 16 {
+            s.next()
+            row = 0
+        }
+        // By its place: by value it went to the frame and back for the calls below, and one start in 64 had it there across two pages, which took 60 percent longer.
+        let with = &made[(row >> 1) + 8 * (row & 1)]
+        if at + 32 <= text.len {
+            (^to[at] as ^Row)[0] = (^text[at] as ^Row)[0] ^ with.*
+        } else {
+            var part: Row = [0; 8]
+            let n = text.len - at
+            mem.copy_bytes(&part as ^u8, ^text[at], n)
+            part = part ^ with.*
+            mem.copy_bytes(^to[at], &part as ^u8, n)
+            wipe.bytes((&part as ^u8)[0..32])
+        }
+        row += 1
+        at += 32
+    }
+}
+
+fn Stream.wipe(s: *Stream) {
+    wipe.bytes((s as ^u8)[0..sizeof(Stream)])
+}
+
+// How many bytes there are blocks for, from number `from` to the last.
+fn most(from: i64) -> i64 {
+    return ((1 << 32) - from) * 64
+}
+
+/// `text` with ChaCha20's blocks from number `from` on, to `to`, which has room for as much and is `text` itself or lies apart from it. The same again gives the text back.
+/// It stops the program where the blocks, 2^32 of 64 bytes, do not reach.
+up fn xor(key: *[32]u8, nonce: *[12]u8, from: u32, text: []u8, to: []u8) {
+    if text.len > most(from as i64) {
+        panic("chacha.xor: longer than there are blocks")
+    }
+    if to.len < text.len {
+        panic("chacha.xor: `to` is shorter than the text")
+    }
+    let n = nonce as *[3]u32
+    var s: Stream = mem.unfilled()
+    s.fill(key, &[from, n[0], n[1], n[2]])
+    s.xor(16, text, to.ptr)
+    s.wipe()
+}
+
+// ---------------------------------------------------------------------------------
+// Poly1305
+// ---------------------------------------------------------------------------------
+
+// A number modulo 2^130 - 5, `h`, to which 16 bytes at a time are added and which is then multiplied with `r`. No limb of it is checked: all is below 2^131.
+type Poly = {
+    r0: u64,
+    r1: u64,
+    h: [3]u64,
+}
+
+fn Poly.new(key: *[32]u8) -> Poly {
+    let k = key as *[4]u64
+    return Poly { r0: k[0] & 0x0ffffffc0fffffff, r1: k[1] & 0x0ffffffc0ffffffc, h: [0; 3] }
+}
+
+// Whole blocks, with `over` times 2^128 added to each. Each carry is compared where it is added, which is one `adc`; kept as a number it is three instructions.
+fn Poly.blocks(p: *Poly, d: []u8, over: u64) {
+    let r0 = p.r0
+    let r1 = p.r1
+    // 2^128 times `r1` is this, for its last two bits are 0.
+    let s1 = r1 +% (r1 >> 2)
+    var h0 = p.h[0]
+    var h1 = p.h[1]
+    var h2 = p.h[2]
+    let two = d.ptr as ^u64
+    loop i in 0..d.len / 16 {
+        let low = two[2 * i]
+        let high = two[2 * i + 1]
+        h0 = h0 +% low
+        let x = h1 +% high
+        h1 = x +% (h0 < low) as u64
+        h2 = h2 +% over +% (x < high) as u64 +% (h1 < x) as u64
+        // d0 = h0 r0 + h1 s1, d1 = h0 r1 + h1 r0 + h2 s1, d2 = h2 r0. `r` has 60 bits and `h2` three, so the sums stay in 128.
+        let a = h0 *% r0
+        let d0 = a +% h1 *% s1
+        let up0 = bits.mul_high(h0, r0) +% bits.mul_high(h1, s1) +% (d0 < a) as u64
+        let b = h0 *% r1
+        let b1 = b +% h1 *% r0
+        let more = up0 +% h2 *% s1
+        let d1 = b1 +% more
+        let top = bits.mul_high(h0, r1) +% bits.mul_high(h1, r0) +% h2 *% r0 +% (b1 < b) as u64 +% (d1 < b1) as u64
+        // What is above 2^130 comes down five times.
+        let down = (top >> 2) +% (top & ~(3 as u64))
+        h0 = d0 +% down
+        h1 = d1 +% (h0 < down) as u64
+        h2 = (top & 3) +% (h1 < d1) as u64
+    }
+    p.h = [h0, h1, h2]
+}
+
+// All of `d`, of which a last block that is short has zeros after it, as both together want it, or a 1 and zeros, as Poly1305 by itself.
+fn Poly.add(p: *Poly, d: []u8, zeros: bool) {
+    let whole = d.len & -16
+    p.blocks(d[0..whole], 1)
+    if whole == d.len {
+        return
+    }
+    var part: [16]u8 = [0; 16]
+    mem.copy_bytes(^part[0], ^d[whole], d.len - whole)
+    if !zeros {
+        part[d.len - whole] = 1
+    }
+    p.blocks(part[..], zeros as u64)
+}
+
+// `h` as it is below 2^130 - 5, and the second half of the key added.
+fn Poly.finish(p: *Poly, key: *[32]u8) -> [16]u8 {
+    let h = p.h
+    let g0 = h[0] +% 5
+    let g1 = h[1] +% (g0 < 5) as u64
+    let g2 = h[2] +% (g1 < h[1]) as u64
+    // All ones where `h` with 5 reaches 2^130.
+    let mask = 0 -% (g2 >> 2 & 1)
+    let low = h[0] ^ (mask & (h[0] ^ g0))
+    let high = h[1] ^ (mask & (h[1] ^ g1))
+    let k = key as *[4]u64
+    let t0 = low +% k[2]
+    var t: [2]u64 = [t0, high +% k[3] +% (t0 < low) as u64]
+    return (&t as *[16]u8).*
+}
+
+fn Poly.wipe(p: *Poly) {
+    wipe.bytes((p as ^u8)[0..sizeof(Poly)])
+}
+
+/// Poly1305 by itself: the proof of `data` under a key that is for this one text, and must be made anew for each.
+up fn poly1305(key: *[32]u8, data: []u8) -> [16]u8 {
+    var p = Poly.new(key)
+    p.add(data, false)
+    let tag = p.finish(key)
+    p.wipe()
+    return tag
+}
+
+// ---------------------------------------------------------------------------------
+// Both together
+// ---------------------------------------------------------------------------------
+
+// The stream of a text, from block 0. A nonce of 24 bytes gives a key of its own by its first 16.
+fn Stream.begin[N: i64](s: *Stream, key: *[32]u8, nonce: *[N]u8) {
+    if N == 24 {
+        let n = nonce as *[6]u32
+        s.fill(key, &[n[0], n[1], n[2], n[3]])
+        let from = &s.rows()[1]
+        // All eight are the same but for the count, and that of the first is 0.
+        rounds(from)
+        var own: [8]u32 = [0; 8]
+        loop i in 0..4 {
+            own[i] = from[i][0]
+            own[4 + i] = from[12 + i][0]
+        }
+        s.fill(&own as *[32]u8, &[0 as u32, 0, n[4], n[5]])
+        wipe.bytes((&own as ^u8)[0..32])
+    } else {
+        if N != 12 {
+            panic("chacha: a nonce has 12 bytes, or 24")
+        }
+        let n = nonce as *[3]u32
+        s.fill(key, &[0 as u32, n[0], n[1], n[2]])
+    }
+}
+
+// The tag's key, which is the beginning of block 0, once that is made.
+fn Stream.proof(s: *Stream) -> [32]u8 {
+    return (&s.rows()[0][0] as *[32]u8).*
+}
+
+fn tag_of(key: *[32]u8, header: []u8, sealed: []u8) -> [16]u8 {
+    var p = Poly.new(key)
+    p.add(header, true)
+    p.add(sealed, true)
+    var sizes: [2]u64 = [header.len as u64, sealed.len as u64]
+    p.add((&sizes as ^u8)[0..16], true)
+    let tag = p.finish(key)
+    p.wipe()
+    return tag
+}
+
+/// Writes `text` ciphered to `to`, which has room for as much and is `text` itself or lies apart from it, and returns the tag that proves it and `header`. `nonce` has 12 bytes,
+/// or 24 for XChaCha20. It stops the program if `text` is longer than 2^38 - 64 bytes, for which there are no blocks.
+up fn seal[N: i64](key: *[32]u8, nonce: *[N]u8, header: []u8, text: []u8, to: []u8) -> [16]u8 {
+    if text.len > most(1) {
+        panic("chacha.seal: longer than 2^38 - 64 bytes")
+    }
+    if to.len < text.len {
+        panic("chacha.seal: `to` is shorter than the text")
+    }
+    var s: Stream = mem.unfilled()
+    s.begin(key, nonce)
+    s.next()
+    var proof = s.proof()
+    s.xor(2, text, to.ptr)
+    let tag = tag_of(&proof, header, to[0..text.len])
+    wipe.bytes(proof[..])
+    s.wipe()
+    return tag
+}
+
+/// Whether `tag`, of 16 bytes, is right; if so, the plain text of `sealed` is written to `to`, and if not, nothing is. `nonce` and `to` as in `seal`.
+up fn open[N: i64](key: *[32]u8, nonce: *[N]u8, header: []u8, sealed: []u8, tag: []u8, to: []u8) -> bool {
+    if tag.len != 16 || sealed.len > most(1) {
+        return false
+    }
+    if to.len < sealed.len {
+        panic("chacha.open: `to` is shorter than the text")
+    }
+    var s: Stream = mem.unfilled()
+    s.begin(key, nonce)
+    s.next()
+    var proof = s.proof()
+    let is = tag_of(&proof, header, sealed)
+    wipe.bytes(proof[..])
+    let right = bytes.eq_constant_time(is[..], tag)
+    if right {
+        s.xor(2, sealed, to.ptr)
+    }
+    s.wipe()
+    return right
+}
+
+test use std.hex
+test use kit.crypto.raw.sha3
+test use kit.crypto.steady
+
+test fn is(b: []u8, h: str) -> bool {
+    var room: [256]u8 = [0; 256]
+    hex.encode_into(b, room[..])
+    return room[0..2 * b.len] as str == h
+}
+
+test fn told[N: i64](s: str) -> [N]u8 {
+    var b: [N]u8 = [0; N]
+    let _ = hex.decode_into(s, b[..]) catch {
+        return b
+    }
+    return b
+}
+
+test let SAID: str = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it."
+
+test "what RFC 8439 shows" {
+    // 2.4.2: ChaCha20.
+    var key = told[32]("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    let n1 = told[12]("000000000000004a00000000")
+    var out: [114]u8 = [0; 114]
+    xor(&key, &n1, 1, ^SAID[..], out[..])
+    assert(is(
+        out[..],
+        "6e2e359a2568f98041ba0728dd0d6981e97e7aec1d4360c20a27afccfd9fae0bf91b65c5524733ab8f593dabcd62b3571639d624e65152ab8f530c359f0861d807ca0dbf500d6a6156a38e088a22b65e52bc514d16ccf806818ce91ab77937365af90bbf74a35be6b40b8eedf2785e42874d",
+    ))
+    // 2.5.2: Poly1305.
+    key = told[32]("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b")
+    let tag = poly1305(&key, ^"Cryptographic Forum Research Group"[..])
+    assert(is(tag[..], "a8061dc1305136c6c22b8baf0c0127a9"))
+    // 2.8.2: both together.
+    key = told[32]("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")
+    let n2 = told[12]("070000004041424344454647")
+    let header = told[12]("50515253c0c1c2c3c4c5c6c7")
+    let sealed = seal(&key, &n2, header[..], ^SAID[..], out[..])
+    assert(is(sealed[..], "1ae10b594f09e26a7e902ecbd0600691"))
+    assert(is(out[0..16], "d31a8d34648e60db7b86afbc53ef7ec2"))
+    assert(open(&key, &n2, header[..], out[..], sealed[..], out[..]) && out[..] as str == SAID)
+}
+
+test fn counted[N: i64](a: i64, b: i64) -> [N]u8 {
+    var d: [N]u8 = [0; N]
+    loop i in 0..N {
+        d[i] = (i * a + b + i / 256) as u8
+    }
+    return d
+}
+
+test fn as_theirs[N: i64](want: str) {
+    let key = counted[32](7, 1)
+    let nonce = counted[N](5, 9)
+    let d = counted[3000](11, 0)
+    var all = sha3.Sha3.new(32)
+    var out: [3000]u8 = [0; 3000]
+    var n = 0
+    loop n < 3000 {
+        let header = d[0..n % 37]
+        let tag = seal(&key, &nonce, header, d[0..n], out[..])
+        all.update(out[0..n])
+        all.update(tag[..])
+        // And where it lies.
+        assert(open(&key, &nonce, header, out[0..n], tag[..], out[..]) && out[0..n] as str == d[0..n] as str)
+        n += if n < 70 { 1 } else { 61 }
+    }
+    var sum: [32]u8 = [0; 32]
+    all.finish(sum[..])
+    assert(is(sum[..], want))
+}
+
+test "what Zig makes of texts of many lengths, with either nonce" {
+    as_theirs[12]("7d1d38c6da86076722104933284eeae7c543315a7c7708172f6954c92c440d01")
+    as_theirs[24]("3ce9cd885ed8e2236b2d31867dc0f15ab1d3953d50ae47f49ff90e3e031d7743")
+}
+
+test "where the numbers of Poly1305 run over" {
+    // Keys and texts that make it carry as far as it can; the tags were reckoned by whole numbers of any length.
+    let keys = [
+        [255 as u8; 32],
+        told[32]("01"),
+        told[32]("02000000000000000000000000000000ffffffffffffffffffffffffffffffff"),
+        told[32]("04000000000000000400000000000000"),
+        counted[32](37, 11),
+    ]
+    var all = sha3.Sha3.new(32)
+    loop key in keys[..] {
+        loop kind in 0..4 {
+            var d: [100]u8 = [255; 100]
+            loop i in 0..100 {
+                if kind == 1 {
+                    d[i] = if i < 16 { 251 } else if i % 16 == 0 { 254 } else { 255 }
+                }
+                if kind == 2 {
+                    d[i] = (i * 29 + 3) as u8
+                }
+                if kind == 3 {
+                    d[i] = if i % 16 == 0 { 5 } else { 0 }
+                }
+            }
+            loop n in 0..100 {
+                let tag = poly1305(&key, d[0..n])
+                all.update(tag[..])
+            }
+        }
+    }
+    var sum: [32]u8 = [0; 32]
+    all.finish(sum[..])
+    assert(is(sum[..], "b47dd0e3a75098e71563d17b4e8c6df9b5da5cdcff35f3ac5681a8a55869b0a2"))
+}
+
+test "what was altered does not open, and nothing is written" {
+    let key = counted[32](7, 1)
+    let nonce = counted[24](5, 9)
+    var d = counted[700](3, 3)
+    var header = counted[20](1, 1)
+    var tag = seal(&key, &nonce, header[..], d[..], d[..])
+    let was = d
+    loop i in 0..700 {
+        d[i] ^= 1
+        var out: [700]u8 = [0; 700]
+        assert(!open(&key, &nonce, header[..], d[..], tag[..], out[..]) && out == [0; 700])
+        d[i] ^= 1
+    }
+    loop i in 0..20 {
+        header[i] ^= 0x80
+        assert(!open(&key, &nonce, header[..], d[..], tag[..], d[..]))
+        header[i] ^= 0x80
+    }
+    loop i in 0..16 {
+        tag[i] ^= 0x80
+        assert(!open(&key, &nonce, header[..], d[..], tag[..], d[..]))
+        tag[i] ^= 0x80
+    }
+    assert(!open(&key, &nonce, header[..], d[..699], tag[..], d[..]) && !open(
+        &key,
+        &nonce,
+        header[0..19],
+        d[..],
+        tag[..],
+        d[..],
+    ))
+    assert(!open(&key, &nonce, header[..], d[..], tag[0..15], d[..]) && d == was)
+    assert(open(&key, &nonce, header[..], d[..], tag[..], d[..]))
+}
+
+test "the last block there is" {
+    let key = counted[32](7, 1)
+    let nonce = counted[12](5, 9)
+    var d: [128]u8 = [0; 128]
+    var last: [64]u8 = [0; 64]
+    xor(&key, &nonce, 0xfffffffe, d[..], d[..])
+    xor(&key, &nonce, 0xffffffff, last[..], last[..])
+    assert(d[64..] as str == last[..] as str)
+}
+
+test "and no more" expects panic("longer than there are blocks") {
+    let key = counted[32](7, 1)
+    let nonce = counted[12](5, 9)
+    var d: [65]u8 = [0; 65]
+    xor(&key, &nonce, 0xffffffff, d[..], d[..])
+}
+
+test var there: [600]u8 = [0; 600]
+
+test fn both(b: *[32]u8) {
+    var nonce: [24]u8 = [7; 24]
+    loop i in 0..600 {
+        there[i] = b[i % 32]
+    }
+    let tag = seal(b, &nonce, there[0..5], there[..], there[..])
+    let good = open(b, &nonce, there[0..5], there[..], tag[..], there[..])
+}
+
+test "nothing is told of the key, nor of the text" {
+    let secrets = steady.some[32]()
+    assert(steady.same(both, secrets[..]))
+}

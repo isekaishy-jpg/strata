@@ -218,6 +218,14 @@ fn a_pointer_to_a_returned_call_and_one_from_nowhere_are_found() {
     assert!(err.contains("rails memory: finding: the program makes a `*i64` from an integer with `as`, which --strict refuses\n    in main (p.str:2)"), "{err}");
 }
 
+/// BUG 815: `[]` is made from a number as an address, and is no cast of the program's.
+#[test]
+fn bug815_an_empty_slice_is_no_cast_from_an_integer() {
+    let src = "let NONE: []i64 = []\ntype L = { more: []i64 = [], n: i64 = 5 }\n\nfn count(xs: []i64) -> i64 {\n    var n = 0\n    loop _ in xs { n += 1 }\n    return n\n}\n\nup fn main() -> i64 {\n    let l = L {}\n    return count([]) + count(l.more) + count(NONE) + l.n\n}\n";
+    let (_, _, err) = rails("empty_slice", src, &["--strict"]);
+    assert!(err.contains("the program ended with exit code 5") && !err.contains("finding"), "{err}");
+}
+
 #[test]
 fn an_atomic_access_must_be_aligned() {
     // A pointer made from another may point anywhere; only an atomic access needs alignment.

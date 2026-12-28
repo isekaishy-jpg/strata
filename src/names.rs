@@ -3,8 +3,8 @@
 //! or a name of the module. The language server renames and finds references by this, so
 //! that two locals of one spelling, or a local and a field, are not taken for one name.
 //!
-//! It follows the blocks and the places a local is declared: a function's parameters, `let`
-//! and `var`, a `loop`'s variables, a `catch`'s error and the names a pattern binds. It has no
+//! It follows the blocks and the places a local is declared: a function's or a type's type
+//! parameters, in all of that item, a function's parameters, `let` and `var`, a `loop`'s variables, a `catch`'s error and the names a pattern binds. It has no
 //! types: a member is known only by its spelling, and a bare name in a pattern is taken for a
 //! binding when it starts with a small letter, as the language has it.
 
@@ -32,6 +32,8 @@ struct Scope {
     arm: Option<i32>,
     /// A record being made, `P { x: 1, y }`: its fields are at this nesting of brackets.
     record: Option<i32>,
+    /// A function or a type with type parameters: these are its names, up to the next item.
+    item: bool,
 }
 
 /// A declaration waiting for the block it belongs to, or for the end of its statement.
@@ -173,9 +175,39 @@ pub fn resolve_with_short(tokens: &[Token]) -> (Vec<Option<Name>>, Vec<usize>) {
     (names, short)
 }
 
-/// The locals that can be read where `tokens` end, the innermost first.
-pub fn in_scope(tokens: &[Token]) -> Vec<String> {
-    walk(tokens).2.into_iter().rev().flat_map(|s| s.names.into_iter().rev().map(|(name, _)| name)).collect()
+/// The locals that can be read where `tokens` end, the innermost first, and whether each is a type parameter.
+pub fn in_scope(tokens: &[Token]) -> Vec<(String, bool)> {
+    walk(tokens).2.into_iter().rev().flat_map(|s| s.names.into_iter().rev().map(move |(name, _)| (name, s.item))).collect()
+}
+
+/// The type parameters of the function or the type whose `fn` or `type` is token `at`: `T` and `N` of
+/// `fn Row.of[T, N: i64](...)`, by the tokens that declare them.
+fn type_parameters(tokens: &[Token], at: usize) -> Vec<(String, usize)> {
+    use TokenKind as T;
+    let kind = |i: usize| tokens.get(i).map(|t| &t.kind);
+    let mut k = at + 1;
+    while matches!(kind(k), Some(T::Ident(_))) && matches!(kind(k + 1), Some(T::Dot)) {
+        k += 2;
+    }
+    k += 1;
+    let mut out = Vec::new();
+    if !matches!(kind(k), Some(T::LBracket)) {
+        return out;
+    }
+    let mut nest = 0;
+    while let Some(next) = kind(k) {
+        match next {
+            T::LParen | T::LBracket => nest += 1,
+            T::RParen | T::RBracket => nest -= 1,
+            T::Ident(name) if nest == 1 && matches!(kind(k - 1), Some(T::LBracket | T::Comma | T::Newline)) => out.push((name.clone(), k)),
+            _ => {}
+        }
+        if nest == 0 {
+            break;
+        }
+        k += 1;
+    }
+    out
 }
 
 /// What `resolve_with_short` gives, and the scopes still open at the end.
@@ -206,6 +238,23 @@ fn walk(tokens: &[Token]) -> (Vec<Option<Name>>, Vec<usize>, Vec<Scope>) {
 
     let mut i = 0;
     while i < tokens.len() {
+        use TokenKind as T;
+        // The next item, at the start of a line: a choice's variants stand there too, and are no item.
+        if nest == 0
+            && matches!(&scopes[..], [only] if only.item)
+            && matches!(tokens[i].kind, T::Fn | T::Type | T::Let | T::Var | T::Use | T::Extern | T::Up | T::Ident(_))
+            && matches!(i.checked_sub(1).and_then(kind), Some(T::Newline | T::Semi))
+            && !matches!((0..i).rev().find(|&k| !matches!(tokens[k].kind, T::Newline)).and_then(kind), Some(T::Eq | T::Arrow))
+        {
+            scopes.clear();
+        }
+        if nest == 0 && scopes.is_empty() && matches!(tokens[i].kind, T::Fn | T::Type) {
+            let names = type_parameters(tokens, i);
+            if !names.is_empty() {
+                names.iter().for_each(|(_, token)| out[*token] = Some(Name::Local(*token)));
+                scopes.push(Scope { names, body: false, arm: None, record: None, item: true });
+            }
+        }
         match &tokens[i].kind {
             TokenKind::LParen | TokenKind::LBracket => {
                 nest += 1;
@@ -229,6 +278,16 @@ fn walk(tokens: &[Token]) -> (Vec<Option<Name>>, Vec<usize>, Vec<Scope>) {
                 body_at.push(nest);
             }
             TokenKind::LBrace => {
+                // What an interface asks for is a method, and its name no name of the module.
+                if i >= 2 && !in_body(&scopes) && ident(i - 1) == Some("interface") && matches!(tokens[i - 2].kind, TokenKind::Eq) {
+                    let mut k = i + 1;
+                    while !matches!(kind(k), None | Some(TokenKind::RBrace)) {
+                        if matches!(kind(k - 1), Some(TokenKind::Fn)) && ident(k).is_some() {
+                            out[k] = Some(Name::Member);
+                        }
+                        k += 1;
+                    }
+                }
                 let depth = scopes.len();
                 let mut names = Vec::new();
                 for_block.retain(|w| {
@@ -242,7 +301,7 @@ fn walk(tokens: &[Token]) -> (Vec<Option<Name>>, Vec<usize>, Vec<Scope>) {
                 body_at.retain(|&at| at < nest);
                 let head = head_at.pop_if(|at| *at == nest).is_some();
                 let made = matches!(i.checked_sub(1).and_then(kind), Some(TokenKind::Ident(_) | TokenKind::RBracket));
-                scopes.push(Scope { names, body, arm: None, record: (made && !body && !head).then_some(nest) });
+                scopes.push(Scope { names, body, arm: None, record: (made && !body && !head).then_some(nest), item: false });
             }
             TokenKind::RBrace => {
                 while scopes.last().is_some_and(|s| s.arm.is_some()) {
@@ -387,7 +446,7 @@ fn walk(tokens: &[Token]) -> (Vec<Option<Name>>, Vec<usize>, Vec<Scope>) {
                             for_block.push(Waiting { name, token, nest, depth });
                         }
                     } else {
-                        scopes.push(Scope { names: bound, body: false, arm: Some(nest), record: None });
+                        scopes.push(Scope { names: bound, body: false, arm: Some(nest), record: None, item: false });
                     }
                 }
             }
@@ -539,6 +598,25 @@ mod tests {
             named(src),
             "f p@1 P p@1 m P. x@6 inner. Q y. b@10 x@6 b@10 show x@6 b@10 y Pair i64 a@19 a@19 Shape Circle. d@23 Rect d@23 _ show d@23"
         );
+    }
+
+    #[test]
+    fn a_type_parameter_is_a_name_of_its_item() {
+        // BUG 852.
+        let src = "type Row[T, N: i64] =\n    | One(T)\n    | All([N]T)\n\nup fn Row.at[T](r: *Row[T, 3], i: i64) -> T {\n    let T2 = sizeof(T)\n    return g[T](r, i)\n}\ntest fn N(T: i64) -> i64 { return T }\nfn pick[A: Has[i64], B](a: A) -> B\n{\n    return a as B\n}\nlet A: i64 = 1\n";
+        assert_eq!(
+            named(src),
+            "Row T@1 N@2 i64 One T@1 All N@2 T@1 Row at. T@11 r@12 Row T@11 i@15 i64 T@11 T2@18 sizeof T@11 g T@11 r@12 i@15 test N T@27 i64 i64 T@27 pick A@32 Has i64 B@35 a@36 A@32 B@35 a@36 B@35 A i64"
+        );
+        let tokens = Lexer::new("fn f[T](x: T) {\n    let y = x\n", 0, "t.str").tokenize().unwrap();
+        assert_eq!(in_scope(&tokens), [("y".to_string(), false), ("x".to_string(), false), ("T".to_string(), true)]);
+    }
+
+    #[test]
+    fn a_function_an_interface_asks_for_is_a_member() {
+        // BUG 852.
+        let src = "type Tag = interface {\n    fn tag(self, n: i64) -> i64\n    fn on(self, f: fn(*u8) -> u32)\n}\nfn tag(n: i64) -> i64 { return n }\n";
+        assert_eq!(named(src), "Tag interface tag. self n@4 i64 i64 on. self f@9 u8 u32 tag n@13 i64 i64 n@13");
     }
 
     #[test]

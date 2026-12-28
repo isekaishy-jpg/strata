@@ -533,7 +533,7 @@ impl<'a> Machine<'a> {
                 return Err(Stop::ThreadDone(code));
             }
             // A thread never joined is stopped where it is as the program ends, or before it begins.
-            let left = self.handles.values().filter(|h| matches!(h, Handle::Thread(_))).count();
+            let left = self.handles.values().filter(|h| matches!(h, Handle::Thread(t) if !self.threads[*t].waited_for)).count();
             if self.race.is_some() && left > 0 {
                 return Err(Stop::Finding(format!("returns from `main` without joining {left} thread{} it started", if left == 1 { "" } else { "s" })));
             }
@@ -772,7 +772,7 @@ impl<'a> Machine<'a> {
             // A note of which values belong together; lanes are made by the optimizer, after which
             // rails never looks.
             Instr::Lanes { .. } | Instr::Below { .. } => {}
-            Instr::WideLoad { .. } | Instr::WideStore { .. } | Instr::WideOp { .. } | Instr::WideMath { .. } | Instr::Splat { .. } | Instr::Shuffle { .. } | Instr::WideSelect { .. } | Instr::WideMask { .. } => {
+            Instr::WideLoad { .. } | Instr::WideStore { .. } | Instr::LoadWhere { .. } | Instr::StoreWhere { .. } | Instr::WideOp { .. } | Instr::WideMath { .. } | Instr::Splat { .. } | Instr::Shuffle { .. } | Instr::WideSelect { .. } | Instr::WideMask { .. } => {
                 unreachable!("made by the optimizer")
             }
             Instr::ConstInt { dst, val } => self.put(*dst, *val as u64),
@@ -1158,6 +1158,9 @@ impl<'a> Machine<'a> {
                 let a = atomic_at(self, bytes)?;
                 let (v, m) = self.get(args[1]);
                 self.mem.store(a, bytes as usize, v, m)?;
+                if let Some(r) = &mut self.race {
+                    r.atomic_replaced(a);
+                }
                 self.atomic(a, bytes, true, order)?;
                 None
             }

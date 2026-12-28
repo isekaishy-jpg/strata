@@ -839,6 +839,7 @@ fn run_test_file(
     // A mutant's time is not the program's, and text given in memory has no file to know it by.
     let mut took = (options.mutant == 0 && !to_run.is_empty() && !is_stdin(input)).then(|| testcache::read_took(input, build.debug));
     let mut watch = testrun::Watch { env, dir, limit: options.limit, on_slow: &mut on_slow, on_quiet };
+    let began = testcache::now_for_a_file();
     let outcome = testrun::run_all(&exe, tests, &to_run, &mut watch, &mut |r| {
         let name = &tests[r.index].name;
         if let Some(took) = &mut took {
@@ -868,7 +869,7 @@ fn run_test_file(
             passes.failed(name, nth[r.index]);
         } else if failure.is_none() {
             run.passed += 1;
-            passes.passed(name, nth[r.index], &r.fixtures, &from);
+            passes.passed(name, nth[r.index], &r.fixtures, &from, began);
         } else {
             passes.failed(name, nth[r.index]);
         }
@@ -906,6 +907,10 @@ fn run_test_file(
         let expected_stop = tests[r.index].expects.is_some() && failure.is_none();
         if !r.output.is_empty() && !expected_stop {
             emit(&r.output);
+            // Its result begins a line, whatever it printed last.
+            if !r.output.ends_with('\n') {
+                emit("\n");
+            }
         }
         match (&failure, &r.skipped) {
             (None, Some(why)) => emit(&format!("{} {name}{mode} ... skipped: {why}\n", kind(r.index))),

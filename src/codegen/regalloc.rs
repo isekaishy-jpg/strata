@@ -172,7 +172,7 @@ pub(super) fn works_in(ins: &Instr, made: &[Made], framed: bool) -> Works {
     match *ins {
         // Lanes are put together and taken apart in the two scratch registers of floats.
         Instr::WideLoad { addr, .. } => works(unless_address(addr, R11) | X | float(SECOND)),
-        Instr::WideStore { addr, .. } => works(unless_address(addr, R11) | X | float(SECOND)),
+        Instr::WideStore { addr, .. } | Instr::LoadWhere { addr, .. } | Instr::StoreWhere { addr, .. } => works(unless_address(addr, R11) | X | float(SECOND)),
         Instr::WideOp { op: BinaryOp::Mul, ty: IrTy::Wide { of: Kind::I8 | Kind::U8, .. }, .. } => works(X | float(SECOND)),
         Instr::WideOp { .. } | Instr::Shuffle { .. } => works(X),
         Instr::WideMask { ty, .. } => works(if ty.single().is_some() { X } else { X | float(SECOND) }),
@@ -1516,6 +1516,7 @@ pure_fn: false,
             gives: None,
             outside: false,
             slots: Vec::new(),
+            scopes: Vec::new(),
             blocks,
             vreg_types: vec![IrTy::I64; values],
         }

@@ -180,10 +180,9 @@ def program(module, ins, crt):
         for label, fn in targets:
             lines.append(f"    loop i in 0..{len(xs)} {{")
             call = ", ".join(f"{conv}({name.upper()}_IN[i * {args} + {k}])" for k in range(args))
-            lines.append(f"        sb.push_hex({back}({fn}({call})) as u64)")
-            lines.append("        sb.push_byte(10)")
+            lines.append(f'        fmt.write(&sb, "{{:x}}\\n", {back}({fn}({call})) as u64)')
             lines.append("    }")
-            lines.append(f'    sb.push_str("end {label}\\n")')
+            lines.append(f'    sb.write_str("end {label}\\n")')
     lines.append("    io.print(sb.as_str())")
     lines.append("}")
     return "\n".join(lines) + "\n"

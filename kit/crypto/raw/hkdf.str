@@ -1,0 +1,118 @@
+//! HKDF with SHA-256 (RFC 5869): keys made of a secret that is no key yet, as many bytes as needed. TLS 1.3, Signal and HPKE are built on it.
+//!
+//!     hkdf.derive(salt, secret, "what it is for", key[..])       // both steps in one
+//!
+//! The secret has to be one that nobody can guess, as what two sides exchanged is. For a password this is far too quick: `kit.crypto.password`.
+//! `info` parts keys that come of one secret: with another `info` the key is another, and neither tells of the other.
+//!
+//! Time and places tell nothing of the secret, only how long all is. i5-9600K: 32 bytes in 2.9 us.
+
+use std.hmac
+use std.math
+use std.mem
+use kit.crypto.raw.wipe
+
+/// The first step: one key of 32 bytes out of all there is in `secret`. `salt` may be empty, and need be no secret.
+up fn extract(salt: []u8, secret: []u8) -> [32]u8 {
+    return hmac.sha256(salt, secret)
+}
+
+/// The second: fills `out`, 8,160 bytes at the most, from such a key.
+up fn expand(key: *[32]u8, info: []u8, out: []u8) {
+    if out.len > 8160 {
+        panic("hkdf: 8,160 bytes at the most come of one key")
+    }
+    // Each 32 bytes are made of those before, `info` and their number, from 1.
+    let keyed = hmac.HmacSha256.new(key[..])
+    var part: [32]u8 = [0; 32]
+    var at = 0
+    var number: [1]u8 = [1]
+    loop at < out.len {
+        var mac = keyed
+        if at > 0 {
+            mac.update(part[..])
+        }
+        mac.update(info)
+        mac.update(number[..])
+        part = mac.finish()
+        let n = math.min(out.len - at, 32)
+        mem.copy_bytes(^out[at], ^part[0], n)
+        at += n
+        number[0] +%= 1
+    }
+    wipe.bytes(part[..])
+}
+
+/// Both steps: fills `out`, 8,160 bytes at the most.
+up fn derive(salt: []u8, secret: []u8, info: []u8, out: []u8) {
+    var key = extract(salt, secret)
+    expand(&key, info, out)
+    wipe.bytes(key[..])
+}
+
+test use std.hex
+test use kit.crypto.steady
+
+test fn is(b: []u8, h: str) -> bool {
+    var room: [200]u8 = [0; 200]
+    hex.encode_into(b, room[..])
+    return room[0..2 * b.len] as str == h
+}
+
+test "what RFC 5869 shows in A.1 to A.3" {
+    let secret = [11 as u8; 22]
+    var salt: [13]u8 = [0; 13]
+    loop i in 0..13 {
+        salt[i] = i as u8
+    }
+    var info: [10]u8 = [0; 10]
+    loop i in 0..10 {
+        info[i] = 0xf0 + i as u8
+    }
+    let k = extract(salt[..], secret[..])
+    assert(is(k[..], "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5"))
+    var out: [82]u8 = [0; 82]
+    expand(&k, info[..], out[0..42])
+    assert(is(
+        out[0..42],
+        "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865",
+    ))
+    var many: [240]u8 = [0; 240]
+    loop i in 0..240 {
+        many[i] = (if i < 80 { i } else if i < 160 { 0x60 + i - 80 } else { 0xb0 + i - 160 }) as u8
+    }
+    derive(many[80..160], many[0..80], many[160..240], out[..])
+    assert(is(
+        out[..],
+        "b11e398dc80327a1c8e7f78c596a49344f012eda2d4efad8a050cc4c19afa97c59045a99cac7827271cb41c65e590e09da3275600c2f09b8367793a9aca3db71cc30c58179ec3e87c14c01d5c1f3434f1d87",
+    ))
+    derive("", secret[..], "", out[0..42])
+    assert(is(
+        out[0..42],
+        "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8",
+    ))
+}
+
+test "255 parts and no more" {
+    var out: [8160]u8 = [0; 8160]
+    derive("salt", "secret", "info", out[..])
+    assert(is(out[8128..], "568fe149e421479495e803a1dad7d4d0608ce9a3384a329dbdad5279657624f6"))
+}
+
+test "more than can be is refused" expects panic("8,160 bytes at the most") {
+    var out: [8161]u8 = [0; 8161]
+    derive("salt", "secret", "info", out[..])
+}
+
+test var kept: u8 = 0
+
+test fn made(k: *[32]u8) {
+    var out: [40]u8 = [0; 40]
+    derive("salt", k[..], "info", out[..])
+    kept ^= out[0]
+}
+
+test "nothing is told of the secret" {
+    let keys = steady.some[32]()
+    assert(steady.same(made, keys[..]))
+}

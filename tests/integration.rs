@@ -3915,9 +3915,14 @@ fn test_one_build_request_covers_every_kind_of_build() {
     .unwrap();
     assert_eq!(subsystem(checked.bytes().unwrap()), 2);
     assert_eq!(run("unchecked.exe", windowed.bytes().unwrap()).0, 0);
-    let (code, stderr) = run("checked.exe", checked.bytes().unwrap());
-    assert_ne!(code, 0, "the overflow should stop a checked build");
-    assert!(stderr.contains("integer overflow in main") && stderr.contains("main.str:5"), "{stderr}");
+    // It shows why it stopped, and says it to standard error as well (BUG 881).
+    fs::write(dir.join("checked.exe"), checked.bytes().unwrap()).unwrap();
+    let ((_, shown), out) = box_shown(&mut Command::new(dir.join("checked.exe")), "the overflow should stop a checked build");
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_ne!(out.status.code(), Some(0), "the overflow should stop a checked build");
+    for said in [&shown, &stderr] {
+        assert!(said.contains("integer overflow in main") && said.contains("main.str:5"), "{said}");
+    }
 
     // Checks and debug information are separate settings.
     let checks_only = build(&BuildRequest {
@@ -4023,7 +4028,7 @@ fn test_command_line_options_work_in_any_position() {
     ];
     // Of one name: a program names its `.pdb`, which has its own.
     let [a, b, c] = orders.map(|args| {
-        let (code, _, stderr) = strata_in(&dir, None, args);
+        let (code, _, stderr) = strata_in(&dir, Some(&repo_root()), args);
         assert_eq!(code, 0, "{args:?}: {stderr}");
         fs::read(dir.join("same.exe")).unwrap()
     });
@@ -4031,7 +4036,9 @@ fn test_command_line_options_work_in_any_position() {
     // A windowed program with checks: a combination that did not exist before.
     let pe = u32::from_le_bytes(a[0x3c..0x40].try_into().unwrap()) as usize;
     assert_eq!(u16::from_le_bytes(a[pe + 92..pe + 94].try_into().unwrap()), 2);
-    assert_ne!(Command::new(dir.join("same.exe")).status().unwrap().code(), Some(0));
+    let ((_, text), out) = box_shown(&mut Command::new(dir.join("same.exe")), "a windowed build with checks");
+    assert!(text.contains("integer overflow in main"), "{text}");
+    assert_ne!(out.status.code(), Some(0));
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -7149,7 +7156,7 @@ fn test_cli_version_flag() {
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(stdout.trim(), format!("strata {}", env!("CARGO_PKG_VERSION")));
-    assert_eq!(env!("CARGO_PKG_VERSION"), "1.10.5");
+    assert_eq!(env!("CARGO_PKG_VERSION"), "1.11.0");
 }
 
 #[test]
@@ -12530,8 +12537,7 @@ fn test_bug79_archive_keeps_long_member_names() {
     assert_eq!(code, 0, "{stderr}");
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(lines.len(), 2, "{stdout}");
-    assert!(lines[0].starts_with("a_rather_long_member_name.obj: ") && lines[0].ends_with(", one"), "{stdout}");
-    assert!(lines[1].starts_with("a_rather_long_member_name_two.obj: ") && lines[1].ends_with(", two"), "{stdout}");
+    assert_eq!(lines, ["a_rather_long_member_name.obj: one", "a_rather_long_member_name_two.obj: two"]);
     let (code, _, stderr) = strata_in(&dir, None, &["link", "app.obj", "long.lib", "-o", "linked.exe"]);
     assert_eq!(code, 0, "{stderr}");
     assert_eq!(Command::new(dir.join("linked.exe")).status().unwrap().code(), Some(12));
@@ -12745,7 +12751,7 @@ fn test_bug568_a_backslash_before_no_escape_does_not_end_the_language_server() {
     let replies = tools_lsp_session(&[
         TOOLS_LSP_INIT.to_string(),
         tools_lsp_open(uri, "fn good() {}\n"),
-        format!(r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"file:///c:/tmp/other.str","languageId":"strata","version":1,"text":"fn a() {{}} // \é\n"}}}}}}"#),
+        r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///c:/tmp/other.str","languageId":"strata","version":1,"text":"fn a() {} // \é\n"}}}"#.to_string(),
         format!(r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/documentSymbol","params":{{"textDocument":{{"uri":"{uri}"}}}}}}"#),
         TOOLS_LSP_SHUTDOWN.to_string(),
         TOOLS_LSP_EXIT.to_string(),
@@ -12857,6 +12863,9 @@ fn test_bug133_debug_stops_on_negation_and_division_overflow() {
     // Kept in Rust: the language and its code generation, checked by running what the compiler builds.
     for (name, body, wants) in [
         ("neg", "let m: i64 = id(-9223372036854775807) - 1\n    io.println_i64(-m)", "unary `-` on i64"),
+        ("neg_unsigned", "let a: u8 = (id(5)) as u8\n    io.println_i64((-a) as i64)", "unary `-` on u8"),
+        ("neg_unsigned_wide", "let a: u64 = (id(1)) as u64\n    io.println_i64((-a) as i64)", "unary `-` on u64"),
+        ("neg_rows", "let a: [2]u32 = [(id(0)) as u32, (id(1)) as u32]\n    io.println_i64((-a)[1] as i64)", "unary `-` on u32"),
         ("div", "let a: i8 = (id(-128)) as i8\n    let b: i8 = (id(-1)) as i8\n    io.println_i64((a / b) as i64)", "`/` on i8"),
         ("div_assign", "var m: i64 = id(-9223372036854775807) - 1\n    m /= id(-1)\n    io.println_i64(m)", "`/=` on i64"),
     ] {
@@ -12865,8 +12874,13 @@ fn test_bug133_debug_stops_on_negation_and_division_overflow() {
         assert_eq!(code, 1, "{name}: {stderr}");
         assert!(stderr.contains("integer overflow") && stderr.contains(wants), "{name}: {stderr}");
     }
+    // What is known when compiling is refused then.
+    for (name, body, said) in [("known", "let x = -K", "`-(5)` is -5, which does not fit in `u8` (0 to 255)"), ("known_lowest", "let x = -(-128 as i8)", "`-(-128)` is 128, which does not fit in `i8`")] {
+        let err = check_snippet_error(&format!("bug133_{name}"), &format!("let K: u8 = 5\nfn main() {{\n    {body}\n}}\n"));
+        assert!(err.contains(said), "{name}: {err}");
+    }
     // Ordinary negation and division are untouched.
-    let ok_src = "use std.io\nfn id(v: i64) -> i64 { return v }\nup fn main() -> i64 {\n    let a: i64 = id(-7)\n    io.println_i64((-a) + a / id(2) + (-(a / id(-1))))\n    return 0\n}\n";
+    let ok_src = "use std.io\nfn id(v: i64) -> i64 { return v }\nup fn main() -> i64 {\n    let a: i64 = id(-7)\n    let none: u8 = id(0) as u8\n    io.println_i64((-none) as i64 + (-a) + a / id(2) + (-(a / id(-1))))\n    return 0\n}\n";
     assert_eq!(std_regress_both("bug133_ok", ok_src), "-3\n");
 }
 
@@ -15537,6 +15551,8 @@ fn test_a_program_says_so_on_a_processor_it_cannot_run_on() {
     let dir = write_project("processor", &[
         ("main.str", "use std.io\nfn main() -> i64 {\n    io.println(\"ran\")\n    return 7\n}\n"),
         ("lib.str", "up fn one() -> i64 {\n    return 1\n}\n"),
+        ("aes.str", "use std.cpu\nvar b: [16]u8 = [1; 16]\nfn main() -> i64 {\n    b = cpu.aesenc(b, b)\n    return 7\n}\n"),
+        ("both.str", "use std.cpu\nvar b: [16]u8 = [1; 16]\nfn main() -> i64 {\n    b = cpu.clmul_low(cpu.aesimc(b), b)\n    return 7\n}\n"),
         ("asks.str", "use std.cpu\nvar ask: fn() -> bool = cpu.can_run\nfn main() -> i64 {\n    if ask() { return 1 }\n    return 0\n}\n"),
     ]);
     for args in [&["build", "main.str", "-o", "main.exe"][..], &["build", "lib.str", "--dll", "-o", "lib.dll"]] {
@@ -15573,6 +15589,17 @@ fn test_a_program_says_so_on_a_processor_it_cannot_run_on() {
         assert_eq!((code, out.as_str()), (Some(216), ""), "{name}: {err}");
         assert!(err.starts_with("\nerror: this program needs a processor with the x86-64-v3 instructions"), "{name}: {err}");
         assert!(err.ends_with(&format!(" Missing here: {missing}.\n")), "{name}: {err}");
+    }
+
+    // AES and the product with no carry are asked for by a program that uses them alone.
+    for (name, beside, first) in [("aes", ", AES,", "AES, "), ("both", ", AES and PCLMULQDQ,", "AES, PCLMULQDQ, ")] {
+        let (code, _, stderr) = strata_in(&dir, Some(&repo_root()), &["build", &format!("{name}.str"), "-o", "uses.exe"]);
+        assert_eq!(code, 0, "{stderr}");
+        let exe = fs::read(dir.join("uses.exe")).unwrap();
+        assert_eq!(run(name, &exe).0, Some(7), "{name}");
+        let (code, _, err) = run(name, &answered_as(&exe, START, &leaf_1, &none_1));
+        assert_eq!(code, Some(216), "{name}: {err}");
+        assert!(err.contains(&format!("AMD Ryzen){beside} and a system")) && err.ends_with(&format!(" Missing here: {first}{all_1}FMA, F16C, MOVBE.\n")), "{name}: {err}");
     }
 
     // A library answers Windows that it will not load: ERROR_DLL_INIT_FAILED.
@@ -15929,6 +15956,80 @@ fn test_a_windowed_program_shows_its_crash() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn test_bug881_a_windowed_program_shows_every_stop() {
+    // Kept in Rust: it reads the message box a program shows, and closes it.
+    let src = r#"use std.env
+use std.fmt
+use std.mem
+use std.str
+
+let FIXED: [4]i64 = [1, 2, 3, 4]
+
+fn main() {
+    var arena = mem.Arena.new(&mem.heap)
+    let args = env.args(&arena).slice()
+    let how = args[1]
+    let n = args.len
+    if how == "panic" { panic("no way on") }
+    if how == "assert" { assert(n == 3, "with {} of them", n) }
+    if how == "bounds" {
+        var a: [2]i64 = [1, 2]
+        a[n] = 5
+    }
+    if how == "grows" {
+        var b: u8 = 254
+        b += n as u8
+    }
+    if how == "heap" {
+        let p = mem.heap.alloc(48, 8)
+        if p == null { return }
+        mem.heap.free(p, 48, 8)
+        mem.heap.free(p, 48, 8)
+    }
+    if how == "constant" { (((&FIXED[n]) as u64) as *i64).* = 7 }
+}
+"#;
+    let dir = write_project("shown_stops", &[("main.str", src)]);
+    let said = [
+        ("panic", 1, "panic at main.str:13: no way on\n"),
+        ("assert", 1, "with 2 of them"),
+        ("bounds", 1, "bounds check failed"),
+        ("grows", 1, "integer overflow"),
+        ("heap", 1, "heap: a block of 48 bytes was freed, and then freed again\n"),
+        ("constant", 0xC000_0005, "wrote to a constant"),
+    ];
+    for (debug, checked) in [(&["--debug"][..], 6), (&[], 2)] {
+        let (code, _, err) = strata_in(&dir, Some(&repo_root()), &[&["build", "main.str", "--gui", "-o", "shown.exe"], debug].concat());
+        assert_eq!(code, 0, "{err}");
+        // A release build makes the first two alone.
+        for (how, code, says) in &said[..checked] {
+            let (shown, out) = box_shown(Command::new(dir.join("shown.exe")).arg(how), how);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code().unwrap() as u32, *code, "{how}: {err}");
+            assert!(shown.1.contains(says), "{how}: {}", shown.1);
+            assert_eq!(shown.1.trim(), err.trim(), "{how}");
+            assert!(debug.is_empty() || shown.1.contains("main.str:"), "{how}: {}", shown.1);
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_bug882_each_call_written_in_line_keeps_its_line() {
+    // Kept in Rust: it reads where each line's code is in what the compiler makes.
+    // The 2 that `set` is given stands in a register from line 4, so nothing is left to do before the call.
+    let src = "var SINK: i64 = 0\nfn set(n: i64) { if n != SINK { SINK = n } }\nfn f(n: i64) -> i64 {\n    var a: i64 = 2\n    set(n)\n    set(2)\n    set(3)\n    return n + a\n}\nfn main() -> i64 {\n    return f(3) + f(4)\n}\n";
+    let dir = write_project("line_of_each_call", &[("main.str", src)]);
+    let (code, listing, err) = strata_in(&dir, Some(&repo_root()), &["disasm", "main.str", "--debug"]);
+    assert_eq!(code, 0, "{err}");
+    for line in 4..=8 {
+        assert!(listing.contains(&format!("; main.str:{line}:5\n")), "line {line}: {listing}");
+    }
+    assert!(listing.contains("in line at main.str:6"), "{listing}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// A folder with a program in `app` that calls `twice` and `much` in `near.dll`, a DLL its package
 /// lists in the folder `dlls` along with `far.dll`, which that one needs; and in `moved` and `lacking`
 /// two more versions of `near.dll`: one with its functions elsewhere, one without `much`.
@@ -16084,6 +16185,23 @@ up fn main() -> i64 {
 }
 "#;
 const C_SAYS: &str = "2.500 and 42\n<7>\nthree\n1 9 6 42 390\n6 7 12 0 1\n42 3 5a4d -7\n";
+
+#[test]
+fn test_bug872_a_weak_name_that_no_object_file_has_is_0() {
+    // Kept in Rust: it checks which of a project's object files are joined.
+    let dir = write_project("bug872_perhaps", &[("src/main.str", "extern \"obj\" fn perhaps(n: i32) -> i32\nup fn main() -> i64 { return perhaps(1) as i64 }\n")]);
+    for file in ["perhaps", "strong"] {
+        fs::copy(repo_root().join("tests/fixtures/objects").join(format!("{file}.zig.obj")), dir.join(format!("{file}.obj"))).unwrap();
+    }
+    for (objects, want) in [("\"perhaps.obj\"", 100), ("\"perhaps.obj\", \"strong.obj\"", 10210), ("\"strong.obj\", \"perhaps.obj\"", 10210)] {
+        fs::write(dir.join("strata.toml"), format!("[package]\nname = \"perhaps\"\nobjects = [{objects}]\n")).unwrap();
+        for args in [&["run"][..], &["run", "--debug"]] {
+            let (code, out, err) = strata_in(&dir, None, args);
+            assert_eq!((code, &*err), (want, ""), "{objects}: {out}");
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
 
 #[test]
 fn test_bug478_a_weak_function_of_c_is_used_where_no_file_has_its_own() {
@@ -16626,7 +16744,7 @@ fn test_completion_offers_the_builtins_that_exist() {
     fn frame(json: &str) -> Vec<u8> {
         format!("Content-Length: {}\r\n\r\n{}", json.len(), json).into_bytes()
     }
-    let text = "up fn main() -> i64 {\\n    let a = debu\\n    let b = aligno\\n    let c = sizeo\\n    return 0\\n}\\n";
+    let text = "up fn main() -> i64 {\\n    let a = debu\\n    let b = aligno\\n    let c = sizeo\\n    return 0\\n}\\ntype D = distin\\nfn g() { loop k in\\n";
     let mut input = Vec::new();
     input.extend(frame(
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"processId":null,"rootUri":null,"capabilities":{}}}"#,
@@ -16634,7 +16752,7 @@ fn test_completion_offers_the_builtins_that_exist() {
     input.extend(frame(&format!(
         r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"file:///b.str","languageId":"strata","version":1,"text":"{text}"}}}}}}"#
     )));
-    for (id, line, ch) in [(2, 1, 16), (3, 2, 18), (4, 3, 17)] {
+    for (id, line, ch) in [(2, 1, 16), (3, 2, 18), (4, 3, 17), (6, 6, 15), (7, 7, 18)] {
         input.extend(frame(&format!(
             r#"{{"jsonrpc":"2.0","id":{id},"method":"textDocument/completion","params":{{"textDocument":{{"uri":"file:///b.str"}},"position":{{"line":{line},"character":{ch}}}}}}}"#
         )));
@@ -16657,6 +16775,8 @@ fn test_completion_offers_the_builtins_that_exist() {
     assert!(reply(3).contains("\"label\":\"alignof\""), "{}", reply(3));
     let sizes = reply(4);
     assert!(sizes.contains("\"label\":\"sizeof\""), "{sizes}");
+    // BUG 823.
+    assert!(reply(6).contains("\"label\":\"distinct\"") && reply(7).contains("\"label\":\"in\""), "{}{}", reply(6), reply(7));
 }
 
 #[test]
@@ -17371,6 +17491,14 @@ fn test_a_types_function_used_above_its_declaration_is_named() {
         ("generic", "type P[T] = { a: T }\nfn full() -> P[i64] { return P.none[i64]() }\nfn P.none[T]() -> P[T] { return P[T] { a: 1 } }\n", "it is declared at line 3"),
         ("method", "type P[T] = { a: T }\nfn full(p: P[i64]) -> i64 { return p.get() }\nfn P.get[T](p: P[T]) -> T { return p.a }\n", "cannot reference 'P.get' before its declaration"),
         ("absent", "type P = { a: i64 }\nfn full() -> P { return P.none() }\n", "the type `P` has no function `none`"),
+        // BUG 827: so of a type of another module's or the language's, and with its types in the wrong place.
+        ("near", "type P = { a: i64 }\nfn P.make() -> P { return P { a: 1 } }\nfn full() -> P { return P.mak() }\n", "the type `P` has no function `mak` (did you mean 'make'?)"),
+        ("other", "use std.sync\nfn full() { let _g = sync.WaitGroup.new() }\n", "the type `sync.WaitGroup` has no function `new`"),
+        ("language", "fn full() { let _n = i64.parse(\"1\") }\n", "the type `i64` has no function `parse`"),
+        ("local", "use std.vec\nfn full(v: *vec.Vec[i64]) { vec.Vec.room_for(v, 3) }\n", "the type `vec.Vec` has no function `room_for`"),
+        ("types", "use std.vec\nuse std.mem\nfn full() { let _v = vec.Vec[i64].new(&mem.heap) }\n", "the types in brackets are written after the function's name: `vec.Vec.new[...](...)`"),
+        ("two_types", "use std.map\nuse std.mem\nfn full() { let _m = map.HashMap[i64, i64].new(&mem.heap) }\n", "after the function's name: `map.HashMap.new[...](...)`"),
+        ("variant", "type O[T] = | Some(T) | Not\nfn full() { let _o = O[i64].Some(3) }\n", "where the value goes, as in `let x: O[...] = O.Some(...)`"),
     ] {
         let msg = check_snippet_error(&format!("later_{name}"), &format!("{code}up fn main() {{}}\n"));
         assert!(msg.contains(want), "{name}: wanted {want:?}, got {msg}");
@@ -17626,22 +17754,9 @@ mod dbghelp {
             let mut info = symbol_info();
             assert!(SymFromName(h, name.as_ptr(), info.as_mut_ptr()) != 0, "no {func}");
             let addr = u64::from_le_bytes(info[56..64].try_into().unwrap());
-            let mut frame = vec![0u8; 160];
-            frame[0..8].copy_from_slice(&(addr + 16).to_le_bytes());
-            SymSetContext(h, frame.as_mut_ptr(), std::ptr::null_mut());
-            extern "system" fn ids(info: *const u8, _size: u32, user: *mut c_void) -> i32 {
-                unsafe {
-                    let out = &mut *(user as *mut Vec<(String, u32)>);
-                    let ty = *(info.add(4) as *const u32);
-                    let len = *(info.add(76) as *const u32) as usize;
-                    out.push((String::from_utf8_lossy(std::slice::from_raw_parts(info.add(84), len)).into_owned(), ty));
-                }
-                1
-            }
-            let mut locals: Vec<(String, u32)> = Vec::new();
-            SymEnumSymbols(h, 0, std::ptr::null(), ids, &mut locals as *mut _ as *mut c_void);
+            let locals = named_in(h, addr, &info);
             let mut out = Vec::new();
-            for (local, ty) in locals {
+            for Shown { name: local, ty, .. } in locals {
                 let mut ptr_fields = Vec::new();
                 let count = type_info(h, base, ty, 13).unwrap_or(0) as usize;
                 if count > 0 {
@@ -17684,22 +17799,9 @@ mod dbghelp {
             let mut info = symbol_info();
             assert!(SymFromName(h, name.as_ptr(), info.as_mut_ptr()) != 0, "no {func}");
             let addr = u64::from_le_bytes(info[56..64].try_into().unwrap());
-            let mut frame = vec![0u8; 160];
-            frame[0..8].copy_from_slice(&(addr + 16).to_le_bytes());
-            SymSetContext(h, frame.as_mut_ptr(), std::ptr::null_mut());
-            extern "system" fn ids(info: *const u8, _size: u32, user: *mut c_void) -> i32 {
-                unsafe {
-                    let out = &mut *(user as *mut Vec<(String, u32)>);
-                    let ty = *(info.add(4) as *const u32);
-                    let len = *(info.add(76) as *const u32) as usize;
-                    out.push((String::from_utf8_lossy(std::slice::from_raw_parts(info.add(84), len)).into_owned(), ty));
-                }
-                1
-            }
-            let mut locals: Vec<(String, u32)> = Vec::new();
-            SymEnumSymbols(h, 0, std::ptr::null(), ids, &mut locals as *mut _ as *mut c_void);
+            let locals = named_in(h, addr, &info);
             let mut out = Vec::new();
-            if let Some(&(_, ty)) = locals.iter().find(|(n, _)| n == local) {
+            if let Some(&Shown { ty, .. }) = locals.iter().find(|l| l.name == local) {
                 let count = type_info(h, base, ty, 13).unwrap_or(0) as usize;
                 let mut kids = vec![0u32; 2 + count];
                 kids[0] = count as u32;
@@ -17737,15 +17839,77 @@ mod dbghelp {
         pub funcs: Vec<(String, Option<Func>)>,
     }
 
-    extern "system" fn collect(info: *const u8, _size: u32, user: *mut c_void) -> i32 {
-        unsafe {
-            let out = &mut *(user as *mut Vec<(String, u32)>);
-            let size = *(info.add(28) as *const u32);
-            let len = *(info.add(76) as *const u32) as usize;
-            let name = std::slice::from_raw_parts(info.add(84), len);
-            out.push((String::from_utf8_lossy(name).into_owned(), size));
+    /// A local as `dbghelp` shows it at one place in a function: `at` is how far it is from the frame's register.
+    #[derive(Clone, PartialEq)]
+    pub struct Shown {
+        pub name: String,
+        pub ty: u32,
+        pub size: u32,
+        pub at: i64,
+    }
+
+    /// What can be named where the code at `place` is, innermost first.
+    unsafe fn named_at(h: isize, place: u64) -> Vec<Shown> {
+        extern "system" fn collect(info: *const u8, _size: u32, user: *mut c_void) -> i32 {
+            unsafe {
+                let out = &mut *(user as *mut Vec<Shown>);
+                let len = *(info.add(76) as *const u32) as usize;
+                let name = String::from_utf8_lossy(std::slice::from_raw_parts(info.add(84), len)).into_owned();
+                out.push(Shown { name, ty: *(info.add(4) as *const u32), size: *(info.add(28) as *const u32), at: *(info.add(56) as *const i64) });
+            }
+            1
         }
-        1
+        // IMAGEHLP_STACK_FRAME: the instruction the scope is read at comes first.
+        let mut frame = vec![0u8; 160];
+        frame[0..8].copy_from_slice(&place.to_le_bytes());
+        let mut out: Vec<Shown> = Vec::new();
+        unsafe {
+            SymSetContext(h, frame.as_mut_ptr(), std::ptr::null_mut());
+            SymEnumSymbols(h, 0, std::ptr::null(), collect, &mut out as *mut _ as *mut c_void);
+        }
+        out
+    }
+
+    /// What can be named anywhere in the function at `addr`, of which `info` tells the length.
+    unsafe fn named_in(h: isize, addr: u64, info: &[u8]) -> Vec<Shown> {
+        let mut out: Vec<Shown> = Vec::new();
+        for place in addr..addr + u64::from(u32::from_le_bytes(info[28..32].try_into().unwrap())) {
+            for l in unsafe { named_at(h, place) } {
+                if !out.contains(&l) {
+                    out.push(l);
+                }
+            }
+        }
+        out
+    }
+
+    /// For each line of `func` that has code, what can be named in all of it, innermost first.
+    pub fn named_by_line(exe: &std::path::Path, func: &str) -> std::collections::BTreeMap<u32, Vec<Shown>> {
+        const PROCESS: isize = 0x8150;
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = CString::new(exe.parent().unwrap().to_str().unwrap()).unwrap();
+        let image = CString::new(exe.to_str().unwrap()).unwrap();
+        let name = CString::new(func).unwrap();
+        let mut out = std::collections::BTreeMap::new();
+        unsafe {
+            SymSetOptions(0x10);
+            assert!(SymInitialize(PROCESS, dir.as_ptr(), 0) != 0, "SymInitialize");
+            let base = SymLoadModuleEx(PROCESS, std::ptr::null_mut(), image.as_ptr(), std::ptr::null(), 0x1000_0000, 0, std::ptr::null_mut(), 0);
+            assert!(base != 0, "SymLoadModuleEx");
+            let mut info = symbol_info();
+            assert!(SymFromName(PROCESS, name.as_ptr(), info.as_mut_ptr()) != 0, "no {func}");
+            let addr = u64::from_le_bytes(info[56..64].try_into().unwrap());
+            for place in addr..addr + u64::from(u32::from_le_bytes(info[28..32].try_into().unwrap())) {
+                let mut line = Line64 { size: std::mem::size_of::<Line64>() as u32, key: std::ptr::null_mut(), line: 0, file: std::ptr::null(), address: 0 };
+                let mut disp = 0u32;
+                if SymGetLineFromAddr64(PROCESS, place, &mut disp, &mut line) != 0 {
+                    let here = named_at(PROCESS, place);
+                    out.entry(line.line).and_modify(|l: &mut Vec<Shown>| l.retain(|x| here.contains(x))).or_insert(here);
+                }
+            }
+            SymCleanup(PROCESS);
+        }
+        out
     }
 
     fn symbol_info() -> Vec<u8> {
@@ -17824,12 +17988,7 @@ mod dbghelp {
                     }
                     at += 1;
                 }
-                // IMAGEHLP_STACK_FRAME: the instruction the scope is read at comes first.
-                let mut frame = vec![0u8; 160];
-                frame[0..8].copy_from_slice(&at.to_le_bytes());
-                SymSetContext(h, frame.as_mut_ptr(), std::ptr::null_mut());
-                let mut locals: Vec<(String, u32)> = Vec::new();
-                SymEnumSymbols(h, 0, std::ptr::null(), collect, &mut locals as *mut _ as *mut c_void);
+                let locals = named_in(h, addr, &info).into_iter().map(|l| (l.name, l.size)).collect();
                 out.push((f.to_string(), Some(Func { first_line, locals })));
             }
             SymCleanup(h);
@@ -18444,10 +18603,22 @@ fn test_bug694_a_slip_at_the_command_line_is_told_what_was_meant() {
         (&["fmt", "a.str", "--chek"], 2, "'strata fmt' has no option '--chek' (did you mean '--check'?)"),
         (&["bench", "a.str", "--runs", "0"], 2, "--runs needs a whole number above 0, not '0'"),
         (&["build", "a.str", "-o", "folder"], 1, "folder is a folder: -o takes the name of the file to write"),
+        // BUG 820.
+        (&["build", "a.str", "-o", ""], 2, "'-o' needs a value: -o <"),
     ] {
         let (got, out, err) = strata_in(&dir, Some(&repo_root()), words);
         assert!(got == code && err.contains(want), "{words:?}: {got} {out}{err}");
     }
+    // BUG 824: a folder with nothing to list.
+    let (got, out, err) = strata_in(&dir, Some(&repo_root()), &["doc", "folder"]);
+    assert!(got == 1 && err.contains("no .str files under folder"), "{got} {out}{err}");
+    // One command's own help, wherever it is asked for, but not where it is the program's to read.
+    for words in [&["fmt", "--help"][..], &["fmt", "a.str", "-h"]] {
+        let (got, out, err) = strata_in(&dir, Some(&repo_root()), words);
+        assert!(got == 0 && out.starts_with("usage: strata fmt ") && err.is_empty(), "{words:?}: {got} {out}{err}");
+    }
+    let (got, out, err) = strata_in(&dir, Some(&repo_root()), &["run", "a.str", "--", "--help"]);
+    assert!(got == 0 && !out.contains("usage"), "{got} {out}{err}");
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -19555,7 +19726,7 @@ fn test_bug768_a_choice_is_told_from_another_of_its_name() {
         ("let a: i64 = Opt.Some(5)", "`Opt.Some` is a variant of `Opt`, and what is wanted here is `i64`"),
         ("let a = Opt.Some(5)", "nothing here says which `Opt[T]` this is: write its type, as in `let x: Opt[...] = Opt.Some(...)`"),
         ("let a = one.Opt.None", "as in `let x: one.Opt[...] = one.Opt.None`"),
-        ("let a: Opt[i64] = Opt.Nope(3)", "union 'Opt[i64]' has no variant 'Nope'"),
+        ("let a: Opt[i64] = Opt.Nope(3)", "choice 'Opt[i64]' has no variant 'Nope'"),
         ("let a = Opt", "`Opt` is a type, not a value"),
     ] {
         let (code, _, err) = run(body);
@@ -19698,6 +19869,1715 @@ fn test_bug785_many_alternatives_at_once_say_nothing_of_a_variant() {
         let (code, out, err) = build_and_run("bug785", src, debug);
         assert_eq!((code, out.trim()), (0, "1 0 99"), "debug {debug}: {err}");
     }
+}
+
+/// BUG 794: a function field may be written by a pattern's `&name`, by its default, or as another record's.
+#[test]
+fn test_bug794_a_function_field_written_without_its_name_is_not_always_the_same_one() {
+    let src = r#"use std.fmt
+use std.reflect
+fn one(n: i64) -> i64 { return n + 1 }
+fn two(n: i64) -> i64 { return n + 1000 }
+fn small(n: *i64) -> i64 { return n.* + 1 }
+fn large(n: *f64) -> i64 { return 1000 }
+type S = { f: fn(i64) -> i64, k: i64 }
+type D = { f: fn(i64) -> i64 = two, k: i64 = 3 }
+type Task[T] = { run: fn(*T) -> i64, with: *T }
+type W = interface { fn go(self) -> i64 }
+type P = { x: i64 }
+fn P.go(self: *P) -> i64 { return self.x }
+type Q = { x: i64 }
+fn Q.go(self: *Q) -> i64 { return self.x * 100 }
+type H = { w: W, k: i64 }
+fn change(s: *S) { match s { S { f: &g, k } => { g.* = two } } }
+fn run(p: *u8) -> i64 {
+    let t = p as *Task[i64]
+    return t.run(t.with)
+}
+fn main() -> i32 {
+    var s = S { f: one, k: 0 }
+    change(&s)
+    var t = (one, 1)
+    let (&g, _) = t
+    g.* = two
+    var d = D { f: one, k: 1 }
+    reflect.of(&d).start()
+    var x: i64 = 1
+    var y = 2.0
+    var a = Task[i64] { run: small, with: &x }
+    var b = Task[f64] { run: large, with: &y }
+    var p = P { x: 1 }
+    var q = Q { x: 1 }
+    var h = H { w: &p, k: 1 }
+    let H { w: &w, k } = h
+    w.* = &q
+    fmt.println("{} {} {} {} {} {}", s.f(1), t.0(1), d.f(1), run((&a) as *u8), run((&b) as *u8), h.w.go())
+    return 0
+}
+"#;
+    for debug in [false, true] {
+        let (code, out, err) = build_and_run("bug794", src, debug);
+        assert_eq!((code, out.trim()), (0, "1001 1001 1001 2 1000 100"), "debug {debug}: {err}");
+    }
+}
+
+/// BUG 795: a tuple says the type arguments what it is made of, as an argument and as what is wanted.
+#[test]
+fn test_bug795_a_tuple_tells_type_arguments() {
+    let src = r#"type Box[T] = { v: T }
+fn first[A, B](x: (A, B)) -> i64 { return (sizeof(A) * 10 + sizeof(B)) as i64 }
+fn pair[A, B](a: A) -> (A, B) { return (a, 7 as B) }
+fn made[T](n: i64) -> ([2]T, Box[T]) { return ([n as T, 1 as T], Box { v: 2 as T }) }
+fn swap[A, B](x: (A, B)) -> (B, A) { return (x.1, x.0) }
+fn main() -> i32 {
+    let t: (u16, u8) = (3, 4)
+    let p: (i64, f32) = pair(4)
+    let m: ([2]u8, Box[u8]) = made(200)
+    let s = swap(t)
+    let all = first(t) == 21 && p.0 == 4 && p.1 == 7.0 && m.0[0] == 200 && m.1.v == 2 && s.0 == 4
+    return if all { 0 } else { 1 }
+}
+"#;
+    for debug in [false, true] {
+        let (code, _, err) = build_and_run("bug795", src, debug);
+        assert_eq!(code, 0, "debug {debug}: {err}");
+    }
+}
+
+/// BUG 797: room for a type that takes none, and what is read into one.
+#[test]
+fn test_bug797_unfilled_room_for_a_type_that_takes_none() {
+    let src = r#"use std.json
+use std.mem
+type Empty = { }
+fn main() -> i32 {
+    var room: [4096]u8 = [0; 4096]
+    var a = mem.FixedArena.new(room[..])
+    var e = mem.unfilled[Empty]()
+    let none = json.read[[0]i64]("[]", &a) catch { return 1 }
+    e = json.read[Empty]("{\"x\": 1}", &a) catch { return 2 }
+    let right = e == Empty { } && none.len == 0
+    return if right { 0 } else { 3 }
+}
+"#;
+    for debug in [false, true] {
+        let (code, _, err) = build_and_run("bug797", src, debug);
+        assert_eq!(code, 0, "debug {debug}: {err}");
+    }
+}
+
+/// BUG 803: the tool that measures `std.math`, which writes programs with what `std` has.
+#[test]
+fn test_bug803_the_tool_that_measures_math_runs() {
+    if !Command::new("python").arg("--version").output().is_ok_and(|out| out.status.success()) {
+        return;
+    }
+    for how in [&["--count", "5"][..], &["--time"]] {
+        let tool = Command::new("python").args(["-B", "-I", "-X", "utf8", "tools/math_ulp.py", "--strata", env!("CARGO_BIN_EXE_strata"), "--only", "sin"]).args(how).output().unwrap();
+        let said = String::from_utf8_lossy(&tool.stdout);
+        assert!(tool.status.success() && said.contains("\nsin "), "{how:?} {said}{}", String::from_utf8_lossy(&tool.stderr));
+    }
+}
+
+#[test]
+fn test_bug804_805_a_record_starts_as_it_is_written_out() {
+    // A default that takes running, or reads part of a text, was none to `std.reflect` and `std.json`; and none
+    // was there at compile time.
+    let src = r#"use std.fmt
+use std.json
+use std.mem
+use std.reflect
+
+type Way = distinct fn(i64) -> i64
+fn twice(x: i64) -> i64 { return x * 2 }
+fn one(x: i64) -> i64 { return x + 1 }
+fn pick(b: bool) -> fn(i64) -> i64 { return if b { twice } else { one } }
+var loose: i64 = 9
+let WORD: str = "strata"
+type In = { a: u8 = 3, t: str = WORD[1..4] }
+type Bits = packed { p: u16 : 3 = twice(2) as u16, q: u16 : 7 = 100, r: u16 : 6 }
+type A = {
+    n: i64 = twice(21), m: ?i64 = WORD.len, f: fn(i64) -> i64 = pick(true), w: Way = one as Way,
+    i: In = In { a: twice(5) as u8 }, l: ?i64 = loose, z: u32, b: Bits = Bits { r: 1 }
+}
+
+fn sum() -> i64 {
+    var a = A { n: 0, m: null, f: one, w: twice as Way, i: In { a: 0, t: "" }, l: 1, z: 5, b: Bits { p: 0, q: 0, r: 0 } }
+    let any = reflect.of(&a)
+    any.start()
+    let (m, l) = (a.m, a.l)
+    if a.i.t != "tra" || m == null || l != null || any.has_default(5) || any.has_default(6) || !any.has_default(0) { return -1 }
+    return a.n + m * 100 + a.f(8) * 1000 + (a.w as fn(i64) -> i64)(1) * 100000 + a.i.a as i64 * 1000000 + a.b.p as i64 * 100000000 + a.b.q as i64 * 1000000000
+}
+let SUM: i64 = sum()
+
+type Said = { n: ?i64 = twice(40), t: str = WORD[0..2], i: In }
+fn main() -> i32 {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    let x = json.read[Said]("{\"i\": {}}", &arena) catch |e| { fmt.println("{}", e)
+        return 1 }
+    fmt.println("{} {} {}", SUM, sum(), x)
+    return 0
+}
+"#;
+    for debug in [false, true] {
+        let (code, out, err) = build_and_run("b804", src, debug);
+        assert_eq!((code, out.trim()), (0, "100410216642 100410216642 Said { n: 80, t: \"st\", i: In { a: 3, t: \"tra\" } }"), "{err}");
+    }
+}
+
+#[test]
+fn test_bug807_a_null_handed_on_and_back_is_built() {
+    // The room for the value of a `null`, which nothing set, went through `same` and back into itself: the
+    // optimizer followed it round for ever.
+    let src = r#"use std.fmt
+fn same(c: ?f64) -> ?f64 { return c }
+fn made(k: i64) -> ?f64 {
+    var c: ?f64 = null
+    match c {
+        null => {}
+        &v => { (v as ^u64)[0] = k as u64 }
+    }
+    c = same(c)
+    return c
+}
+fn other(k: i64) -> ?f64 {
+    var c: ?f64 = (k + 300) as f64
+    c = same(c)
+    return c
+}
+var one: fn(i64) -> ?f64 = made
+var two: fn(i64) -> ?f64 = other
+fn main() -> i32 {
+    fmt.println("{} {}", one(5), two(5))
+    return 0
+}
+"#;
+    for debug in [false, true] {
+        let (code, out, err) = build_and_run("b807", src, debug);
+        assert_eq!((code, out.trim()), (0, "null 305.0"), "{err}");
+    }
+}
+
+/// BUG 812: an interface given for another that asks for a function of the name with other types is told
+/// so, as a record is, and not that it has none.
+#[test]
+fn test_bug812_an_interface_with_a_function_of_other_types_is_told_of_them() {
+    let src = |given: &str| {
+        format!(
+            "type R8 = interface {{ fn read(self, n: i32) -> i64 }}\ntype RW = interface {{ fn read(self, n: i64) -> i64, fn write(self, n: i64) }}\n\
+             type A = {{ v: i64 }}\nfn A.read(a: *A, n: i64) -> i64 {{ return a.v + n }}\n\
+             fn f(x: {given}) -> i64 {{\n    let y: R8 = {}\n    return y.read(1)\n}}\nfn main() -> i32 {{ return 0 }}\n",
+            if given == "RW" { "&x" } else { "x" }
+        )
+    };
+    for (given, name) in [("RW", "RW"), ("*A", "A")] {
+        let err = check_snippet_error("bug812", &src(given));
+        let want = format!("method 'read' on type '{name}' does not match interface 'R8' signature: it is a `fn(*{name}, i64) -> i64`, and the interface asks for a `fn(*{name}, i32) -> i64`");
+        assert!(err.contains(&want), "{err}");
+    }
+    // BUG 822: one that may be null has no functions, and is told to be looked at first.
+    let err = check_snippet_error("bug822", &src("?RW").replace("= x\n", "= &x\n"));
+    assert!(err.contains("missing method 'read'; it may be null: check it first"), "{err}");
+}
+
+#[test]
+fn test_bug817_a_field_of_a_type_made_from_a_record_is_told_how_to_be_read() {
+    // Kept in Rust: programs that must not build.
+    let says = |of: &str, body: &str| {
+        let source = format!("type Op = {{ a: i64, f: fn(i64) -> i64 }}\ntype Nd = distinct Op\nfn r(o: {of}) -> i64 {{ {body} }}\nfn main() {{}}\n");
+        check_snippet_error("bug817", &source)
+    };
+    for (of, body, name, made) in [
+        ("Nd", "return o.a", "a", "Op"),
+        ("*Nd", "return o.a", "a", "*Op"),
+        ("Nd", "return o.a()", "a", "Op"),
+        ("*Nd", "return o.f(1)", "f", "*Op"),
+    ] {
+        let err = says(of, body);
+        assert!(err.contains(&format!("cannot access field '{name}' on type {of}; it is a type of its own")) && err.contains(&format!("`(x as {made}).{name}`")), "{err}");
+    }
+    assert!(!says("Nd", "return o.b").contains("made from a record"));
+    let source = "type Op = { a: i64, f: fn(i64) -> i64 }\ntype Nd = distinct Op\nfn twice(x: i64) -> i64 { return x * 2 }\nfn r(o: *Nd) -> i64 { return (o as *Op).a + (o.* as Op).f(5) }\nfn main() -> i32 {\n    let o = Op { a: 3, f: twice } as Nd\n    return r(&o) as i32\n}\n";
+    assert_eq!(compile_and_run_snippet("bug817", source).0, 13);
+}
+
+#[test]
+fn test_bug829_a_field_or_variant_that_is_not_there_is_told_with_those_that_are() {
+    // Kept in Rust: what the compiler says about a program it refuses.
+    let types = "type P = { width: i64, height: i64 }\ntype C: u8 = | Red | Green\ntype U = | Empty | Lost | Took(i64)\n\
+                 type Many = | A | B | C | D | E | F | G | H | I\n";
+    for (name, code, want) in [
+        ("near", "let _c = C.Gren", "choice 'C' has no variant 'Gren' (did you mean 'Green'?)"),
+        ("all", "let _c = C.Purple", "choice 'C' has no variant 'Purple' (valid variants: Red, Green)"),
+        ("carries", "let _u = U.Got(3)", "has no variant 'Got' (valid variants: Empty, Lost, Took)"),
+        ("many", "let _m = Many.Zebra", "choice 'Many' has no variant 'Zebra'"),
+        ("pattern", "match u { Got(_x) => {}, _ => {} }", "unknown variant 'Got' for choice 'U' (valid variants: Empty, Lost, Took)"),
+        ("read", "let _d = p.depth", "struct 'P' has no field 'depth' (valid fields: width, height)"),
+        ("made", "let _p = P { width: 1, height: 1, z: 3 }", "struct 'P' has no field 'z' (valid fields: width, height)"),
+        ("offset", "let _o = offsetof(P, heigth)", "struct 'P' has no field 'heigth' (did you mean 'height'?)"),
+    ] {
+        let msg = check_snippet_error(&format!("bug829_{name}"), &format!("{types}fn f(p: P, u: U) {{ {code} }}\nfn main() {{}}\n"));
+        assert!(msg.contains(want) && (name != "many" || !msg.contains("valid variants")), "{name}: wanted {want:?}, got {msg}");
+    }
+}
+
+#[test]
+fn test_bug830_a_name_a_slip_away_is_told_whatever_it_names() {
+    // Kept in Rust: what the compiler says about a program it refuses.
+    let decls = "use std.vec\ntype Record = { a: i64 }\nfn Record.total(self: *Record) -> i64 { return self.a }\n\
+                 type Reader = interface { fn obtain(self) -> i64 }\n";
+    for (name, code, near) in [
+        ("method", "fn f(r: *Record) -> i64 { return r.toatl() }", Some("total")),
+        ("method_of_std", "fn f(v: *vec.Vec[i64]) { v.pussh(3) }", Some("push")),
+        ("interface", "fn f(r: Reader) -> i64 { return r.obtan() }", Some("obtain")),
+        ("method_as_a_value", "fn f() { let _g = Record.totl }", Some("total")),
+        ("method_of_std_as_a_value", "fn f() { let _g = vec.Vec.nwe }", Some("new")),
+        ("receiver", "fn Recrod.more(self: i64) -> i64 { return self }", Some("Record")),
+        ("module", "fn f(v: *vce.Vec[i64]) { v.push(3) }", Some("vec")),
+        ("module_value", "fn f() { let _x = vce.Vec }", Some("vec")),
+        ("type", "fn f(x: *i46) -> i64 { return x.* }", Some("i64")),
+        ("parameter", "fn f[Item](x: Itme) -> Item { return x }\nfn g() -> i64 { return f[i64](3) }", Some("Item")),
+        ("built_in", "fn f() -> u64 { return siezof(Record) }", Some("sizeof")),
+        ("label", "fn f() { 'outer: loop { loop { break 'otuer } } }", Some("outer")),
+        ("word", "fn f() -> i64 { retrun 3 }", Some("return")),
+        ("short_word", "fn f() { vra x = 3 }", Some("var")),
+        ("item", "fnn f() {}", Some("fn")),
+        // No name for a type is near these, and one that is no type is not offered.
+        ("no_type", "fn f(x: int) {}", None),
+        ("no_type_either", "fn f(x: size) {}", None),
+        // A word of the language is near to many names, and offered for one slip only.
+        ("no_word", "fn f() -> i64 { return value }", None),
+    ] {
+        let msg = check_snippet_error(&format!("bug830_{name}"), &format!("{decls}{code}\nfn main() {{}}\n"));
+        let told = near.map(|n| format!("(did you mean '{n}'?)"));
+        assert!(told.as_ref().map_or(!msg.contains("did you mean"), |t| msg.contains(t.as_str())), "{name}: wanted {told:?}, got {msg}");
+    }
+}
+
+#[test]
+fn test_bug831_a_brace_that_is_lost_or_one_too_many_is_named() {
+    // Kept in Rust: what the compiler says about a program it refuses.
+    let open = |line: i64| Some(format!("; going by the indentation, the `{{` of line {line} is not closed"));
+    let extra = |line: i64| Some(format!("; going by the indentation, the `}}` of line {line} is one too many"));
+    let lost = "fn main() {\n    if true {\n        return\n\n    loop {\n        break\n    }\n}\n";
+    for (name, code, told) in [
+        ("then_a_function", format!("{lost}\nfn other() {{}}\n"), open(2)),
+        ("then_a_type", format!("{lost}\ntype P = {{ a: i64 }}\n"), open(2)),
+        ("then_nothing", lost.to_string(), open(2)),
+        ("the_last", "fn main() {\n    let x = 3\n    _ = x\n\nfn other() {}\n".to_string(), open(1)),
+        ("before_else", "fn main() {\n    if true {\n        loop {\n            break\n    } else {\n    }\n}\n".to_string(), open(3)),
+        ("too_many", "fn main() {\n    if true {\n        return\n    }\n    }\n    loop {}\n}\n".to_string(), extra(5)),
+        ("too_many_in_a_match", "fn main() {\n    match 3 {\n        1 => {\n        }\n        }\n        _ => {}\n    }\n}\n".to_string(), extra(5)),
+        // Parameters over two lines, and braces that close where their statement began, are as they should be.
+        ("not_the_braces", "fn f(a: i64,\n     b: i64) {\n    _ = a + b\n}\nfn main() {\n    let x = [1, 2\n    let y = 3\n}\n".to_string(), None),
+    ] {
+        let msg = check_snippet_error(&format!("bug831_{name}"), &code);
+        assert!(told.as_ref().map_or(!msg.contains("indentation"), |t| msg.ends_with(t.as_str())), "{name}: wanted {told:?}, got {msg}");
+    }
+    let msg = check_snippet_error("bug831_nested", "fn main() {\n    fn twice(n: i64) -> i64 { return n * 2 }\n}\n");
+    assert_eq!(msg, "a function in another has no name of its own: write `let twice = fn(...) { ... }`");
+}
+
+#[test]
+fn test_bug832_a_failed_assert_shows_the_texts_in_it_as_written() {
+    // Kept in Rust: what a test that fails prints.
+    let dir = locate_test_dir("bug832");
+    let src = "fn id(s: str) -> str { return s }\nfn two(a: i64, b: i64) -> i64 { return a + b }\n\
+               test \"blanks\" {\n    assert(id(\"a  b\") == id(\"a   // b\"))\n}\n\
+               test \"lines\" {\n    let x = 4\n    assert(two(\n        x, // why\n        2,   /* and */ ) == 7)\n}\n\
+               test \"raw\" {\n    assert(id(r\"a\n  b\") == \"\")\n}\n";
+    fs::write(dir.join("t.str"), src).unwrap();
+    let (_, out, err) = strata_in(&dir, Some(&repo_root()), &["test", "t.str"]);
+    let said = format!("{out}{err}").replace("\r\n", "\n");
+    for want in [
+        "assert(id(\"a  b\") == id(\"a   // b\")) failed\n",
+        "    id(\"a   // b\"): \"a   // b\"\n",
+        "assert(two( x, 2, ) == 7) failed\n    two( x, 2, ): 6\n",
+        "    id(\"a\\n  b\"): \"a\\n  b\"\n",
+    ] {
+        assert!(said.contains(want), "wanted {want}, got {said}");
+    }
+}
+
+#[test]
+fn test_bug833_a_pass_is_kept_for_what_the_test_read_and_no_later_state() {
+    // Kept in Rust: it runs `strata test` several times over files it changes between runs.
+    let dir = locate_test_dir("bug833");
+    let tmp = dir.join("tmp");
+    fs::create_dir_all(&tmp).unwrap();
+    fs::write(dir.join("log.txt"), "").unwrap();
+    fs::write(dir.join("a.txt"), "old").unwrap();
+    let src = "use std.env\nuse std.fs\nuse std.mem\n\n\
+        test \"log\" {\n    let f = try fs.open(\"log.txt\", fs.Open.Append)\n    defer f.close()\n    assert((try f.size()) == 0)\n}\n\n\
+        test \"variables\" {\n    var arena = mem.Arena.pages(65536)\n    defer arena.destroy()\n    let all = try env.all(&arena)\n    \
+        loop v in all.slice() { assert(v.name != \"BUG833\") }\n}\n\n\
+        test \"old\" { assert((try fs.file_size(\"a.txt\")) == 3) }\n\n\
+        test \"writes\" { let _ = try fs.write_file(\"a.txt\", \"newer\") }\n";
+    fs::write(dir.join("main.str"), src).unwrap();
+    let run = |variable: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_strata"));
+        cmd.args(["test", "main.str"]).current_dir(&dir).env("STRATA_HOME", repo_root()).env("TMP", &tmp).env("TEMP", &tmp).env_remove("BUG833");
+        if variable {
+            cmd.env("BUG833", "1");
+        }
+        let out = cmd.output().unwrap();
+        String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n")
+    };
+    let first = run(false);
+    assert!(first.contains("test old ... ok\n") && first.contains("4 test(s) passed"), "{first}");
+    // `old` read a file that a later test of that run wrote, so its pass was not kept.
+    let second = run(false);
+    assert!(second.contains("test log ... ok (cached)") && second.contains("test variables ... ok (cached)") && second.contains("test old ... FAILED"), "{second}");
+    fs::write(dir.join("log.txt"), "something").unwrap();
+    let third = run(true);
+    assert!(third.contains("test log ... FAILED") && third.contains("test variables ... FAILED"), "{third}");
+}
+
+#[test]
+fn test_bug834_a_test_that_prints_the_byte_of_a_mark_is_still_told_of() {
+    // Kept in Rust: what `strata test` makes of a test program's output.
+    let dir = locate_test_dir("bug834");
+    let src = "use std.io\n\ntest \"one\" { io.print(\"a\\x02b\") }\n\ntest \"two\" { io.print(\"\\x02F\") }\n\n\
+               test \"three\" { io.print(\"\\x02\\x02\\n\\x02T\") }\n";
+    fs::write(dir.join("t.str"), src).unwrap();
+    let (code, out, err) = strata_in(&dir, Some(&repo_root()), &["test", "t.str"]);
+    assert_eq!(code, 0, "{out}{err}");
+    for name in ["one", "two", "three"] {
+        assert!(out.contains(&format!("test {name} ... ok")), "{name}: {out}{err}");
+    }
+    assert!(out.contains("3 test(s) passed"), "{out}{err}");
+}
+
+#[test]
+fn test_bug835_a_check_that_cannot_help_is_not_asked_for() {
+    // Kept in Rust: what the compiler says about a program it refuses.
+    let with = |body: &str| format!("fn seen(p: *?*i64) {{ p.* = null }}\nfn main() {{\n    var n = 3\n    var q: ?*i64 = &n\n{body}\n    q = &n\n}}\n");
+    let msg = check_snippet_error("bug835", &with("    seen(&q)\n    if q != null { q.* = 4 }"));
+    assert!(msg.contains("its address is taken, so it may change by that; copy it with `let` and check the copy"), "{msg}");
+    let msg = check_snippet_error("bug835_not_taken", &with("    q.* = 4"));
+    assert!(msg.contains("check it first (`if q == null { return }`"), "{msg}");
+    // Another variable of the name, whose address is taken, is another variable.
+    let msg = check_snippet_error("bug835_another", &with("    if n == 3 { var q: ?*i64 = &n\n        seen(&q) }\n    q.* = 4"));
+    assert!(msg.contains("check it first (`if q == null { return }`"), "{msg}");
+    // What it says to write is accepted.
+    build_and_run("bug835_copied", &with("    seen(&q)\n    let now = q\n    if now != null { now.* = 4 }"), false);
+}
+
+#[test]
+fn test_bug836_an_editor_leads_from_every_name_that_is_declared_somewhere() {
+    // Kept in Rust: driven as an editor drives `strata lsp`.
+    use std::io::Write as _;
+    let shapes = "//! Shapes,\n//! and their colours.\n//! Not this.\nup type Cut = { l: f64, far: i64 }\nup type Spot = { row: i64, cuts: [2]Cut }\nup type Shape = | Round(i64) | Flat\nup fn make(row: i64) -> Spot { return Spot { row, cuts: [Cut { l: 1.0, far: 2 }; 2] } }\n";
+    let main = "use shapes\nuse shapes as sh\nuse all\n\ntype Mine = shapes.Spot\n\nfn last[T](a: []T, n: T) -> T { return if a.len > 0 { a[0] } else { n } }\n\nextern \"kernel32.dll\" fn Sleep(ms: u32)\n\n\
+                fn main() -> i64 {\n    let extra = 1\n    let spots = [shapes.make(1); 3]\n    let a = spots[1].row\n    let b = spots[a].cuts[0].far\n    let c = all.make(4).cuts[1].l\n    let d = Mine { row: 1, cuts: [sh.Cut { l: c, far: 5 }; 2] }\n    \
+                let s = shapes.Shape.Round(d.row)\n    return match s { Round(n) => n + b, Flat => last[i64]([1][..], 2) }\n}\n";
+    let dir = locate_test_dir("bug836");
+    for (name, text) in [("shapes.str", shapes), ("all.str", "up use shapes\n"), ("main.str", main)] {
+        fs::write(dir.join(name), text).unwrap();
+    }
+    let main_uri = format!("file:///{}", dir.join("main.str").display().to_string().replace('\\', "/"));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_strata"))
+        .arg("lsp")
+        .env("STRATA_HOME", repo_root())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("start strata lsp");
+    let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut stdin = child.stdin.take().unwrap();
+    let mut say = |body: &str| stdin.write_all(format!("Content-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).and_then(|()| stdin.flush()).unwrap();
+    say(TOOLS_LSP_INIT);
+    say(&tools_lsp_open(&main_uri, main));
+    // The types are known once the checker has said that `extra` is not used.
+    while !strata::lsp::read_lsp_message(&mut out).unwrap().expect("a warning").contains("extra") {}
+    // What the text up to the name's end is, the file and the line its declaration is on, and what is shown.
+    let asked = [
+        ("use shapes", "shapes.str", 0, "//! Shapes,\\n//! and their colours.\\nuse shapes"),
+        ("[sh", "shapes.str", 0, "use shapes"),
+        ("spots[1].row", "shapes.str", 4, "row: i64"),
+        ("spots[a].cuts", "shapes.str", 4, "cuts: "),
+        ("spots[a].cuts[0].far", "shapes.str", 3, "far: i64"),
+        ("all.make", "shapes.str", 6, "make(row: i64)"),
+        ("all.make(4).cuts[1].l", "shapes.str", 3, "l: f64"),
+        ("Mine { row", "shapes.str", 4, "row: i64"),
+        ("sh.Cut { l: c, far", "shapes.str", 3, "far: i64"),
+        ("match s { Round", "shapes.str", 5, "Shape.Round(i64)"),
+        ("n + b, Flat", "shapes.str", 5, "Shape.Flat"),
+        ("(a: []T", "main.str", 6, "T"),
+        ("Sleep(ms", "main.str", 8, "ms: u32"),
+    ];
+    for (i, (text, ..)) in asked.iter().enumerate() {
+        let place = main.find(text).unwrap() + text.len();
+        let (line, col) = (main[..place].matches('\n').count(), place - main[..place].rfind('\n').map_or(0, |at| at + 1));
+        say(&tools_lsp_at(100 + i, "definition", &main_uri, line, col, ""));
+        say(&tools_lsp_at(200 + i, "hover", &main_uri, line, col, ""));
+    }
+    drop(stdin);
+    let mut replies = Vec::new();
+    while let Some(m) = strata::lsp::read_lsp_message(&mut out).unwrap() {
+        replies.push(m);
+    }
+    child.wait().unwrap();
+    for (i, (text, file, line, shown)) in asked.iter().enumerate() {
+        let (to, hover) = (tools_lsp_reply(&replies, 100 + i), tools_lsp_reply(&replies, 200 + i));
+        assert!(to.contains(&format!("/{file}\"")) && to.contains(&format!("\"start\":{{\"line\":{line},")), "{text}: {to}");
+        assert!(hover.contains(shown) && !hover.contains("Not this"), "{text}: {hover}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A slice whose bounds are written out is checked when compiling, as a written index is. The part of a
+/// generic function that a size never comes to is not.
+#[test]
+fn test_bug839_a_slice_that_cannot_be_is_refused() {
+    for (name, body, said) in [
+        ("past", "let x = a[1..5]", "a slice bound of 5 is outside an array of 2 elements, whose bounds are 0 to 2"),
+        ("from_past", "let x = a[3..]", "a slice bound of 3 is outside an array of 2 elements, whose bounds are 0 to 2"),
+        ("below", "let x = a[-1..]", "a slice bound of -1 is outside an array of 2 elements, whose bounds are 0 to 2"),
+        ("backwards", "let x = a[2..1]", "a slice from 2 to 1 runs backwards"),
+        ("backwards_text", "let x = \"abc\"[2..1]", "a slice from 2 to 1 runs backwards"),
+        ("constant", "let x = a[..FOUR]", "a slice bound of 4 is outside an array of 2 elements"),
+    ] {
+        let err = check_snippet_error(&format!("bug839_{name}"), &format!("let FOUR = 4\nfn main() {{\n    let a = [1, 2]\n    {body}\n}}\n"));
+        assert!(err.contains(said), "{name}: {err}");
+    }
+    let out = build_and_run(
+        "bug839_good",
+        "use std.fmt\nfn head[N: i64](a: [N]i64) -> i64 {\n    if N >= 4 {\n        return a[0..4].len\n    }\n    return a[..].len\n}\nfn main() {\n    let a = [1, 2]\n    fmt.println(\"{} {} {} {}\", a[2..].len, a[2..2].len, a[0..2].len, a[..0].len)\n    fmt.println(\"{} {}\", head(a), head([1, 2, 3, 4, 5]))\n}\n",
+        true,
+    );
+    assert_eq!(out.1.trim().replace("\r\n", "\n"), "0 0 2 0\n2 4");
+}
+
+/// What is said of these names the right thing, at the right place, in the language's own words.
+#[test]
+fn test_bug840_the_checker_says_what_is_wrong() {
+    for (name, body, said) in [
+        ("shift", "var x = 1.5\n    x <<= 1", "operator '<<=' requires integer operands, found f64"),
+        ("range_end", "let n: u8 = 5\n    loop i in 0..n {}", "a range counts in i64, and this bound is u8; `as i64` converts it"),
+        ("range_start", "loop i in 1.5..3 {}", "a range counts in i64, and this bound is f64"),
+        ("number", "match 1.5 { 1 => {}  _ => {} }", "a whole number does not match f64"),
+        ("below", "match 5 { `LATER` => {}  _ => {} }", "`LATER` is declared at line 7, below this use"),
+        ("local_count", "let n = 3\n    let x = [1; n]", "`n` is a local variable, which has no value yet when this is worked out"),
+        ("local_length", "let n = 3\n    if n > 2 {\n        let x: [n]i64 = [0; 3]\n    }", "`n` is a local variable, which has no value yet when this is worked out"),
+        ("module", "let x: Vec[i64] = 1", "undefined symbol 'Vec'"),
+        ("sure_loop", "var it = Two { n: 0 }\n    loop try x in it { _ = x }", "nothing can fail in going through a `Two`, and this loop says `try`"),
+        ("missing", "match C.A { A => {} }", "non-exhaustive match on choice 'C'; missing variant(s): B"),
+        ("twice", "match C.A { A => {}  A => {}  _ => {} }", "duplicate match arm for variant 'A' on choice 'C'"),
+    ] {
+        let err = check_snippet_error(&format!("bug840_{name}"), &format!("type C = | A | B(i64)\ntype Two = {{ n: i64 }}\nfn Two.next(self: *Two) -> ?i64 {{ return null }}\nfn main() {{\n    {body}\n}}\nlet LATER = 5\n"));
+        assert!(err.contains(said), "{name}: {err}");
+        assert!(!err.contains("use std.Vec"), "{name}: {err}");
+    }
+    let err = check_snippet_error("bug840_dll", "extern \"\" fn f()\nfn main() { f() }\n");
+    assert!(err.contains("an `extern` names the DLL its functions are in"), "{err}");
+    for item in ["test \"a\" {}", "bench \"a\" { loop i in testing.rounds() {} }", "assert(1 == 1)"] {
+        let err = check_snippet_error("bug840_up", &format!("up {item}\nfn main() {{}}\n"));
+        assert!(err.contains("leave out the `up`"), "{item}: {err}");
+    }
+}
+
+/// A value with no name whose address is taken lies in the function's memory, as a local does: a pointer or view
+/// into it goes no further than a local's may.
+#[test]
+fn test_bug842_the_address_of_a_value_with_no_name_does_not_leave() {
+    let before = "use std.mem\nuse std.vec\ntype P = { x: i64, y: i64 }\ntype R = { s: []i64 }\ntype W = interface { fn get(self) -> i64 }\nfn P.get(self: *P) -> i64 { return self.x }\nfn P.me(self: *P) -> *P { return self }\nfn two(n: i64) -> [2]i64 { return [n, 6] }\nfn at(n: i64) -> P { return P { x: n, y: 1 } }\nfn list() -> vec.Vec[i64] {\n    var v = vec.Vec.new[i64](&mem.heap)\n    v.push(5)\n    return v\n}\nvar G: ?*P = null\nlet K = [1, 2, 3]\n";
+    let gives = "cannot return a pointer or view into a value made here, which ends with the function";
+    for (name, body, said) in [
+        ("array", "fn f(n: i64) -> []i64 { return [n, 2][..] }", gives),
+        ("constants", "fn f() -> []i64 { return [7, 2][..] }", gives),
+        ("record", "fn f(n: i64) -> *P { return &P { x: n, y: 1 } }", gives),
+        ("field", "fn f(n: i64) -> *i64 { return &at(n).x }", gives),
+        ("result", "fn f(n: i64) -> []i64 { return two(n)[..] }", gives),
+        ("row", "fn f(n: i64) -> ^i64 { return ^two(n)[1] }", gives),
+        ("held", "fn f(n: i64) -> R { return R { s: [n][..] } }", gives),
+        ("interface", "fn f(n: i64) -> W { return &at(n) }", gives),
+        ("method", "fn f(n: i64) -> *P { return at(n).me() }", gives),
+        ("named", "fn f(n: i64) -> ?*P {\n    let p = &at(n)\n    return p\n}", gives),
+        ("branch", "fn f(n: i64) -> *P { return if n > 1 { &at(n) } else { &at(2) } }", gives),
+        ("global", "fn f(n: i64) { G = &at(n) }", "cannot store a pointer or view in a global into a value made here"),
+        ("caller", "fn f(o: *R) { o.s = [1, 2][..] }", "cannot store a pointer or view where the caller can reach it into a value made here"),
+        ("turn", "fn f() -> i64 {\n    var s = K[..]\n    loop i in 0..3 { s = [i, 1][..] }\n    return s[0]\n}", "cannot keep in `s` a pointer or view into a value made in a block that ends before `s` does"),
+        ("list", "fn f() {\n    var l = vec.Vec.new[*P](&mem.heap)\n    loop i in 0..3 { l.push(&at(i)) }\n    l.free()\n}", "cannot keep in `l` a pointer or view into a value made in a block"),
+    ] {
+        let err = check_snippet_error(&format!("bug842_{name}"), &format!("{before}{body}\nfn main() {{}}\n"));
+        assert!(err.contains(said), "{name}: {err}");
+    }
+    // Used where it is, handed on as a copy, or never in the function's memory, it is right.
+    let good = "fn a(n: i64) -> i64 { return [n, 2][..].len + at(n).me().get() }\nfn b(n: i64) -> P { return at(n).me().* }\nfn c() -> []i64 { return K[..] }\nfn d(n: i64) -> i64 {\n    let s = if n > 1 { [n, 1][..] } else { [2, n][..] }\n    let w: W = &at(n)\n    return s[0] * 100 + w.get()\n}\nfn e(p: *P) -> *i64 { return &p.me().y }\nfn g() -> str { return \"abc\"[1..] }\nfn main() {\n    var p = at(8)\n    fmt.println(\"{} {} {} {} {} {} {}\", a(3), b(4).x, c()[2], d(5), d(1), e(&p).*, g())\n}\n";
+    for debug in [false, true] {
+        let (_, out, err) = build_and_run("bug842_good", &format!("use std.fmt\n{before}{good}"), debug);
+        assert_eq!(out.trim(), "5 4 3 505 201 1 bc", "{err}");
+    }
+}
+
+#[test]
+fn test_bug850_no_rewrite_of_the_lint_loses_a_comment() {
+    // `V(k) /* why */ if k == A => ...` was written as `V(A) => ...`. Here a comment stands in every gap there is.
+    let of = |body: &str| format!("type V = | One(i64) | Two(i64, i64) | Nil\nfn out(n: i64) {{}}\nfn f(x: i64, v: V) {{\n    {body}\n}}\nfn main() {{ f(1, V.Nil) }}\n");
+    for (code, body) in [
+        ("match_is_eq", "match x { 1 => { out(1) } _ => { out(2) } }"),
+        ("chain_is_match", "if x == 1 { out(1) } else if x == 2 || x == 3 { out(2) } else if 4 == x { out(3) } else { out(4) }"),
+        ("same_arms", "match x { 1 => { out(1) } 2 => { out(2) } 3 => { out(1) } _ => { out(4) } }"),
+        ("test_in_pattern", "match v { V.One(k) if k == 3 => { out(1) } _ => { out(2) } }"),
+        ("test_in_pattern", "match v { V.Two(k, n) if k == 3 && n > 1 => { out(1) } _ => { out(2) } }"),
+        ("test_in_pattern", "match v { V.One(k) => { if k == 3 { out(1) } } _ => {} }"),
+    ] {
+        assert!(strata::lint::lint_source(Path::new("t.str"), &of(body)).unwrap().iter().any(|h| h.code == code), "{code}: {body}");
+        let gaps: Vec<usize> = body.match_indices(' ').map(|(at, _)| at).collect();
+        let mut kept = 0;
+        for at in gaps {
+            let src = of(&format!("{} /* why */{}", &body[..at], &body[at..]));
+            for (n, _) in strata::lint::lint_source(Path::new("t.str"), &src).unwrap_or_else(|e| panic!("{e}\n{src}")).iter().filter(|h| h.code == code).enumerate() {
+                let fixed = with_the_fix(&src, code, n);
+                assert_eq!(fixed.matches("/* why */").count(), 1, "{src}\nis written as\n{fixed}");
+                kept += 1;
+            }
+        }
+        assert!(kept > 0, "{code}: {body}");
+    }
+}
+
+#[test]
+fn test_bug851_852_the_editor_knows_interfaces_type_parameters_and_what_is_handed_on() {
+    // BUG 851: after `w.`, a `w` of an interface, every member of every type of the file was offered and none of
+    // its own; and likewise after `out().`, `(a).`, `T.` and in a function no check had types for. A module that
+    // hands on another with `up use` offered that one's name and none of its items. BUG 852: a type parameter
+    // was no name, so it was not offered and could not be renamed, and an interface's function was one of the
+    // module's.
+    use std::io::Write as _;
+    let dir = locate_test_dir("bug851_lsp_members");
+    let uri = format!("file:///{}", dir.join("main.str").display().to_string().replace('\\', "/"));
+    fs::write(dir.join("inner.str"), "up type W = interface {\n    fn put(self, n: i64) -> i64\n    fn inner(self)\n}\n\nup fn W.twice(w: W, n: i64) -> i64 {\n    return w.put(n) + w.put(n)\n}\n\nup fn plain(n: i64) -> i64 {\n    return n\n}\n").unwrap();
+    fs::write(dir.join("outer.str"), "up use inner\n").unwrap();
+    let main = "use outer\n\ntype Out = { n: i64 }\ntype C: u8 = | Red | Green\ntype Tree[T] = { items: [4]T, at: i64, by: outer.W, up_to: *Out }\n\nfn Out.put(self: *Out, n: i64) -> i64 {\n    self.n += n\n    return n\n}\n\nfn Out.inner(self: *Out) {}\n\nfn add(a: Out, n: i64) -> i64 { return a.n + n }\n\nfn give(o: *Out) -> outer.W { return o }\n\nfn never[T, N: i64](m: *Tree[T]) -> T {\n    let size = sizeof(T) as i64 + N\n    return m.items[size & 3]\n}\n\nfn kinds[K]() -> i64 { return K.count }\n\nfn no_one[T](m: *Tree[T]) -> i64 {\n    m.by.inner()\n    return m.up_to.put(m.up_to.n)\n}\n\nfn main() {\n    var m = Out { n: 0 }\n    let w: outer.W = &m\n    _ = w.put(1) + w.twice(2)\n    _ = give(&m).put(3)\n    _ = (m).n + m.add(1) + outer.plain(1)\n    _ = C.from(1)\n    let c = C.Red\n    let k = c.name().len + kinds[C]()\n    _ = match c {\n        Red => k\n        Green => 1\n    }\n}\n";
+    fs::write(dir.join("main.str"), main).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_strata"))
+        .arg("lsp")
+        .current_dir(&dir)
+        .env("STRATA_HOME", repo_root())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("start strata lsp");
+    let mut to = child.stdin.take().unwrap();
+    let mut frames = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut say = |body: &str| to.write_all(format!("Content-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).and_then(|()| to.flush()).unwrap();
+    let mut wait = |what: &str| loop {
+        let m = strata::lsp::read_lsp_message(&mut frames).unwrap().expect("an answer");
+        if m.contains(what) {
+            return m;
+        }
+    };
+    say(TOOLS_LSP_INIT);
+    say(&tools_lsp_open(&uri, main));
+    let first = wait("main.str\",\"diagnostics\"");
+    assert!(first.contains("\"diagnostics\":[]"), "{first}");
+    let place = |text: &str, at: usize| (text[..at].matches('\n').count(), at - text[..at].rfind('\n').map_or(0, |i| i + 1));
+    let mut id = 100;
+    // What is offered where `|` stands, the name after it not written yet: as it is told, and those not to be.
+    for (written, offered, not) in [
+        ("    _ = w.|put(1)", &["put", "twice"][..], &["n", "items", "add", "plain"][..]),
+        ("w.|twice(2)", &["put", "twice"], &["n"]),
+        ("give(&m).|put(3)", &["put", "twice"], &["n", "items"]),
+        ("(m).|n", &["n", "put", "add"], &["items", "twice"]),
+        ("m.|add(1)", &["n", "put", "add"], &["items"]),
+        ("outer.|plain", &["plain", "W"], &["inner", "twice", "put"]),
+        ("return m.|items", &["items", "at"], &["n", "put", "add"]),
+        ("m.by.|inner", &["put", "twice", "inner"], &["n", "items"]),
+        ("m.up_to.|put", &["n", "put", "inner", "add"], &["items", "twice"]),
+        ("K.|count", &["count", "from", "parse"], &["n", "items"]),
+        ("C.|from", &["Red", "Green", "count", "from", "parse"], &["n", "put"]),
+        ("c.|name()", &["name", "text"], &["Red", "n"]),
+        ("sizeof(|T)", &["T", "N", "m"], &["K"]),
+        ("\n        |Red => k", &["Red", "Green"], &["T"]),
+        ("\n        |Green => 1", &["Red", "Green"], &[]),
+        ("Red => |k", &["k", "c"], &["Red"]),
+    ] {
+        let at = main.find(&written.replace('|', "")).unwrap_or_else(|| panic!("{written}")) + written.find('|').unwrap();
+        let end = at + main[at..].find(|c: char| !c.is_ascii_alphanumeric()).unwrap();
+        let text = format!("{}{}", &main[..at], &main[end..]);
+        id += 1;
+        say(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didChange","params":{{"textDocument":{{"uri":"{uri}","version":{id}}},"contentChanges":[{{"text":"{}"}}]}}}}"#,
+            strata::ide::escape_json(&text)
+        ));
+        let (line, column) = place(&text, at);
+        say(&tools_lsp_at(id, "completion", &uri, line, column, ""));
+        let items = wait(&format!("\"id\":{id},"));
+        let has = |name: &&&str| items.contains(&format!("\"label\":\"{name}\""));
+        assert_eq!((offered.iter().find(|n| !has(n)), not.iter().find(has)), (None, None), "{written}: {items}");
+    }
+    say(&format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didChange","params":{{"textDocument":{{"uri":"{uri}","version":900}},"contentChanges":[{{"text":"{}"}}]}}}}"#,
+        strata::ide::escape_json(main)
+    ));
+    // What it is and where it is declared, of the same, and renaming.
+    let mut ask = |method: &str, written: &str, more: &str| {
+        let at = main.find(&written.replace('|', "")).unwrap_or_else(|| panic!("{written}")) + written.find('|').unwrap();
+        let (line, column) = place(main, at);
+        id += 1;
+        say(&tools_lsp_at(id, method, &uri, line, column, more));
+        wait(&format!("\"id\":{id},"))
+    };
+    let hover = ask("hover", "w.|put(1)", "");
+    assert!(hover.contains("fn W.put(self, n: i64) -> i64"), "{hover}");
+    let def = ask("definition", "give(&m).|put(3)", "");
+    assert!(def.contains("/inner.str\"") && def.contains("\"start\":{\"line\":1,\"character\":7}"), "{def}");
+    let hover = ask("hover", "return m.|items", "");
+    assert!(hover.contains("items: [4]T"), "{hover}");
+    let call = ask("signatureHelp", "give(&m).put(|3", "");
+    assert!(call.contains("fn W.put(self, n: i64) -> i64") && call.contains("\"activeParameter\":1"), "{call}");
+    let renamed = ask("rename", "sizeof(|T)", ",\"newName\":\"Item\"");
+    assert_eq!(renamed.matches("\"newText\":\"Item\"").count(), 4, "{renamed}");
+    for (written, new_name) in [("sizeof(|T)", "N"), ("as i64 + |N", "T"), ("fn add(|a: Out", "n"), ("K.|count", "zz")] {
+        let refused = ask("rename", written, &format!(",\"newName\":\"{new_name}\""));
+        assert!(refused.contains("\"error\""), "{written}: {refused}");
+    }
+    say(TOOLS_LSP_SHUTDOWN);
+    say(TOOLS_LSP_EXIT);
+    let _ = child.wait();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_bug853_855_a_debugger_is_told_where_each_name_is_and_until_when() {
+    // Kept in Rust: it reads the PDB the compiler writes. What a name showed after its last use was whatever
+    // had taken its place, a large parameter was not there, and every name of a function was told all over it.
+    let source = "var sink = 0
+fn mark(n: i64) { sink += n }
+fn part(big: [12]i64, unused: [12]i64, n: i64) {
+    let first = [n, n + 1, n + 2]
+    mark(first[1] + big[3])
+    let second = [n * 2, n * 3, n * 4]
+    mark(second[2])
+    if n > 1 {
+        let first = n as i32
+        mark(first as i64)
+    }
+    loop i in 0..n {
+        let inner = i * 3
+        mark(inner)
+    }
+    let last = n * 7
+    mark(last)
+    mark(0)
+}
+up fn main() {
+    loop k in 0..3 { part([k; 12], [k; 12], k) }
+}
+";
+    let dir = write_project("bug853", &[("main.str", source)]);
+    let (code, _, err) = strata_in(&dir, Some(&repo_root()), &["build", "main.str", "--debug", "-o", "main.exe"]);
+    assert_eq!(code, 0, "{err}");
+    let lines = dbghelp::named_by_line(&dir.join("main.exe"), "part");
+    let _ = fs::remove_dir_all(&dir);
+    let named = |line: u32| -> Vec<(&str, u32)> {
+        let mut all: Vec<_> = lines[&line].iter().filter(|l| !l.name.contains('.')).map(|l| (l.name.as_str(), l.size)).collect();
+        all.sort();
+        all
+    };
+    let given = [("big", 96), ("n", 8), ("unused", 96)];
+    let with = |more: &[(&'static str, u32)]| {
+        let mut all = [&given[..], more].concat();
+        all.sort();
+        all
+    };
+    assert_eq!(named(4), with(&[]));
+    assert_eq!(named(7), with(&[("first", 24), ("second", 24)]));
+    assert_eq!(named(10), with(&[("first", 4), ("first", 24), ("second", 24)]));
+    // Of two of one name the inner one is told first: it is the one that is meant.
+    assert_eq!(lines[&10].iter().find(|l| l.name == "first").unwrap().size, 4);
+    assert_eq!(named(14), with(&[("first", 24), ("i", 8), ("inner", 8), ("second", 24)]));
+    assert_eq!(named(18), with(&[("first", 24), ("last", 8), ("second", 24)]));
+    // What can be named together is in memory apart.
+    for (line, all) in &lines {
+        for (i, a) in all.iter().enumerate() {
+            for b in &all[i + 1..] {
+                assert!(a.at + i64::from(a.size) <= b.at || b.at + i64::from(b.size) <= a.at, "line {line}: `{}` and `{}` share memory", a.name, b.name);
+            }
+        }
+    }
+}
+
+/// Loops done as rows: a turn that reads as something else what it has just written side by side, one that writes
+/// over what another pointer reads, and a pointer that leads to one of two arrays.
+#[test]
+fn test_bug856_858_rows_of_places_that_are_the_same() {
+    let src = r#"use std.fmt
+fn pairs(p: ^u32, out: ^f32, n: i64) {
+    loop i in 0..n {
+        p[2 * i] = 0x3f800000 + (i as u32)
+        p[2 * i + 1] = 0x40000000 + (i as u32)
+        out[i] = (^p[2 * i] as *f32).* + 1.0
+    }
+}
+fn bytes(p: ^u8, out: ^u16, n: i64) {
+    loop i in 0..n {
+        p[4 * i] = i as u8
+        p[4 * i + 1] = (i + 1) as u8
+        p[4 * i + 2] = (i + 2) as u8
+        p[4 * i + 3] = (i + 3) as u8
+        out[2 * i] = (^p[4 * i] as *u16).*
+        out[2 * i + 1] = (^p[4 * i + 2] as *u16).*
+    }
+}
+fn halves(p: ^u16, out: ^u32, n: i64) {
+    loop i in 0..n {
+        p[2 * i] = (i * 3) as u16
+        p[2 * i + 1] = (i * 5) as u16
+        out[i] = (^p[2 * i] as ^u8)[0] as u32 + ((^p[2 * i + 1] as ^u8)[1] as u32) * 7 + (^p[2 * i + 1] as ^u8)[0] as u32
+    }
+}
+fn a_main() {
+    var a: [128]u32 = [7; 128]
+    var o: [64]f32 = [0.0; 64]
+    pairs(^a[0], ^o[0], 64)
+    var s: f64 = 0.0
+    loop v in o[..] { s += v as f64 }
+    var b: [256]u8 = [9; 256]
+    var c: [128]u16 = [0; 128]
+    bytes(^b[0], ^c[0], 64)
+    var t: u64 = 0
+    loop v in c[..] { t = t *% 31 +% v as u64 }
+    var d: [128]u16 = [9; 128]
+    var e: [64]u32 = [0; 64]
+    halves(^d[0], ^e[0], 64)
+    var u: u64 = 0
+    loop v in e[..] { u = u *% 31 +% v as u64 }
+    fmt.println("{} {} {}", s, t, u)
+}
+fn shift(p: ^u32, q: ^u32, out: ^f32, n: i64) {
+    loop i in 0..n {
+        out[i] = (^p[2 * i] as *f32).* + 1.0
+        let (x, y) = (q[2 * i], q[2 * i + 1])
+        p[2 * i] = x +% 1
+        p[2 * i + 1] = y +% 3
+    }
+}
+fn b_main() {
+    var a: [200]u32 = [0; 200]
+    loop i in 0..200 { a[i] = (i * 1000 + 5) as u32 }
+    var o: [64]f32 = [0.0; 64]
+    shift(^a[2], ^a[0], ^o[0], 64)
+    var t: u64 = 0
+    loop v in a[..] { t = t *% 31 +% v as u64 }
+    loop v in o[..] { t = t *% 31 +% (v * 1000.0) as u64 }
+    fmt.println("{}", t)
+}
+fn note(p: ^i64) { p[0] = p[0] +% 1 }
+fn either(c: bool, n: i64) -> u64 {
+    var a: [100]i64 = [1; 100]
+    var b: [100]i64 = [2; 100]
+    loop i in 0..100 { a[i] = i * n; b[i] = i * 7 + n }
+    var p: ^i64 = ^a[0]
+    if c { note(^b[0]); fmt.println("b"); p = ^b[1] } else { note(^a[0]); fmt.println("a"); p = ^a[1] }
+    loop i in 0..n { p[i] = a[i] +% 3 }
+    loop i in 0..n { p[i] = p[i] +% b[i] *% 5 }
+    var t: u64 = 0
+    loop v in a[..] { t = t *% 31 +% v as u64 }
+    loop v in b[..] { t = t *% 31 +% v as u64 }
+    return t
+}
+fn c_main() {
+    var k: i64 = 60
+    note(&k as ^i64)
+    let n = k
+    fmt.println("{} {}", either(true, n), either(false, n))
+}
+fn main() { a_main()  b_main()  c_main() }
+"#;
+    let [debug, release] = [true, false].map(|debug| build_and_run("bug856", src, debug));
+    assert_eq!(release, debug);
+}
+
+/// A loop done as rows that stores under a condition writes memory: its function is not one that does nothing, and what
+/// was read before it is read again.
+#[test]
+fn test_bug859_a_store_under_a_condition_is_a_store() {
+    let src = r#"use std.fmt
+let T: [64]i32 = [2, 9, 3, 10, 4, 11, 5, 12, 6, 0, 7, 1, 8, 2, 9, 3, 10, 4, 11, 5, 12, 6, 0, 7, 1, 8, 2, 9, 3, 10, 4, 11, 5, 12, 6, 0, 7, 1, 8, 2, 9, 3, 10, 4, 11, 5, 12, 6, 0, 7, 1, 8, 2, 9, 3, 10, 4, 11, 5, 12, 6, 0, 7, 1]
+var G: [64]i32 = [7; 64]
+var L: [64]i64 = [0; 64]
+// It only writes, and only under a condition.
+fn mark(k: i32) {
+    loop i in 0..32 { if T[i] > 5 { G[i] = T[i] *% k } }
+}
+fn around(k: i32) -> i64 {
+    let before = G[1]
+    mark(k)
+    return before as i64 * 100000 + G[1] as i64
+}
+// Read before and after in the function itself.
+fn within() -> i64 {
+    let before = G[9]
+    loop i in 0..32 { if G[i] > 4 { G[i] = (G[i] *% 3 +% 1) ^ (G[i] *% 5 -% 7) } }
+    return before as i64 * 100000 + G[9] as i64
+}
+fn put(p: ^i64) -> i64 {
+    p[7] = 50
+    loop i in 0..64 { if p[i] > 4 { p[i] = (p[i] ^ 1023) +% (p[i] & 77) -% 3 } }
+    return p[7]
+}
+fn main() {
+    let x = around(5)
+    mark(6)
+    let y = G[1]
+    loop i in 0..64 { L[i] = i }
+    fmt.println("{} {} {} {}", x, y, within(), put(^L[0]))
+}
+"#;
+    let [debug, release] = [true, false].map(|debug| build_and_run("bug859", src, debug));
+    assert_eq!(release, debug);
+}
+
+/// A loop done as rows changes an array of the function's own where its condition holds, and leaves the rest as it was.
+#[test]
+fn test_bug860_an_array_of_ones_own_is_left_as_it_was() {
+    let src = r#"use std.fmt
+var g: [96]u32 = [11; 96]
+fn add(n: i64, least: u32) {
+    var own: [96]u32 = [77; 96]
+    loop i in 0..n { if g[i + 4] < least { own[i] = own[i] +% 1 } }
+    fmt.println("{} {}", own[13], own[63])
+}
+fn both(n: i64) {
+    var own: [96]i32 = [5; 96]
+    loop i in 0..n { if (i & 3) == 1 { own[i] = own[i] *% 3 } else if (i & 3) == 2 { own[i] = 9 } }
+    fmt.println("{} {} {} {}", own[4], own[5], own[6], own[7])
+}
+fn main() {
+    let n = g[90] as i64 + 53
+    add(n, 5)
+    add(n, 50)
+    both(n)
+}
+"#;
+    for debug in [true, false] {
+        let (_, out, _) = build_and_run("bug860", src, debug);
+        assert_eq!(out.lines().collect::<Vec<_>>(), ["77 77", "78 78", "5 15 9 5"], "debug: {debug}");
+    }
+}
+
+/// The items of a small array are what it had when they were taken, though it is written before they are used.
+#[test]
+fn test_bug861_the_items_of_an_array_are_what_it_had() {
+    let src = r#"use std.fmt
+fn f(n: i64, k: f32) -> [4]f32 {
+    var r: [4]f32 = [1.0, 2.0, 3.0, 4.0]
+    var o: [4]f32 = [0.0, 0.0, 0.0, 0.0]
+    loop i in 0..n {
+        let (a, b, c, d) = (r[0], r[1], r[2], r[3])
+        r = r * 2.0
+        o = [a * k, b * k, c * k, d * k]
+    }
+    return [o[0] + r[0] * 100.0, o[1], o[2], o[3]]
+}
+fn g(n: i64, k: f32, to: ^f32) -> f32 {
+    var r: [4]f32 = [1.0, 2.0, 3.0, 4.0]
+    loop i in 0..n {
+        let (a, b, c, d) = (r[0], r[1], r[2], r[3])
+        r = r * 2.0
+        let o = [a + k, b + k, c + k, d + k]
+        (to as *[4]f32).* = o
+    }
+    return r[0]
+}
+fn less(n: i64, k: f32) -> i64 {
+    var r: [4]f32 = [1.0, 2.0, 3.0, 4.0]
+    var t: i64 = 0
+    loop i in 0..n {
+        let (a, b, c, d) = (r[0], r[1], r[2], r[3])
+        r = r * 2.0
+        if a < k { t += 1 }
+        if b < k { t += 10 }
+        if c < k { t += 100 }
+        if d < k { t += 1000 }
+    }
+    return t + r[0] as i64 * 100000
+}
+fn main() {
+    let v = f(3, 1.0)
+    fmt.println("{} {} {} {}", v[0], v[1], v[2], v[3])
+    var to: [4]f32 = [0.0; 4]
+    let x = g(3, 1.0, ^to[0])
+    fmt.println("{} {} {} {} {}", x, to[0], to[1], to[2], to[3])
+    fmt.println("{}", less(3, 5.0))
+}
+"#;
+    for debug in [true, false] {
+        let (_, out, _) = build_and_run("bug861", src, debug);
+        assert_eq!(out.lines().collect::<Vec<_>>(), ["804 8 12 16", "8 5 9 13 17", "801123"], "debug: {debug}");
+    }
+}
+
+/// A least of 0 has the loop done again only where the lanes have zeros of both signs, which is asked by their signs
+/// (PERFORMANCE.md 208); the answers are in `tests/loops_by_rows.str`.
+#[test]
+fn test_the_signs_of_the_lanes_are_asked_of_a_least_of_zero() {
+    for (ty, gathers) in [("f32", "vmovmskps"), ("f64", "vmovmskpd")] {
+        for op in ["<", "<=", ">", ">="] {
+            let src = format!("up fn end(a: []{ty}) -> {ty} {{\n    var m = a[0]\n    loop i in 1..a.len {{ if a[i] {op} m {{ m = a[i] }} }}\n    return m\n}}\nup fn main() -> i64 {{\n    let a: [9]{ty} = [2.0, 1.0, 0.0, -0.0, 1.0, 3.0, 0.0, 5.0, 1.0]\n    return if end(a[..]) == 7.0 {{ 1 }} else {{ 0 }}\n}}\n");
+            let asm = listing_of("signs_of_lanes", &src, "end");
+            assert!(asm.contains(gathers), "{op} {ty}: {asm}");
+        }
+    }
+}
+
+#[test]
+fn test_bug862_a_failed_assert_shows_its_condition_as_it_is() {
+    // Kept in Rust: it checks `strata test` as a user runs it.
+    // A text of two lines was shown as one line with a space, so that two texts shown alike were said to
+    // differ; and a quote or a parenthesis in a note took a value's name from it.
+    let dir = locate_test_dir("bug862_asserts");
+    let src = "fn sum(a: i64, b: i64) -> i64 { return a + b }\n\n\
+        test \"two lines\" {\n    let a = \"one two\"\n    assert(a == r\"one\ntwo\")\n}\n\n\
+        test \"notes\" {\n    let a = 1\n    assert(\n        (a + sum(a, // it's \"so (\n            2)) * 2 == 9)\n}\n";
+    fs::write(dir.join("shown.str"), src).unwrap();
+    let (code, out, err) = strata_in(&dir, None, &["test", "shown.str"]);
+    assert_eq!(code, 1, "{err}");
+    let run = out.split("\nfailures:\n").next().unwrap_or("");
+    assert_eq!(
+        run,
+        "shown.str:5: assert(a == \"one\\ntwo\") failed\n    a: \"one two\"\ntest two lines ... FAILED\n\
+         shown.str:11: assert((a + sum(a, 2)) * 2 == 9) failed\n    (a + sum(a, 2)) * 2: 8\ntest notes ... FAILED\n"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_bug863_a_long_turn_of_a_loop_is_built_in_a_moment() {
+    // Kept in Rust: what it asks is that the build ends at all.
+    // What was read twice at each step took twice the time at each (863), and every two places of a turn were
+    // looked for among all such pairs before it (864). So were answers put together of answers (905).
+    let of = |ty: &str, body: String, answer: &str| {
+        format!(
+            "fn f(a: ^{ty}, b: ^{ty}, n: i64) {{\n    loop i in 0..n {{\n        var x = a[i]\n{body}        b[i] = x\n    }}\n}}\n\n\
+             fn main() -> i64 {{\n    var a: [700]{ty} = [3; 700]\n    var b: [700]{ty} = [0; 700]\n    f(^a[0], ^b[0], 40)\n    return {answer}\n}}\n"
+        )
+    };
+    let alike = "if b[0] == b[39] && b[40] == 0 { 7 } else { 8 }";
+    // (`x` is no longer 1 after the first line where both are, and stays so.)
+    let answers = format!(
+        "fn f(a: []i32, b: []i32) -> i64 {{\n    var t: i64 = 0\n    loop i in 0..a.len {{\n        var x = (a[i] > b[i]) as i64\n        let mask = (a[i] > 3) as i64\n{}        t += x\n    }}\n    return t\n}}\n\n\
+         fn main() -> i64 {{\n    var a: [40]i32 = [0; 40]\n    var b: [40]i32 = [2; 40]\n    loop i in 0..40 {{ a[i] = (i & 7) as i32 }}\n    return f(a[..], b[..])\n}}\n",
+        "        x = x ^ (x & mask)\n".repeat(60)
+    );
+    for (name, src, expected) in [
+        ("whole", of("i64", "        x = x ^ (x *% 3)\n".repeat(60), alike), 7),
+        ("byte", of("u8", "        x = (x >> 1) +% (x & 7)\n".repeat(60), alike), 7),
+        // (The last turn writes `b[39]` last, from `a[39]`, and `b[40]` first, with one more.)
+        ("places", of("i64", (1..600).map(|k| format!("        b[i + {k}] = a[i + {k}] +% {k}\n")).collect(), "b[39] * 10 + b[40] - 3"), 31),
+        ("answers", answers, 5),
+    ] {
+        let (code, _, err) = build_and_run(&format!("bug863_{name}"), &src, false);
+        assert_eq!(code, expected, "{name}: {err}");
+    }
+}
+
+#[test]
+fn test_bug865_many_arrays_made_in_place_are_built_in_a_moment() {
+    // Kept in Rust: what it asks is how long the builds take beside each other.
+    let items: Vec<String> = (0..16).map(|k| format!("b[{k}]{}", if k % 4 == 1 { " +% 1" } else { "" })).collect();
+    let line = format!("        b[41] = if math.any(cmp.le(((v & p.*) & struck(p.*, s)), [{}])) {{ 1 }} else {{ 2 }}\n        t +%= b[41]\n", items.join(", "));
+    let built = |lines: usize| {
+        let src = format!(
+            "use std.cmp\nuse std.math\n\n\
+             fn struck(v: [16]u64, k: u64) -> [16]u64 {{\n    var o = v\n    o[15] = k\n    o[0] = v[15]\n    return o\n}}\n\n\
+             fn f(b: ^u64, p: *[16]u64, s: u64) -> u64 {{\n    var t: u64 = 0\n    loop i in 0..1 {{\n        let v: [16]u64 = p.* | [1; 16]\n{}    }}\n    return t\n}}\n\n\
+             fn main() -> i64 {{\n    var b: [64]u64 = [0; 64]\n    var p: [16]u64 = [900; 16]\n    return f(^b[0], &p, 7) as i64 & 255\n}}\n",
+            line.repeat(lines)
+        );
+        let began = std::time::Instant::now();
+        let (code, _, err) = build_and_run(&format!("bug865_{lines}"), &src, false);
+        // No item is as small as what it is compared with: 2 for each line.
+        assert_eq!(code, (lines as i32 * 2) & 255, "{err}");
+        began.elapsed()
+    };
+    // A compiler that is not optimized checks itself at each step, which is what takes its time.
+    if cfg!(debug_assertions) {
+        built(40);
+        return;
+    }
+    // Five times as long now, and twenty before. (Three tries: something else may be running.)
+    let took: Vec<_> = (0..3).map(|_| (built(100), built(250))).take_while(|(few, many)| *many > *few * 12).collect();
+    assert!(took.len() < 3, "250 lines take too long beside 100: {took:?}");
+}
+
+#[test]
+fn test_bug866_a_section_aligned_past_a_page_is_refused() {
+    // Kept in Rust: it checks `strata link` as a user runs it.
+    let dir = locate_test_dir("bug866");
+    fs::write(dir.join("a.str"), "var A: i64 = 3\n\nup fn main() -> i64 { A += 4  return A }\n").unwrap();
+    let home = repo_root();
+    let (code, _, err) = strata_in(&dir, Some(&home), &["build", "a.str", "--obj", "-o", "a.obj"]);
+    assert_eq!(code, 0, "{err}");
+    let mut obj = fs::read(dir.join("a.obj")).unwrap();
+    // `.data` is the third section: how it is aligned is the 20th bit of its flags on, a number one past the power.
+    let flags = 20 + 2 * 40 + 36;
+    assert_eq!(&obj[20 + 2 * 40..][..5], b".data");
+    for (power, fine) in [(12, true), (13, false)] {
+        obj[flags + 2] = obj[flags + 2] & 0x0F | (power + 1) << 4;
+        fs::write(dir.join("b.obj"), &obj).unwrap();
+        let (code, _, err) = strata_in(&dir, Some(&home), &["link", "b.obj", "-o", "b.exe"]);
+        assert_eq!(code == 0, fine, "{err}");
+        if !fine {
+            assert!(err.contains("b.obj: section .data asks to be aligned to 8192 bytes"), "{err}");
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_bug867_a_name_in_a_pattern_or_a_loop_keeps_no_address_that_ends_first() {
+    let whole = |f: &str| {
+        format!(
+            "var G: i64 = 1\ntype R = {{ a: *i64, n: i64 }}\ntype Two = {{ a: *i64, b: *i64 }}\n\
+             fn may(k: i64) -> R ! i64 {{\n    if k > 0 {{ return err(k) }}\n    return ok(R {{ a: &G, n: 1 }})\n}}\n{f}\n"
+        )
+    };
+    // Each keeps the address of `x` past the block of `x`; the statement that does starts on line 10.
+    let refused = [
+        "    let R { a, n } = may(k) catch {\n        var x: i64 = 5\n        R { a: &x, n: 2 }\n    }\n    return a.* + n",
+        "    let (a, n) = match k {\n        1 => { var x: i64 = 5\n            (&x, 2) }\n        _ => (&G, 3)\n    }\n    return a.* + n",
+        "    match may(k) catch {\n        var x: i64 = 5\n        R { a: &x, n: 2 }\n    } {\n        R { a, n } => { return a.* + n }\n    }",
+        "    loop a in match k {\n        1 => { var x = [1, 2]\n            x[..] }\n        _ => { GS[..] }\n    } { G += a }\n    return G",
+        // This was refused, and the line told was the one after `x`.
+        "    let a = match k {\n        1 => { var x: i64 = 5\n            G += x\n            &x }\n        _ => { &G }\n    }\n    return a.*",
+    ];
+    for (i, body) in refused.iter().enumerate() {
+        let src = whole(&format!("fn f(k: i64) -> i64 {{\n{body}\n}}\nfn main() -> i64 {{ return f(1) }}")).replacen("var G: i64 = 1\n", "var G: i64 = 1\nvar GS = [1, 2]\n", 1);
+        let errors = all_errors(&format!("bug867_{i}"), &src);
+        assert!(errors.len() == 1 && errors[0].0 == 10 && errors[0].1.contains("cannot keep the address of `x` in `a`"), "{i}: {errors:?}");
+    }
+    // What a record was given is told field by field, however it comes to a local: `b` is the caller's.
+    let fine = [
+        "    var t = Two { a: p, b: p }\n    t = Two { a: &x, b: p }",
+        "    let s = Two { a: &x, b: p }\n    var t = s\n    t = s",
+        "    let t = match p.* {\n        1 => Two { a: &x, b: p }\n        _ => Two { a: p, b: p }\n    }",
+    ];
+    for (i, body) in fine.iter().enumerate() {
+        let f = |give: &str| whole(&format!("fn f(p: *i64) -> *i64 {{\n    var x: i64 = 3\n{body}\n    x += t.a.*\n    return t.{give}\n}}\nfn main() -> i64 {{ return f(&G).* + 6 }}"));
+        for debug in [false, true] {
+            let (code, _, err) = build_and_run(&format!("bug867_fine_{i}_{debug}"), &f("b"), debug);
+            assert_eq!(code, 7, "{i}: {err}");
+        }
+        let err = check_snippet_error(&format!("bug867_a_{i}"), &f("a"));
+        assert!(err.contains("referencing local variable 'x'"), "{i}: {err}");
+    }
+}
+
+#[test]
+fn test_bug868_a_fixed_value_may_be_made_of_more_than_65535_things() {
+    // Kept in Rust: written out, the table alone would be a file of a megabyte.
+    let words: Vec<String> = (0..66_000).map(|i| format!("\"w{i}\"")).collect();
+    let src = format!("use std.io\nlet T = [{}]\nfn main() {{ io.println(T[65999]) }}\n", words.join(", "));
+    let (code, out, err) = build_and_run("bug868_table", &src, false);
+    assert_eq!((code, out.trim()), (0, "w65999"), "{}", err.chars().take(300).collect::<String>());
+    // 70 arrays in each of 961 calls: of an even `n` a call gives 70 n, and of an odd one 0 + 1 + .. + 69.
+    let arrays: String = (0..70).map(|i| format!("    let a{i} = [n, {i}]\n    s += a{i}[n & 1]\n")).collect();
+    let deep = format!("use std.io\nfn f(n: i64) -> i64 {{\n    var s: i64 = 0\n{arrays}    if n > 0 {{ s += f(n - 1) }}\n    return s\n}}\nlet A = $(f(960))\nfn main() {{ io.println_i64(A) }}\n");
+    let (code, out, err) = build_and_run("bug868_deep", &deep, false);
+    assert_eq!((code, out.trim()), (0, "17320800"), "{err}");
+    // Values that need each other, each 980 calls down, are more than there is room for: that is told, and is no crash.
+    let mut chain = "fn g0(n: i64) -> i64 { return if n == 0 { 1 } else { g0(n - 1) + 1 } }\nlet C0 = $(g0(980))\n".to_string();
+    for i in 1..600 {
+        let of = i - 1;
+        chain += &format!("fn g{i}(n: i64) -> i64 {{ return if n == 0 {{ C{of} }} else {{ g{i}(n - 1) + 1 }} }}\nlet C{i} = $(g{i}(980))\n");
+    }
+    let err = check_snippet_error("bug868_chain", &format!("{chain}fn main() -> i64 {{ let xs = [0; C599]\n    return xs.len }}\n"));
+    assert!(err.contains("goes too deep"), "{err}");
+}
+
+#[test]
+fn test_bug869_a_name_declared_in_a_fixed_value_hides_none_read_outside_it() {
+    let outer = [
+        "match n { 1 => 2, n => n }",
+        "match 3 { n => n } + n",
+        "match 1 { 1 => { let n = n\n n }, _ => 0 }",
+        "match 1 { 1 => { var s: i64 = 0\n loop n in 0..3 { s += n }\n s + n }, _ => 0 }",
+        "match 1 { 1 => { var s: i64 = 0\n if true { let n: i64 = 2\n s = n }\n s + n }, _ => 0 }",
+    ];
+    for (i, e) in outer.iter().enumerate() {
+        let err = check_snippet_error(&format!("bug869_{i}"), &format!("fn f(n: i64) -> i64 {{\n    return $({e})\n}}\nfn main() -> i64 {{ return f(9) }}\n"));
+        assert!(err.contains("when `n`, a local variable, has no value"), "{i}: {err}");
+    }
+    // Its own names are its own.
+    for (i, (e, is)) in [("let n = n\n n", 7), ("var s: i64 = 0\n loop n in 0..3 { s += n }\n s + n", 10), ("var s: i64 = 0\n if true { let n: i64 = 2\n s = n }\n s + n", 9)].iter().enumerate() {
+        let (code, _, err) = build_and_run(&format!("bug869_own_{i}"), &format!("fn main() -> i64 {{ return $(match 7 {{ n => {{ {e} }} }}) }}\n"), false);
+        assert_eq!(code, *is, "{i}: {err}");
+    }
+}
+
+#[test]
+fn test_bug870_a_modules_room_that_nobody_filled_may_be_of_any_type() {
+    // Kept in Rust: each type is tried in both builds, and a kept address is still refused.
+    let head = "use std.mem\ntype C = | One(^u8) | Two(fn() -> i64) | Three\ntype W = interface { fn go(self, n: i64) -> i64 }\n\
+                type M = { s: str, xs: []i64, p: ^u8, f: fn(i64) -> i64, of: ?fn() -> i64, op: ?^u8, os: ?str, w: W, c: C, oa: ?mem.Allocator }\n\
+                fn twice(n: i64) -> i64 { return n * 2 }\n";
+    for debug in [false, true] {
+        let word = if debug { 170 } else { 0 };
+        for (i, ty) in ["^u8", "[]i64", "fn(i64) -> i64", "W", "C", "?^u8", "?str", "?fn() -> i64", "?W", "(str, ^u8)", "(i64 ! C)", "[2]M"].iter().enumerate() {
+            let src = format!(
+                "{head}var X: [1]{ty} = mem.unfilled()\nvar Y: {ty} = mem.unfilled[{ty}]()\nfn main() -> i64 {{\n    var s: i64 = 0\n    let (a, b) = (^X[0] as ^u8, &Y as ^u8)\n    \
+                 loop i in 0..sizeof({ty}) {{ if a[i] != {word} || b[i] != {word} {{ s += 1 }} }}\n    return s\n}}\n"
+            );
+            let (code, _, err) = build_and_run(&format!("bug870_{debug}_{i}"), &src, debug);
+            assert_eq!(code, 0, "{ty}: {err}");
+        }
+        // A text alone is kept by what it says: one is made up. And a function put in such a room is there.
+        let src = format!("{head}var T: str = mem.unfilled()\nfn made() -> M {{\n    var m: M = mem.unfilled()\n    m.f = twice\n    m.s = \"abc\"\n    return m\n}}\nvar N = made()\nfn main() -> i64 {{ return N.f(5) + N.s.len + T.len }}\n");
+        let (code, _, err) = build_and_run(&format!("bug870_{debug}_in"), &src, debug);
+        assert_eq!(code, 13, "{err}");
+    }
+    for bad in ["fn p() -> ^u8 {\n    let s = \"abc\"\n    return ^s[0]\n}\nlet A = p()", "type S = { n: i64 }\nfn S.go(s: *S, n: i64) -> i64 { return n }\nlet K = S { n: 1 }\nfn w() -> W { return &K }\nlet A = w()"] {
+        let err = check_snippet_error("bug870_kept", &format!("{head}{bad}\nfn main() -> i64 {{ return 0 }}\n"));
+        assert!(err.contains("address into compile-time memory"), "{err}");
+    }
+}
+
+#[test]
+fn test_bug871_a_member_of_a_union_is_copied_whole_onto_one_that_lies_over_it() {
+    // Kept in Rust: made for each size, by name, by a pointer and in a module's variable, in both builds and when compiling.
+    for n in [2, 3, 5, 8, 9] {
+        let src = format!(
+            "use std.io\ntype R = {{ n: [{n}]i64 }}\ntype P = {{ pad: i64, r: R }}\ntype U = union {{ a: R, b: P }}\nvar g: U = U {{}}\n\
+             fn sum(r: R) -> i64 {{\n    var h: i64 = 0\n    loop v in r.n[..] {{ h = h * 7 + v }}\n    return h\n}}\n\
+             fn first() -> R {{\n    var r = R {{ n: [0; {n}] }}\n    loop i in 0..{n} {{ r.n[i] = i + 1 }}\n    return r\n}}\n\
+             fn moved() -> i64 {{\n    let want = sum(first())\n    var u = U {{ a: first() }}\n    u.b.r = u.a\n    var wrong: i64 = if sum(u.b.r) == want {{ 0 }} else {{ 1 }}\n    \
+             u.a = u.b.r\n    if sum(u.a) != want {{ wrong += 2 }}\n    let p = &u\n    p.b.r = p.a\n    if sum(u.b.r) != want {{ wrong += 4 }}\n    return wrong\n}}\n\
+             let MADE = $moved()\n\
+             fn main() -> i64 {{\n    g.a = first()\n    g.b.r = g.a\n    let kept: i64 = if sum(g.b.r) == sum(first()) {{ 0 }} else {{ 8 }}\n    return moved() + kept + MADE * 16\n}}\n"
+        );
+        for debug in [false, true] {
+            let (code, _, err) = build_and_run(&format!("bug871_{n}_{debug}"), &src, debug);
+            assert_eq!(code, 0, "{n}, debug {debug}: {err}");
+        }
+    }
+}
+
+#[test]
+fn test_bug873_a_value_nobody_names_lies_where_its_type_asks() {
+    // Kept in Rust: it needs an object file, and a crash of the program is what went wrong.
+    let source = r#"use std.io
+type V = align(16) { pair: [2]i64, next: i64 }
+extern "obj" {
+    fn aligned(n: i64) -> V
+    fn lies_right(at: *V) -> i32
+}
+fn thrown(n: i64) -> i64 {
+    var a: i64 = n
+    let p = &a
+    aligned(1)
+    return p.* + 1
+}
+fn made(n: i64) -> V ! i64 {
+    if n < 0 { return err(n) }
+    return ok(aligned(n))
+}
+fn failed(n: i64) -> i64 ! V {
+    if n < 0 { return err(aligned(n)) }
+    return ok(n)
+}
+fn tried(n: i64) -> i64 ! i64 {
+    var a: i64 = n
+    let p = &a
+    let v = try made(n)
+    return ok(v.pair[0] + v.next + p.*)
+}
+fn caught(n: i64) -> i64 {
+    var a: i64 = n
+    let p = &a
+    return failed(n) catch |e| {
+        var right: i64 = lies_right(&e) as i64
+        let q = &right
+        e.next * 10 + q.* + p.*
+    }
+}
+up fn main() {
+    io.println_i64(thrown(1))
+    io.println_i64(tried(5) catch |e| { e })
+    io.println_i64(tried(-5) catch |e| { e })
+    io.println_i64(caught(7))
+    io.println_i64(caught(-7))
+}
+"#;
+    let dir = write_project("bug873_aligned", &[("src/main.str", source), ("strata.toml", "[package]\nname = \"aligned\"\nobjects = [\"aligned.obj\"]\n")]);
+    fs::copy(repo_root().join("tests/fixtures/objects/aligned.zig.obj"), dir.join("aligned.obj")).unwrap();
+    for args in [&["run"][..], &["run", "--debug"]] {
+        let (code, out, err) = strata_in(&dir, None, args);
+        assert_eq!((code, out.replace('\r', ""), &*err), (0, "2\n16\n-5\n7\n-66\n".to_string(), ""));
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_bug883_a_long_line_typed_at_a_console_is_read_whole() {
+    // Kept in Rust: it takes a console. Windows cuts a typed line to the room the read that waits for it has.
+    let src = format!(
+        r#"{CONSOLE}
+let LONG: i64 = 5000
+
+var records: [5001]Key = [Key {{ kind: 1, down: 1, times: 1, key: 0, scan: 0, unit: 13, state: 0 }}; 5001]
+
+fn letter(i: i64) -> u8 {{ return (i % 26 + 'a') as u8 }}
+
+up fn main() -> i64 {{
+    SetStdHandle(-11, opened("CONOUT$"))
+    let keys = opened("CONIN$")
+    SetStdHandle(-10, keys)
+    loop i in 0..LONG {{ records[i].unit = letter(i) as u16 }}
+    var out = fmt.StringBuilder.new(&mem.heap)
+    var wrote: u32 = 0
+    WriteConsoleInputW(keys, ^records[0], (LONG + 1) as u32, &wrote)
+    let line = io.read_line(&mem.heap)
+    var same: i64 = 0
+    if line != null {{ loop i, c in line {{ if c == letter(i) {{ same += 1 }} }} }}
+    fmt.write(&out, "{{}}", same)
+    // And nine bytes at a time, to the end of the line.
+    WriteConsoleInputW(keys, ^records[0], (LONG + 1) as u32, &wrote)
+    var few: [9]u8 = [0; 9]
+    var n: i64 = 0
+    same = 0
+    loop {{
+        let got = io.read(few[..])
+        loop i in 0..got {{ if few[i] == letter(n + i) {{ same += 1 }} }}
+        n += got
+        if got == 0 || few[got - 1] == '\n' {{ break }}
+    }}
+    fmt.write(&out, " {{}} {{}}", same, n)
+    return fs.write_file("shown.txt", ^out.as_str()[..]) catch {{ 1 }}
+}}
+"#
+    );
+    assert_eq!(run_on_a_console("console_long", &src), "5000 5000 5002");
+}
+
+#[test]
+fn test_bug884_brackets_in_brackets_are_read_once() {
+    // Kept in Rust: the program is made here. Read three times at each level, it would not end.
+    let mut index = "1".to_string();
+    for _ in 0..60 {
+        index = format!("x[[{index}][0]]");
+    }
+    let src = format!("fn main() -> i64 {{\n    let x: [2]i64 = [5, 1]\n    return {index}\n}}\n");
+    let (code, _, err) = build_and_run("bug884_brackets", &src, false);
+    assert_eq!(code, 1, "{err}");
+}
+
+#[test]
+fn test_bug885_commas_where_a_list_has_them() {
+    // Kept in Rust: what the compiler refuses.
+    let message = check_snippet_error("bug885_self", "type Go = interface { fn go(self x: i64) -> i64 }\nfn main() -> i64 { return 0 }\n");
+    assert!(message.contains("expected ',' or ')' after `self`"), "{message}");
+    let src = "fn first[T, U](a: T, b: U) -> T { return a }\nfn main() -> i64 { return first[\n    i64,\n    u8,\n](7, 2) }\n";
+    let (code, _, err) = build_and_run("bug885_types", src, false);
+    assert_eq!(code, 7, "{err}");
+}
+
+#[test]
+fn test_bug886_a_function_in_another_is_told_that_it_sees_its_own_variables() {
+    // Kept in Rust: what the compiler says.
+    let head = "fn call(f: fn(i64) -> i64) -> i64 { return f(1) }\nfn main() -> i64 {\n    var k = [5, 6]\n";
+    for inner in ["return k[0]", "k[1] = a  return a", "let f = fn(b: i64) -> i64 { return k[b] }  return f(a)"] {
+        let message = check_snippet_error("bug886_inner", &format!("{head}    return call(fn(a: i64) -> i64 {{ {inner} }}) + k[0]\n}}\n"));
+        assert!(message.contains("`k` is a variable of the function around this one"), "{inner}: {message}");
+    }
+    let message = check_snippet_error("bug886_length", &format!("{head}    let n = k[0]\n    let a: [n]u8 = [0; n]\n    return call(fn(a: i64) -> i64 {{ return a }})\n}}\n"));
+    assert!(message.contains("`n` is a local variable, which has no value yet"), "{message}");
+}
+
+#[test]
+fn test_bug887_an_object_file_is_one_any_linker_takes() {
+    // Kept in Rust: it reads the symbols of an object file.
+    use strata::linker::CoffObject;
+    let source = |name: &str| {
+        format!("use std.io\ntype A = {{ x: i64 }}\nvar kept: i64 = 3\nfn A.b(self: *A) -> i64 {{\n    kept += self.x\n    return kept\n}}\nfn A__b(n: i64) -> i64 {{\n    return n * kept\n}}\nup fn {name}(n: i64) -> i64 {{\n    var a = A {{ x: n }}\n    io.println_i64(a.b())\n    return A__b(n)\n}}\n")
+    };
+    let calls = "extern \"obj\" fn one(n: i64) -> i64\nextern \"obj\" fn two(n: i64) -> i64\nup fn main() -> i64 {\n    return one(2) + two(3)\n}\n";
+    let dir = write_project("bug887", &[("one.str", &source("one")), ("two.str", &source("two")), ("calls.str", calls)]);
+    let object = |name: &str| compile_coff_obj(&dir.join(format!("{name}.str")), Some(std_dir())).unwrap();
+    let [one, two, calls] = ["one", "two", "calls"].map(object);
+    // What others can name is what is `up`, by that name: two objects have many private ones in common, and
+    // one may have two that are stored alike.
+    let shown = |bytes: &[u8]| CoffObject::parse(bytes).unwrap().defined_external_symbols();
+    assert_eq!((shown(&one), shown(&two)), (vec!["one".to_string()], vec!["two".to_string()]));
+    let mut program = shown(&calls);
+    program.sort();
+    assert_eq!(program, ["_start", "main"]);
+    // What a DLL has is `dll!Name` to `strata link`, and to any other linker what that falls back on.
+    let read = CoffObject::parse(&one).unwrap();
+    let imports: Vec<_> = read.symbols.iter().flatten().filter(|sym| sym.name.contains('!')).collect();
+    assert!(imports.iter().any(|sym| sym.name == "kernel32.dll!WriteFile"));
+    for sym in imports {
+        let other = read.symbols[sym.weak.expect("a weak symbol") as usize].as_ref().unwrap();
+        assert_eq!((other.name.strip_prefix("__imp_"), other.section_num, other.weak), (sym.name.split_once('!').map(|x| x.1), 0, None));
+    }
+    let exe = strata::linker::link_coff_objects(&[&calls, &one, &two]).unwrap();
+    let (code, out) = regress_run_linked(&dir, "calls.exe", &exe);
+    assert_eq!((code, out.replace("\r\n", "\n").as_str()), (2 * 5 + 3 * 6, "5\n6\n"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_bug889_a_choice_held_in_a_type_made_from_u64_counts_on() {
+    // Kept in Rust: what the compiler says about a program it refuses.
+    let code = "type Id = distinct u64\ntype K: Id = | A = 9223372036854775807 | B\nup fn main() -> i64 {\n    return if K.B as u64 == 9223372036854775807 as u64 + 1 { 7 } else { 1 }\n}\n";
+    assert_eq!(compile_and_run_snippet("bug889", code).0, 7);
+}
+
+#[test]
+fn test_bug890_a_number_given_to_from_is_checked_once() {
+    // Kept in Rust: it times the checker.
+    let nested = (0..40).fold("x".to_string(), |inner, _| format!("f(K.from({inner}))"));
+    let code = format!("type K: u8 = | A | B | C\nfn f(k: ?K) -> i64 {{\n    return match k {{\n        null => 1\n        _ => 2\n    }}\n}}\nup fn main() -> i64 {{\n    let x: i64 = 1\n    return {nested}\n}}\n");
+    let started = std::time::Instant::now();
+    assert_eq!(compile_and_run_snippet("bug890", &code).0, 2);
+    assert!(started.elapsed().as_secs() < 20, "each level took twice the time of the one inside it");
+}
+
+#[test]
+fn test_bug891_a_generic_function_hides_no_name_of_its_module_from_another() {
+    // Kept in Rust: it takes two modules.
+    let dir = write_project(
+        "bug891",
+        &[
+            (
+                "early.str",
+                "up fn f[T](x: *T) -> i64 {\n    return x.run(4)\n}\ntype Item = { v: i64 }\nup type G[T] = { a: Item, b: T }\ntype Go = interface { fn go(self) -> i64 }\nup fn asks[T: Go](x: *T) -> i64 {\n    return x.go()\n}\n",
+            ),
+            (
+                "main.str",
+                "use early\nup type Q = { k: i64 }\nup fn Q.go(self: *Q) -> i64 {\n    return self.k\n}\nup type R = { k: i64 }\nup fn R.run[N](self: *R, n: N) -> i64 {\n    var q = Q { k: 5 }\n    return self.k + sizeof(early.G[N]) + early.asks(&q)\n}\nup fn main() -> i64 {\n    var r = R { k: 3 }\n    return early.f(&r)\n}\n",
+            ),
+        ],
+    );
+    assert_eq!(compile_and_run_file(&dir.join("main.str")).0, 3 + 16 + 5);
+    // The function's own body still sees nothing below it.
+    fs::write(dir.join("early.str"), "up fn f[T](x: *T) -> i64 {\n    return x.run(4) + LATER\n}\nlet LATER = 4\n").unwrap();
+    fs::write(dir.join("main.str"), "use early\nup type R = { k: i64 }\nup fn R.run[N](self: *R, n: N) -> i64 {\n    return self.k\n}\nup fn main() -> i64 {\n    var r = R { k: 3 }\n    return early.f(&r)\n}\n").unwrap();
+    let err = check_file(&dir.join("main.str"), Some(std_dir())).unwrap_err();
+    assert!(err.message.contains("cannot reference 'LATER' before its declaration"), "{err}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_bug892_a_let_of_a_type_made_from_an_array_is_not_written() {
+    // Kept in Rust: what the compiler says about a program it refuses.
+    let head = "type Row = distinct [4]i64\ntype R = { r: Row }\nlet G = [1, 2, 3, 4] as Row\nfn make() -> Row {\n    return G\n}\n";
+    let wrong = [
+        ("fn f() {\n    let r = make()\n    r[0] = 5\n}\n", "cannot assign to part of immutable binding 'r'"),
+        ("fn f() {\n    let x = R { r: G }\n    x.r[0] += 5\n}\n", "cannot assign to part of immutable binding 'x'"),
+        ("fn f(p: Row) {\n    p[1] = 9\n}\n", "cannot assign to part of immutable binding 'p'"),
+        ("fn f() {\n    G[1] = 7\n}\n", "cannot assign to part of immutable binding 'G'"),
+        ("fn f() {\n    make()[2] = 3\n}\n", "cannot assign to this expression"),
+    ];
+    for (i, (f, says)) in wrong.iter().enumerate() {
+        let err = check_snippet_error(&format!("bug892_{i}"), &format!("{head}{f}up fn main() -> i64 {{\n    return 0\n}}\n"));
+        assert!(err.contains(says), "{f}: {err}");
+    }
+    let right = "up fn main() -> i64 {\n    var x = R { r: G }\n    x.r[0] = 5\n    var y = x.r\n    y[1] += 7\n    let p = &y[2]\n    p.* = 6\n    return x.r[0] + y[1] * 10 + y[2]\n}\n";
+    assert_eq!(compile_and_run_snippet("bug892", &format!("{head}{right}")).0, 5 + 90 + 6);
+}
+
+#[test]
+fn test_bug893_a_check_for_null_does_not_outlive_a_write_in_the_same_condition() {
+    // Kept in Rust: what the compiler says about a program it refuses.
+    let sets = "(if x.* == 4 {\n        x = null\n        true\n    } else { false })";
+    let uses = [
+        format!("if x != null && {sets} {{ return x.* }}"),
+        format!("if !(x == null || !{sets}) {{ return x.* }}"),
+        format!("loop x != null && {sets} {{ return x.* }}"),
+        format!("assert(x != null && {sets})\n    return x.*"),
+        format!("return if x != null && {sets} {{ x.* }} else {{ 3 }}"),
+        format!("if x == null || !{sets} {{ return 3 }}\n    return x.*"),
+    ];
+    let program = |uses: &str| format!("fn f(a: ?*i64) -> i64 {{\n    var x = a\n    {uses}\n    return 3\n}}\nup fn main() -> i64 {{\n    var n = 4\n    return f(&n)\n}}\n");
+    for (i, used) in uses.iter().enumerate() {
+        let err = check_snippet_error(&format!("bug893_{i}"), &program(used));
+        assert!(err.contains("`x` is a `?*i64`, which may be null"), "{used}: {err}");
+    }
+    // Checked again after it, or not written, it is known.
+    let again = format!("if x != null && !{sets} && x != null {{ return 9 }}\n    x = a\n    if x != null && x.* == 4 && (if true {{ true }} else {{ false }}) {{ return x.* }}");
+    assert_eq!(compile_and_run_snippet("bug893", &program(&again)).0, 4);
+}
+
+#[test]
+fn test_bug894_a_guard_that_writes_null_is_seen_by_the_arms_after_it() {
+    // Kept in Rust: what the compiler says about a program it refuses.
+    let sets = |gives: &str| format!("(if x.* == 4 {{\n            x = null\n            {gives}\n        }} else {{ false }})");
+    let program = |body: &str| format!("fn f(a: ?*i64, n: i64) -> i64 {{\n    var x = a\n    if x == null {{ return 2 }}\n    {body}\n}}\nup fn main() -> i64 {{\n    var n = 4\n    return f(&n, 1)\n}}\n");
+    let wrong = [
+        format!("match n {{\n        1 if {} => {{ return x.* }}\n        _ => {{ return 3 }}\n    }}", sets("true")),
+        format!("match n {{\n        1 if {} => {{ return 9 }}\n        _ => {{ return x.* }}\n    }}", sets("false")),
+        format!("match n {{\n        1 if {} => {{ }}\n        _ => {{ x = a }}\n    }}\n    return x.*", sets("true")),
+        format!("return match n {{\n        1 if {} => 9\n        _ => x.*\n    }}", sets("false")),
+    ];
+    for (i, body) in wrong.iter().enumerate() {
+        let err = check_snippet_error(&format!("bug894_{i}"), &program(body));
+        assert!(err.contains("`x` is a `?*i64`, which may be null"), "{body}: {err}");
+    }
+    // What an arm writes is its own, in a `match` for its value as in a statement.
+    for (i, body) in ["match n {\n        2 => {\n            x = null\n        }\n        _ => { return x.* }\n    }\n    return 7", "return match n {\n        2 => {\n            x = null\n            5\n        }\n        _ => x.*\n    }"].iter().enumerate() {
+        assert_eq!(compile_and_run_snippet(&format!("bug894_ok{i}"), &program(body)).0, 4, "{body}");
+    }
+}
+
+#[test]
+fn test_bug895_nothing_in_a_fixed_value_leaves_it() {
+    // Kept in Rust: what the compiler says about a program it refuses.
+    let program = |body: &str| format!("type Bad = | No\nfn g() -> i64 ! Bad {{\n    return err(Bad.No)\n}}\nfn f() -> i64 ! Bad {{\n    var t = 0\n    loop i in 0..4 {{\n        {body}\n    }}\n    return ok(t)\n}}\nup fn main() -> i64 {{\n    return f() catch |_| {{ 1 }}\n}}\n");
+    for (word, body) in [("break", "t += $(g() catch |_| { break })"), ("continue", "t += $(g() catch |_| { continue })"), ("return", "t += $(g() catch |_| { return })"), ("try", "t += $(try g())")] {
+        let err = check_snippet_error(&format!("bug895_{word}"), &program(body));
+        assert!(err.contains(&format!("'{word}' cannot leave a `$`")), "{body}: {err}");
+    }
+    // Its own loops and functions are left as ever.
+    let own = "t += $(if true {\n            var s = 0\n            loop k in 0..5 {\n                if k == 3 { break }\n                s += k\n            }\n            s\n        } else { 4 })\n        let h = $(fn(a: i64) -> i64 { return a + 1 })\n        t += h(i)";
+    assert_eq!(compile_and_run_snippet("bug895", &program(own)).0, 4 * 3 + 10);
+}
+
+#[test]
+fn test_bug896_a_side_of_an_equality_with_an_empty_variant_is_checked_once() {
+    // Kept in Rust: it times the checker.
+    let nested = (0..40).fold("true".to_string(), |inner, i| if i % 2 == 0 { format!("(f({inner}) == S.E)") } else { format!("(S.E == f({inner}))") });
+    let code = format!("type S = | E | V(i64)\nfn f(b: bool) -> S {{\n    return if b {{ S.E }} else {{ S.V(1) }}\n}}\nup fn main() -> i64 {{\n    return if {nested} {{ 1 }} else {{ 2 }}\n}}\n");
+    let started = std::time::Instant::now();
+    assert_eq!(compile_and_run_snippet("bug896", &code).0, 1);
+    assert!(started.elapsed().as_secs() < 20, "each level took twice the time of the one inside it");
+}
+
+#[test]
+fn test_bug897_a_function_in_an_array_of_any_value_is_called() {
+    // Kept in Rust: it times the checker, and reads what it says about a program it refuses.
+    let head = "type F = fn(i64) -> i64\ntype R = { fs: [2]F, one: ?F }\nfn a(x: i64) -> i64 {\n    return x + 1\n}\nfn b(x: i64) -> i64 {\n    return x * 2\n}\nfn make(n: i64) -> R {\n    return R { fs: [a, b], one: a }\n}\nfn R.as_[N](self: *R, n: N) -> N {\n    return n\n}\n";
+    let program = |body: &str| format!("{head}up fn main() -> i64 {{\n    var i = 1\n    var rows = [make(0), make(1)]\n    let p = &rows\n    {body}\n}}\n");
+    let gives = [
+        ("return rows[i].fs[i](20)", 40),
+        ("return rows[1].fs[0](20)", 21),
+        ("return make(3).fs[i](20)", 40),
+        ("return p[i].fs[i - 1](20)", 21),
+        ("let g = [[a, b], [b, a]]\n    return g[i][0](20) + g[0][i](5)", 50),
+        // Type arguments are what they were.
+        ("return rows[i].as_[i64](20)", 20),
+        ("return make(3).as_[u8](7) as i64", 7),
+    ];
+    for (i, (body, n)) in gives.iter().enumerate() {
+        assert_eq!(compile_and_run_snippet(&format!("bug897_{i}"), &program(body)).0, *n, "{body}");
+    }
+    let err = check_snippet_error("bug897_null", &program("return rows[i].one(3)"));
+    assert!(err.contains("`one` of R is a `?fn(i64) -> i64`, which may be null"), "{err}");
+    // What the brackets follow is checked once.
+    let nested = (0..30).fold("1".to_string(), |inner, _| format!("make({inner}).fs[0](0)"));
+    let started = std::time::Instant::now();
+    assert_eq!(compile_and_run_snippet("bug897_deep", &program(&format!("return {nested}"))).0, 1);
+    assert!(started.elapsed().as_secs() < 20, "each level took twice the time of the one inside it");
+}
+
+#[test]
+fn test_bug898_a_call_of_std_math_reads_its_arguments_as_the_type_wanted_and_once() {
+    // Kept in Rust: it times the checker.
+    let head = "use std.math\nup fn main() -> i64 {\n    let n = 5 as u8\n    let c = n > 3\n    let x = 5.0 as f32\n    let v = [x, x]\n    let m = [[1.0, 0.0], [0.0, 1.0]]\n    _ = (n, c, x, v, m)\n";
+    let gives = [
+        ("math.max[u8](n, if c { 9 } else { 2 }) as i64", 9),
+        ("(math.sqrt[f32](if c { 16.0 } else { 9.0 }) + math.pow[f32](x, match c { true => 2.0  false => 1.0 })) as i64", 29),
+        ("math.max(v, if c { 7.0 } else { 2.0 }).y as i64", 7),
+        ("math.max[f32](v, if c { 1.0 } else { 9.0 }).x as i64", 5),
+    ];
+    for (i, (value, n)) in gives.iter().enumerate() {
+        assert_eq!(compile_and_run_snippet(&format!("bug898_{i}"), &format!("{head}    return {value}\n}}\n")).0, *n, "{value}");
+    }
+    let started = std::time::Instant::now();
+    let nest = |first: &str, before: &str, after: &str| (0..30).fold(first.to_string(), |inner, _| format!("{before}{inner}{after}"));
+    let nested = [
+        (nest("[1.0, 2.0]", "math.mul(m, ", ")") + "[1]", 2),
+        (nest("m", "math.mul(", ", m)") + "[1][1]", 1),
+        (nest("[3.0, 4.0]", "math.normalize(", ")") + ".x * 10.0", 6),
+        (nest("2.0", "math.max([", ", 0.0], [1.0, 1.0])[0]"), 2),
+    ];
+    for (i, (value, n)) in nested.iter().enumerate() {
+        assert_eq!(compile_and_run_snippet(&format!("bug898_deep{i}"), &format!("{head}    return ({value}) as i64\n}}\n")).0, *n, "{i}");
+    }
+    assert!(started.elapsed().as_secs() < 30, "each level took several times the time of the one inside it");
+}
+
+#[test]
+fn test_bug899_arms_that_meet_in_a_short_list_only_do_not_cover_a_long_one() {
+    // Kept in Rust: what the compiler says about a program it refuses.
+    let program = |more: &str| {
+        format!("fn f(v: []bool) -> i64 {{\n    return match v {{\n        [] => 1\n        [_] => 2\n        [_, _] => 3\n        [_, true, ..] => 4\n        [.., false, _] => 5\n{more}    }}\n}}\nup fn main() -> i64 {{\n    let a = [true, false, true, true, true]\n    return f(a[0..4]) * 10 + f(a[..])\n}}\n")
+    };
+    let err = check_snippet_error("bug899", &program(""));
+    assert!(err.contains("this match leaves out values of []bool"), "{err}");
+    // An arm for what they leave out is of use, and with one for each length the match is whole.
+    assert_eq!(compile_and_run_snippet("bug899_whole", &program("        [_, false, true, _] => 6\n        [_, false, .., true, _] => 7\n")).0, 67);
+}
+
+#[test]
+fn test_bug900_a_comment_in_a_list_stays_with_what_it_is_about() {
+    // Kept in Rust: it checks the formatter on source text.
+    let formatted = "// Each of them is as it should be.
+fn f(
+    // all in pixels
+    a: i64, // the a
+    b: i64, // the b
+) -> i64 {
+    return a
+}
+
+extern \"k.dll\" fn g(
+    a: i32,
+    b: i32, // the b
+)
+
+type I = interface {
+    fn go(
+        self, // it
+        x: i64, // how far
+        y: i64,
+    ) -> i64 // when
+}
+
+type F = fn(
+    i64, // the first
+    i64,
+) -> i64
+
+type T = (
+    i64, // the count
+    str, // its name
+)
+
+type C =
+    | A(
+        i64, // the count
+        str,
+    )
+    | B
+
+fn h() -> i64 {
+    let t = (
+        1, // one
+        2, // two
+    )
+    let u = (fn(x: i64) -> i64 {
+        // its own
+        return x
+    }, 2)
+    match t {
+        x if u.1 > g() catch return => return
+        _ => {
+        }
+    }
+    return 0
+}
+";
+    let again = |src: &str| format_source(src, "lists.str").unwrap_or_else(|e| panic!("{}", e.message));
+    assert_eq!(again(formatted), formatted);
+    // The first of them on the line of the bracket.
+    assert_eq!(again(&formatted.replace("fn f(\n    // all in pixels\n", "fn f( // all in pixels\n")), formatted);
+    // One from before a list, put in a block inside it, is there when that is formatted again.
+    let once = again("let x = /* c */ m.f(fn(a: i64) -> i64 {\n    return a\n}, 2)\n");
+    assert_eq!(again(&once), once);
+}
+
+// Kept in Rust: it reads what `strata test` prints.
+#[test]
+fn test_bug901_a_tests_result_begins_a_line() {
+    let dir = write_project("bug901", &[("a.str", "use std.io\ntest \"first\" { io.print(\"abc\") }\ntest \"second\" { io.println(\"def\") }\n")]);
+    let (_, out, err) = strata_in(&dir, Some(&repo_root()), &["test", "--no-cache", "a.str"]);
+    let text = out.replace("\r\n", "\n");
+    assert_eq!(text, "abc\ntest first ... ok\ndef\ntest second ... ok\n2 test(s) passed.\n", "{err}");
+}
+
+#[test]
+fn test_bug902_a_loop_reads_what_was_cut_and_not_what_came_after() {
+    // Kept in Rust: with the test beside it, of what the optimizer makes of one loop.
+    let src = r"fn go(out: []u8, a: i64, b: i64, k: i64) -> i64 {
+    var x = a
+    let saved = (x as u8) as i64
+    if k > 3 { x = b }
+    loop i in 0..out.len { out[i] = (saved ^ i) as u8 }
+    return x
+}
+
+fn again(out: []u8, a: i64, b: i64, k: i64) -> i64 {
+    var x = a
+    let saved = (x as u8) as i64
+    if k > 3 { x = b }
+    loop i in 0..out.len { out[i] = ((x as u8) as i64 +% i) as u8 }
+    return saved
+}
+
+fn main() -> i64 {
+    var o: [33]u8 = [0; 33]
+    if go(o[..], 5, 9, 4) != 9 { return 1 }
+    loop i in 0..33 { if o[i] != (5 ^ i) as u8 { return 2 } }
+    if again(o[..], 5, 9, 4) != 5 { return 3 }
+    loop i in 0..33 { if o[i] != (9 + i) as u8 { return 4 } }
+    return 7
+}
+";
+    for debug in [false, true] {
+        let (code, _, err) = build_and_run("bug902", src, debug);
+        assert_eq!(code, 7, "{err}");
+    }
+}
+
+#[test]
+fn test_bug903_a_sum_that_comes_round_does_not_end_its_loop() {
+    // Kept in Rust: one source at more than one shift. `i << 30` is 0 again after 2^34 turns, and a size of
+    // 2^31 stopped the compiler (904).
+    let src = r"fn differ(base: i64, other: i64, n: i64) -> i64 {
+    var seen: i64 = 0
+    loop i in 0..n {
+        let at = base +% (i << SHIFT)
+        if at != other { seen += 1 }
+        if seen > 5 { break }
+    }
+    return seen
+}
+
+fn together(base: i64, n: i64, most: ^i64) -> i64 {
+    var sum: i64 = 0
+    loop i in 0..n {
+        let at = base +% (i *% 1610612736)
+        sum ^= at
+        if sum > most[0] { sum = most[1]  break }
+    }
+    return sum
+}
+
+fn main() -> i64 {
+    var n: [2]i64 = [(1 << (64 - SHIFT)) + 1, (1 << 35) + 1]
+    let most: [2]i64 = [9000000000, 5]
+    if differ(0, 77, n[0]) != 6 || differ(1, 77, n[0]) != 6 { return 1 }
+    if together(0, n[1], ^most[0]) != 5 { return 2 }
+    return 7
+}
+";
+    for shift in ["30", "31", "8", "9"] {
+        let (code, _, err) = build_and_run(&format!("bug903_{shift}"), &src.replace("SHIFT", shift), false);
+        assert_eq!(code, 7, "{shift}: {err}");
+    }
+}
+
+#[test]
+fn test_bug906_the_pages_of_a_frame_are_touched_where_it_will_be() {
+    // Kept in Rust: what it asks is in the machine code. A frame of a page and no RBP touched `rsp - 8` twice.
+    let mut made = 0;
+    for room in (4000..4080).step_by(8) {
+        let src = format!(
+            "use std.mem\n\nfn deep(p: ^u8) -> i64 {{ return (p as i64) & 1 }}\n\n\
+             fn down(n: i64) -> i64 {{\n    var room = mem.unfilled[[{room}]u8]()\n    if n == 0 {{ return 1 }}\n    let r = down(n - 1)\n    return r + deep(^room[0]) + n\n}}\n\n\
+             fn main() -> i64 {{ return down(100) & 255 }}\n"
+        );
+        let code = listing_of(&format!("bug906_{room}"), &src, "down");
+        assert!(!code.contains("[rsp - "), "{room}: {code}");
+        made += code.contains("sub rsp, 4096") as i32 + code.contains("sub rsp, 4080") as i32;
+    }
+    assert!(made > 0, "no frame was near a page");
 }
 
 #[test]
@@ -20494,6 +22374,17 @@ fn test_pointers_are_never_null() {
         "extern \"kernel32.dll\" fn Sleep(ms: ?u32)\nup fn main() -> i64 { return 0 }\n",
     );
     assert!(msg.contains("?u32"), "{msg}");
+    // Nor does one that foreign code calls, or the type of one (bug 841).
+    for (name, code, said) in [
+        ("defined", "extern fn f(a: ?i64) {}\nfn main() {}\n", "a `?i64` has no C equivalent"),
+        ("result", "extern fn f() -> ?str { return null }\nfn main() {}\n", "a `?str` has no C equivalent"),
+        ("type", "fn g(f: extern fn(?i64) -> i64) -> i64 { return f(null) }\nfn main() {}\n", "a `?i64` has no C equivalent"),
+        ("made_from", "type D = distinct ?i64\nextern fn f(a: D) {}\nfn main() {}\n", "a `D` has no C equivalent"),
+        ("choice", "type C = | A | B\ntype F = extern fn(C)\nfn main() {}\n", "the integer type of its values must be written"),
+    ] {
+        let msg = check_snippet_error(&format!("foreign_opt_{name}"), code);
+        assert!(msg.contains(said), "{name}: {msg}");
+    }
 }
 
 #[test]
@@ -22418,7 +24309,7 @@ up fn main() -> i64 {
         ("choice_number", "use std.windows.Win32.System.SystemInformation as info\nup fn main() -> i64 {\n    var size: u32 = 0\n    info.GetComputerNameExW(2, null, &size)\n    return 0\n}\n",
          "COMPUTER_NAME_FORMAT"),
         ("choice_or", "use std.windows.Win32.System.SystemInformation as info\nup fn main() -> i64 {\n    let k = info.ComputerNameNetBIOS | info.ComputerNameDnsHostname\n    return 0\n}\n",
-         "not supported on union type COMPUTER_NAME_FORMAT"),
+         "not supported on choice COMPUTER_NAME_FORMAT"),
     ];
     for (name, code, want) in cases {
         let message = check_snippet_error(name, code);
@@ -27872,7 +29763,7 @@ fn two() -> (i64, i64) { return (1, 2) }
 fn f(e: Ev, n: i64, s: str, p: P, o: ?i64, b: bool, l: Low, a: [3]i64, sl: []i64, r: ^i64, one: One, d: f64, bn: Btn) -> i64 {
 "#;
     let cases = [
-        ("return match e { Down(Lefft, x) => x  _ => 0 }", "unknown variant 'Lefft' for union 'Btn' (did you mean 'Left'?)"),
+        ("return match e { Down(Lefft, x) => x  _ => 0 }", "unknown variant 'Lefft' for choice 'Btn' (did you mean 'Left'?)"),
         ("return match n { SPAEC => 1  _ => 0 }", "no constant is called `SPAEC` (did you mean 'SPACE'?)"),
         ("return match n { space => 1  _ => 0 }", "`space` is a constant here, and a bare name in a pattern binds"),
         ("return match e { Key(space) => 1  _ => 0 }", "`space` is a constant here"),
@@ -29441,7 +31332,8 @@ if m != null { fmt.println("{}", m.x) }"#,
     ];
     for body in wrong {
         let e = build_error("bug561", &whole(body));
-        assert!(e.contains("which may be null; check it first"), "{body}\n{e}");
+        // (The second is said where the address is taken in reach of the use: BUG 835.)
+        assert!(e.contains("which may be null; check it first") || e.contains("which may be null, and checking it does not help: its address is taken"), "{body}\n{e}");
     }
     for body in right {
         assert_eq!(build_and_run("bug546", &whole(body), true).0, 0, "{body}");
@@ -29680,6 +31572,11 @@ fn main() {{
         ("loop b in balls[..] { b.fall() }", "`b`, a loop's copy of an item (", "loop over `&b` if it is to change"),
         ("loop x in xs[..] { let p = &x\n p.* = 4 }", "`x`, a loop's copy of an item (", "loop over `&x` if it is to change"),
         ("loop x in down { let p = &x\n p.* = 4 }", "`x`, which a loop was given (", "copy it into a `var` if it is to change"),
+        ("match balls[0] { Ball { y, .. } => { let p = &y\n p.* = 5.0 } }", "`y`, which a pattern binds (", "write `&y` in the pattern for the part itself, or copy it into a `var`, if it is to change"),
+        ("let e: i64 ! i64 = err(4)\n _ = e catch |x| { let p = &x\n p.* = 5\n x }", "`x`, the failure a `catch` was given (", "copy it into a `var` if it is to change"),
+        ("loop i in 0..3 { let p = &i\n p.* = 5 }", "`i`, which a loop counts by (", "copy it into a `var` if it is to change"),
+        ("loop i in 0..3 { let p = &i\n p.* = 5\n continue }", "`i`, which a loop counts by (", "copy it into a `var` if it is to change"),
+        ("loop i, x in xs[..] { let p = &i\n p.* = x + 4 }", "`i`, which a loop counts by (", "copy it into a `var` if it is to change"),
         ("var most = 9223372036854775807\n loop i in 1..=most { xs[0] = i\n break }", "a loop cannot count through the largest i64, in main (", ""),
     ];
     for (body, what, instead) in stops {
@@ -30720,6 +32617,12 @@ fn test_m459_a_function_without_a_way_out_and_a_name_in_one_nothing_uses() {
         let err = check_snippet_error("m459", source);
         assert!(err.contains(says), "{says}: {err}");
     }
+    // BUG 816: the program may end in what it calls by a panic or an assert as well, there or further down.
+    for stop in ["fn stop(n: i64) { if n == 0 { panic(\"done\") } }", "fn stop(n: i64) { assert(n != 0) }", "fn low(n: i64) { assert(n != 0) }\nfn stop(n: i64) { low(n) }"] {
+        let source = format!("{stop}\nfn down(n: i64) -> i64 {{\n    stop(n)\n    return down(n - 1)\n}}\nfn main() {{ let _ = down(5) }}\n");
+        let (code, _, err) = build_and_run("m459", &source, false);
+        assert!(code != 0 && err.contains(if stop.contains("panic") { "done" } else { "assert(n != 0) failed" }), "{err}");
+    }
     // A way out, or what may be one: a test, a loop that may not turn, a failure passed on, the program's end.
     let source = "extern \"kernel32.dll\" fn ExitProcess(code: u32)\ntype Sq = { a: i64 }\nfn Sq.area(s: *Sq) -> i64 { return s.a }\nfn area[T](a: *T) -> i64 { return a.area() }\nfn down(n: i64) -> i64 { return if n < 1 { 0 } else { down(n - 1) + 1 } }\nfn some(n: i64) -> i64 {\n    loop i in 0..n { return some(i) }\n    return 5\n}\nfn may(n: i64) -> i64 ! i64 {\n    if n == 0 { return err(7) }\n    return ok(try may(n - 1))\n}\nfn unused[T, N: i64](a: []T) -> i64 {\n    loop i, x in a { if i == N { return match N { 0 => i, n => n } } }\n    return may(N) catch |e| { return e }\n}\nfn turn(n: i64) {\n    if n == 0 { ExitProcess(3) }\n    turn(n - 1)\n}\nfn main() {\n    let s = Sq { a: 4 }\n    if area(&s) + down(3) + some(2) + (may(2) catch 1) == 4 + 3 + 5 + 1 { turn(9) }\n}\n";
     assert_eq!(compile_and_run_snippet("m459", source).0, 3);
@@ -30880,7 +32783,7 @@ fn test_numbers_are_made_narrower_a_row_at_a_time() {
     assert_eq!(compile_and_run_snippet("narrowed_run", &src).0, 0);
     for i in 0..6 {
         let asm = listing_of(&format!("narrowed{i}"), &src, &format!("cut{i}"));
-        assert!(asm.contains("vpack") || asm.contains("vshufps"), "{asm}");
+        assert!(["vpack", "vshufps", "vpshufb"].iter().any(|i| asm.contains(i)), "{asm}");
         assert!(asm.lines().count() < 60, "{asm}");
     }
 }

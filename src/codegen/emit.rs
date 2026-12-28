@@ -61,6 +61,8 @@ pub struct FnSymbol {
     /// The locals and parameters a debugger can show: each one's offset from RBP. Empty for a
     /// function with no RBP frame, or when positions were not kept.
     pub locals: Vec<LocalSym>,
+    /// The scopes `LineMark::scope` tells: for each, the one it is in and which of `locals` it adds.
+    pub scopes: Vec<(u32, Option<usize>)>,
     /// The bytes the function's prologue reserves below its saved registers.
     pub frame_size: u32,
 }
@@ -72,6 +74,8 @@ pub struct LocalSym {
     /// Where it is from RBP, or from RSP in a function that keeps no register for its frame.
     pub offset: i32,
     pub from_rsp: bool,
+    /// Which of the function's slots it is.
+    pub slot: SlotId,
     /// Its type in `CompiledObject::debug_types`.
     pub ty: usize,
 }
@@ -85,6 +89,8 @@ pub struct LineMark {
     pub col: u32,
     /// For inlined code, the file and line of the call it was inlined at (`Instr::Pos`).
     pub called_from: Option<(u32, u32)>,
+    /// Which of `FnSymbol::scopes` it is in.
+    pub scope: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -513,7 +519,8 @@ fn codegen_with_mode(ir: &IrProgram, is_dll: bool, windowed: bool) -> CompiledOb
     // A program reports running out of stack, and a constant written, itself; see `FaultReport`.
     let faults = (!is_dll).then(|| FaultReport::new(&mut externs, &mut strings, &mut globals, ir.crashed));
     // And that the processor cannot run it, before anything else; see `processor`.
-    let refusal = (!is_dll).then(|| processor::Refusal::new(windowed, &mut externs, &mut strings));
+    let more = processor::more_than_the_set(ir);
+    let refusal = (!is_dll).then(|| processor::Refusal::new(more, windowed, &mut externs, &mut strings));
     let mut refused_disp = None;
 
     // 1. Entry stub at offset 0: `_start` (EXE) or `DllMain` (DLL)
@@ -522,7 +529,7 @@ fn codegen_with_mode(ir: &IrProgram, is_dll: bool, windowed: bool) -> CompiledOb
     let (entry_sym_name, entry_unwind) = if is_dll {
         // DllMain(hinstDLL, fdwReason, lpvReserved) -> TRUE (1), or FALSE on a processor the
         // library cannot run on: it then does not load (ERROR_DLL_INIT_FAILED).
-        processor::ask(&mut asm);
+        processor::ask(&mut asm, more);
         // A constant other than zero keeps the flags `ask` left.
         asm.mov_ri64(Reg::Rax, 1);
         let runs = asm.jcc_rel32(Cond::E);
@@ -534,7 +541,7 @@ fn codegen_with_mode(ir: &IrProgram, is_dll: bool, windowed: bool) -> CompiledOb
         // Windows starts entry point with RSP % 16 == 8. Allocate 40 bytes (32 shadow + 8 align).
         asm.sub_ri32(Reg::Rsp, 40);
         let prolog_end = (asm.pos() - entry_offset) as u8;
-        processor::ask(&mut asm);
+        processor::ask(&mut asm, more);
         let runs = asm.jcc_rel32(Cond::E);
         asm.mov_rr(Reg::Rcx, Reg::R10);
         refused_disp = Some(asm.call_rel32());
@@ -582,6 +589,7 @@ fn codegen_with_mode(ir: &IrProgram, is_dll: bool, windowed: bool) -> CompiledOb
         jump_tables: Vec::new(),
         lines: Vec::new(),
         locals: Vec::new(),
+        scopes: Vec::new(),
         frame_size: 0,
     });
 
@@ -606,8 +614,8 @@ fn codegen_with_mode(ir: &IrProgram, is_dll: bool, windowed: bool) -> CompiledOb
         let end = asm.pos();
         // Shortening jumps can bring two marks to one place; the later statement is what runs.
         let mut lines: Vec<LineMark> = Vec::new();
-        for (at, file, line, col, called_from) in std::mem::take(&mut asm.line_marks) {
-            let mark = LineMark { offset: (at - start) as u32, file, line, col, called_from };
+        for (at, (file, line, col, called_from, scope)) in std::mem::take(&mut asm.line_marks) {
+            let mark = LineMark { offset: (at - start) as u32, file, line, col, called_from, scope };
             match lines.last_mut() {
                 Some(last) if last.offset == mark.offset => *last = mark,
                 _ => lines.push(mark),
@@ -620,6 +628,7 @@ fn codegen_with_mode(ir: &IrProgram, is_dll: bool, windowed: bool) -> CompiledOb
             unwind,
             jump_tables,
             lines,
+            scopes: f.scopes.iter().map(|s| (s.up, s.slot.and_then(|slot| locals.binary_search_by_key(&slot, |l: &LocalSym| l.slot).ok()))).collect(),
             locals,
             frame_size,
         });
@@ -633,7 +642,7 @@ fn codegen_with_mode(ir: &IrProgram, is_dll: bool, windowed: bool) -> CompiledOb
         let start = asm.pos();
         asm.patch_rel32(disp, start);
         asm.begin_function();
-        let unwind = report.emit_handler(&mut asm, &mut relocs, &mut internal_calls, ir.trace_stop_from);
+        let unwind = report.emit_handler(&mut asm, &mut relocs, &mut internal_calls, ir.trace_tell.zip(ir.trace_stop_from));
         fn_symbols.push(FnSymbol {
             name: "strata_fault".to_string(),
             offset: start,
@@ -642,6 +651,7 @@ fn codegen_with_mode(ir: &IrProgram, is_dll: bool, windowed: bool) -> CompiledOb
             jump_tables: Vec::new(),
             lines: Vec::new(),
             locals: Vec::new(),
+            scopes: Vec::new(),
             frame_size: 0,
         });
     }
@@ -661,6 +671,7 @@ fn codegen_with_mode(ir: &IrProgram, is_dll: bool, windowed: bool) -> CompiledOb
             jump_tables: Vec::new(),
             lines: Vec::new(),
             locals: Vec::new(),
+            scopes: Vec::new(),
             frame_size: 0,
         });
     }
@@ -807,14 +818,14 @@ impl FaultReport {
         handler
     }
 
-    /// The handler, `LONG handler(EXCEPTION_POINTERS*)`, which ends a `--debug` program through
-    /// `stop_from`, `std.trace`'s. Returns its unwind information.
+    /// The handler, `LONG handler(EXCEPTION_POINTERS*)`, which ends a `--debug` program that wrote to a
+    /// constant through `trace`, `std.trace`'s `tell` and `stop_from`. Returns its unwind information.
     fn emit_handler(
         &self,
         asm: &mut Asm,
         relocs: &mut Vec<Reloc>,
         internal_calls: &mut Vec<(usize, FnId)>,
-        stop_from: Option<FnId>,
+        trace: Option<(FnId, FnId)>,
     ) -> FnUnwindInfo {
         // The frame: 32 bytes for callees, WriteFile's fifth argument, the count it writes, a
         // MEMORY_BASIC_INFORMATION, the exception's record, and the text to write and its length;
@@ -868,7 +879,7 @@ impl FaultReport {
         let constant = asm.jmp_rel32();
 
         asm.patch_rel32(overflow, asm.pos());
-        if stop_from.is_some() {
+        if trace.is_some() {
             asm.store_imm(Mem::at(Reg::Rsp, RECORD), 8, 0);
         }
         self.call(asm, relocs, self.current_thread);
@@ -886,6 +897,21 @@ impl FaultReport {
         asm.patch_rel32(constant, asm.pos());
         asm.patch_rel32(to_write, asm.pos());
         asm.store64(Mem::at(Reg::Rsp, TEXT), Reg::Rax);
+        if let Some((tell, stop_from)) = trace {
+            // For a constant written, tell(text, len) and stop_from(code, ExceptionAddress), which does not
+            // come back. There is too little stack left to do it for running out of stack.
+            asm.load64(Reg::Rdx, Mem::at(Reg::Rsp, RECORD));
+            asm.test_rr(Reg::Rdx, Reg::Rdx);
+            let overflowed = asm.jcc_rel32(Cond::E);
+            asm.mov_rr(Reg::Rcx, Reg::Rax);
+            asm.load64(Reg::Rdx, Mem::at(Reg::Rsp, LENGTH));
+            internal_calls.push((asm.call_rel32(), tell));
+            asm.load64(Reg::Rdx, Mem::at(Reg::Rsp, RECORD));
+            asm.load64(Reg::Rdx, Mem::at(Reg::Rdx, 16));
+            asm.mov_ri64(Reg::Rcx, STATUS_ACCESS_VIOLATION);
+            internal_calls.push((asm.call_rel32(), stop_from));
+            asm.patch_rel32(overflowed, asm.pos());
+        }
         asm.mov_ri64(Reg::Rcx, STD_ERROR_HANDLE);
         self.call(asm, relocs, self.std_handle);
         asm.mov_rr(Reg::Rcx, Reg::Rax);
@@ -894,16 +920,6 @@ impl FaultReport {
         asm.lea_reg_disp(Reg::R9, Reg::Rsp, WRITTEN);
         asm.store_imm(Mem::at(Reg::Rsp, FIFTH), 8, 0);
         self.call(asm, relocs, self.write_file);
-        if let Some(stop_from) = stop_from {
-            // For a constant written, stop_from(code, ExceptionAddress), which does not come back.
-            // There is too little stack left to do it for running out of stack.
-            asm.load64(Reg::Rdx, Mem::at(Reg::Rsp, RECORD));
-            asm.test_rr(Reg::Rdx, Reg::Rdx);
-            passed_by.push(asm.jcc_rel32(Cond::E));
-            asm.load64(Reg::Rdx, Mem::at(Reg::Rdx, 16));
-            asm.mov_ri64(Reg::Rcx, STATUS_ACCESS_VIOLATION);
-            internal_calls.push((asm.call_rel32(), stop_from));
-        }
         for jump in passed_by {
             asm.patch_rel32(jump, asm.pos());
         }
@@ -973,6 +989,7 @@ pub(crate) fn instr_def(ins: &Instr) -> Option<VReg> {
         | Instr::Trunc { dst, .. }
         | Instr::Taken { dst, .. }
         | Instr::WideLoad { dst, .. }
+        | Instr::LoadWhere { dst, .. }
         | Instr::WideOp { dst, .. }
         | Instr::WideMath { dst, .. }
         | Instr::Shuffle { dst, .. }
@@ -989,6 +1006,7 @@ pub(crate) fn instr_def(ins: &Instr) -> Option<VReg> {
         | Instr::Pos { .. }
         | Instr::Lanes { .. } | Instr::Below { .. } | Instr::Ended { .. } | Instr::Filled { .. }
         | Instr::WideStore { .. }
+        | Instr::StoreWhere { .. }
         | Instr::Give { .. } => None,
     }
 }
@@ -999,6 +1017,15 @@ pub fn for_each_use(ins: &Instr, mut f: impl FnMut(VReg)) {
         // A note of which values belong together is not a use of them.
         Instr::Lanes { .. } | Instr::Below { .. } | Instr::Ended { .. } | Instr::Filled { .. } => {}
         Instr::WideLoad { addr, .. } => f(*addr),
+        Instr::LoadWhere { addr, mask, .. } => {
+            f(*addr);
+            f(*mask);
+        }
+        Instr::StoreWhere { addr, val, mask, .. } => {
+            f(*addr);
+            f(*val);
+            f(*mask);
+        }
         Instr::WideStore { addr, val, .. } => {
             f(*addr);
             f(*val);
@@ -1693,7 +1720,7 @@ fn emit_function(
         if let Some((name, ty)) = &s.local
             && slot_used[slot]
         {
-            locals.push(LocalSym { name: name.clone(), offset: slot_disps[slot], from_rsp: false, ty: *ty });
+            locals.push(LocalSym { name: name.clone(), offset: slot_disps[slot], from_rsp: false, slot, ty: *ty });
         }
     }
     // A value nothing writes or reads needs no home.
@@ -1820,7 +1847,9 @@ fn emit_function(
         }
         for_each_term_use(&bb.term, |u| reached += in_frame(u));
     }
-    let from_rsp = reached < 5 && sub_rsp_bytes < STACK_PAGE;
+    // (Its frame is up to 8 bytes more, in place of the RBP kept, and is less than a page then too, for what
+    // touches a page in turn goes by RBP: BUG 906.)
+    let from_rsp = reached < 5 && sub_rsp_bytes + 8 < STACK_PAGE;
     // How far above RSP, once the frame is there, RBP is or would be.
     let mut base_up = total_frame as i32;
     if from_rsp {
@@ -1944,7 +1973,7 @@ fn emit_function(
 /// Lay out the used slots so that slots whose lives do not overlap share
 /// memory. A slot's life is the range of blocks, in layout order, that mention an address
 /// inside it, widened to cover every loop it meets: a value stored in it can only be read
-/// back along a path that stays inside that range. A slot whose address is stored, passed
+/// back along a path that stays inside that range; and those where a debugger can name it. A slot whose address is stored, passed
 /// to a call or returned may be reached from anywhere, so it keeps memory of its own.
 /// Returns the frame offset after the slots.
 fn share_slots(f: &IrFn, used: &[bool], mut cur_off: usize, disps: &mut [i32]) -> usize {
@@ -2001,7 +2030,7 @@ fn share_slots(f: &IrFn, used: &[bool], mut cur_off: usize, disps: &mut [i32]) -
             for u in used {
                 let Some(s) = of[u] else { continue };
                 let safe = match *ins {
-                    Instr::Load { addr, .. } | Instr::WideLoad { addr, .. } | Instr::WideStore { addr, .. } => addr == u,
+                    Instr::Load { addr, .. } | Instr::WideLoad { addr, .. } | Instr::WideStore { addr, .. } | Instr::LoadWhere { addr, .. } | Instr::StoreWhere { addr, .. } => addr == u,
                     Instr::Store { addr, val, .. } => addr == u && val != u,
                     Instr::MemCopy { .. } | Instr::MemZero { .. } => true,
                     Instr::AddImm { .. } | Instr::Copy { .. } => true,
@@ -2048,6 +2077,31 @@ fn share_slots(f: &IrFn, used: &[bool], mut cur_off: usize, disps: &mut [i32]) -
             for_each_use(ins, &mut mention);
         }
         for_each_term_use(&bb.term, &mut mention);
+    }
+    // One that has a name lives as long as it can be named: a debugger shows it after its last use too.
+    if f.scopes.len() > 1 {
+        let starts_in = positions_at_block_starts(f);
+        let mut lives = vec![(usize::MAX, 0); f.scopes.len()];
+        for (i, bb) in f.blocks.iter().enumerate() {
+            let marks = bb.instrs.iter().filter_map(|ins| if let Instr::Pos { scope, .. } = *ins { Some(scope) } else { None });
+            for s in starts_in[i].map(|p| p.4).into_iter().chain(marks) {
+                let (from, to) = &mut lives[s as usize];
+                (*from, *to) = ((*from).min(i), (*to).max(i));
+            }
+        }
+        // A scope lives as long as those in it, which come after it.
+        for (k, s) in f.scopes.iter().enumerate().skip(1).rev() {
+            let (from, to) = lives[k];
+            if from == usize::MAX {
+                continue;
+            }
+            let up = &mut lives[s.up as usize];
+            *up = (up.0.min(from), up.1.max(to));
+            if let Some(slot) = s.slot {
+                lo[slot] = lo[slot].min(from);
+                hi[slot] = hi[slot].max(to);
+            }
+        }
     }
     let max_id = f.blocks.iter().map(|b| b.id).max().unwrap_or(0);
     let mut index_of = vec![0usize; max_id + 1];
@@ -2195,12 +2249,12 @@ fn pad_before(lo: usize, hi: usize, own: &[(usize, usize)], round: &[(usize, usi
 /// Say that the code from here is `place`'s. Of several places with no code between them the last wins,
 /// and one the code before is of already is not said again.
 fn mark_place(asm: &mut Asm, place: PosAt) {
-    let (at, (file, line, col, called_from)) = (asm.pos(), place);
+    let at = asm.pos();
     if asm.line_marks.last().is_some_and(|m| m.0 == at) {
         asm.line_marks.pop();
     }
-    if asm.line_marks.last().is_none_or(|m| (m.1, m.2, m.3, m.4) != place) {
-        asm.line_marks.push((at, file, line, col, called_from));
+    if asm.line_marks.last().is_none_or(|m| m.1 != place) {
+        asm.line_marks.push((at, place));
     }
 }
 
@@ -2525,7 +2579,7 @@ fn fold_addresses(f: &IrFn, uses: &[usize], locs: &[Loc], made: &[Made], framed:
         let before = |at: usize| -> Option<usize> { (0..at).rev().find(|&j| !codeless(&bb.instrs[j])) };
         for k in 1..bb.instrs.len() {
             let addr = match bb.instrs[k] {
-                Instr::Load { addr, .. } | Instr::Store { addr, .. } | Instr::WideLoad { addr, .. } | Instr::WideStore { addr, .. } => addr,
+                Instr::Load { addr, .. } | Instr::Store { addr, .. } | Instr::WideLoad { addr, .. } | Instr::WideStore { addr, .. } | Instr::LoadWhere { addr, .. } | Instr::StoreWhere { addr, .. } => addr,
                 _ => continue,
             };
             let Some(d) = before(k) else { continue };
@@ -2740,9 +2794,10 @@ fn emit_body(
             if folded.skip.contains(&(idx, k)) || written == Some(k) {
                 continue;
             }
-            if let Instr::Pos { file, line, col, called_from } = *ins {
-                mark_place(asm, (file, line, col, called_from));
-                written_at = Some((file, line, col, called_from));
+            if let Instr::Pos { file, line, col, called_from, scope } = *ins {
+                let place = (file, line, col, called_from, scope);
+                mark_place(asm, place);
+                written_at = Some(place);
                 continue;
             }
             let locs = placement.at(bb.id, k);
@@ -3142,7 +3197,7 @@ fn emit_math(asm: &mut Asm, op: MathOp, [a, b, c]: [Loc; 3], dst: Loc, ty: IrTy)
             finish(asm, dst, Reg::Rax);
         }
         MathOp::AddOver | MathOp::SubOver | MathOp::MulOver | MathOp::MulOverUnsigned => unreachable!("a question is answered by the flags"),
-        MathOp::Holds(_) | MathOp::Extend | MathOp::Narrow | MathOp::LowHalves(_) | MathOp::Flip | MathOp::Turned | MathOp::Up | MathOp::Down | MathOp::UpBy(_) | MathOp::DownBy(_)
+        MathOp::Holds(_) | MathOp::Extend | MathOp::Narrow | MathOp::Aes { .. } | MathOp::AesKey | MathOp::NoCarry(_) | MathOp::High | MathOp::HighRound | MathOp::Near(_) | MathOp::Average | MathOp::Pairs | MathOp::Apart | MathOp::Weave(_) | MathOp::Single | MathOp::Pack | MathOp::Past(_) | MathOp::Where(_) | MathOp::Keep(_) | MathOp::LowHalves(_) | MathOp::Flip | MathOp::Turned | MathOp::Up | MathOp::Down | MathOp::UpBy(_) | MathOp::DownBy(_)
         | MathOp::Whole | MathOp::Pick(_) | MathOp::Sides(_) | MathOp::Word | MathOp::Join | MathOp::Spread(..) | MathOp::Widen | MathOp::Negate | MathOp::Item(_) | MathOp::Put(_) | MathOp::Half(_) => unreachable!("a row's, worked by `WideMath`"),
         MathOp::AndNot => {
             let t = result_reg(dst);
@@ -3471,6 +3526,23 @@ fn emit_wide(asm: &mut Asm, folded_mem: Option<Mem>, ins: &Instr, vreg_locs: &[L
                 store_low(asm, m, x, bytes);
             }
         }
+        Instr::LoadWhere { dst, addr, mask, .. } => {
+            let ymm = lanes_of(dst).ymm();
+            let m = folded_mem.unwrap_or_else(|| addr_mem(asm, vreg_locs[addr], Reg::R11));
+            let k = in_lanes(asm, vreg_locs[mask], SCRATCH, ymm);
+            let t = result_xmm(vreg_locs[dst]);
+            let v = if matches!(lanes_of(mask), IrTy::Wide { of, .. } if of.bytes() == 4) { &vex::VPMASKMOVD } else { &vex::VPMASKMOVQ };
+            asm.vex(v, ymm, t as u8, k as u8, m.into(), None);
+            write_lanes(asm, vreg_locs[dst], t, ymm);
+        }
+        Instr::StoreWhere { addr, val, mask, .. } => {
+            let ymm = lanes_of(val).ymm();
+            let m = folded_mem.unwrap_or_else(|| addr_mem(asm, vreg_locs[addr], Reg::R11));
+            let k = in_lanes(asm, vreg_locs[mask], SCRATCH, ymm);
+            let x = in_lanes(asm, vreg_locs[val], SECOND, ymm);
+            let v = if matches!(lanes_of(mask), IrTy::Wide { of, .. } if of.bytes() == 4) { &vex::VPMASKMOVD_TO } else { &vex::VPMASKMOVQ_TO };
+            asm.vex(v, ymm, x as u8, k as u8, m.into(), None);
+        }
         // Two bytes at a time: of each pair the upper by itself, and then the lower.
         Instr::WideOp { dst, op: BinaryOp::Mul, lhs, rhs, ty: ty @ IrTy::Wide { of: Kind::I8 | Kind::U8, .. } } => {
             let (ymm, s, u) = (ty.ymm(), SCRATCH as u8, SECOND as u8);
@@ -3530,6 +3602,22 @@ fn emit_wide(asm: &mut Asm, folded_mem: Option<Mem>, ins: &Instr, vreg_locs: &[L
         Instr::WideMath { dst, op: MathOp::Turned, args: [src, ..], ty: ty @ IrTy::Wide { of, n } } => {
             let ymm = ty.ymm();
             let t = result_xmm(vreg_locs[dst]);
+            if of.bytes() < 4 {
+                // Turned within each 16 bytes, and those then.
+                let (size, all) = (of.bytes() as u8, (of.bytes() * n as usize).min(16) as u8);
+                let from = std::array::from_fn(|i| if (i as u8) < all { all - size - i as u8 / size * size + i as u8 % size } else { 0x80 });
+                let from = Mem::constant(asm.constants.id(Constant::bytes(from)));
+                let x = in_lanes(asm, vreg_locs[src], SECOND, ymm);
+                if ymm {
+                    asm.vex(&vex::VBROADCASTI128, true, SCRATCH as u8, 0, from.into(), None);
+                    asm.vex(&vex::VPSHUFB, true, t as u8, x as u8, SCRATCH.into(), None);
+                    asm.vex(&vex::VPERMQ, true, t as u8, 0, t.into(), Some(0b0100_1110));
+                } else {
+                    asm.vex(&vex::VPSHUFB, false, t as u8, x as u8, from.into(), None);
+                }
+                write_lanes(asm, vreg_locs[dst], t, ymm);
+                return;
+            }
             let x = lanes_operand(vreg_locs[src]);
             match (of.bytes(), n) {
                 (4, 2) => asm.vex(&vex::VPERMILPS, false, t as u8, 0, x, Some(0b0000_0001)),
@@ -3541,6 +3629,34 @@ fn emit_wide(asm: &mut Asm, folded_mem: Option<Mem>, ins: &Instr, vreg_locs: &[L
                 }
                 (_, 2) => asm.vex(&vex::VPERMILPD, false, t as u8, 0, x, Some(0b01)),
                 _ => asm.vex(&vex::VPERMPD, true, t as u8, 0, x, Some(0b0001_1011)),
+            }
+            write_lanes(asm, vreg_locs[dst], t, ymm);
+        }
+        Instr::WideMath { dst, op: MathOp::Past(by), args: [src, ..], ty } => {
+            let t = result_xmm(vreg_locs[dst]);
+            let x = in_lanes(asm, vreg_locs[src], SCRATCH, false);
+            asm.vex(&vex::VPSRLDQ, false, 3, t as u8, x.into(), Some(by));
+            write_lanes(asm, vreg_locs[dst], t, ty.ymm());
+        }
+        Instr::WideMath { dst, op: op @ (MathOp::Where(how) | MathOp::Keep(how)), args: [lhs, rhs, x], ty } => {
+            let ymm = ty.ymm();
+            let of = lanes_of(lhs);
+            let opposite = if let Some(single) = of.single() {
+                let (first, second) = in_order(how, lhs, rhs, vreg_locs);
+                let a = in_lanes(asm, first, SCRATCH, ymm);
+                asm.vex(if single { &vex::VCMPPS } else { &vex::VCMPPD }, ymm, SCRATCH as u8, a as u8, lanes_operand(second), Some(predicate(how, false)));
+                false
+            } else {
+                compare_whole(asm, how, vreg_locs[lhs], vreg_locs[rhs], of)
+            };
+            let t = result_xmm(vreg_locs[dst]);
+            if matches!(op, MathOp::Keep(_)) {
+                asm.vex(if opposite { &vex::VPANDN } else { &vex::VPAND }, ymm, t as u8, SCRATCH as u8, lanes_operand(vreg_locs[x]), None);
+            } else if opposite {
+                asm.vex(&vex::VPCMPEQD, ymm, SECOND as u8, SECOND as u8, SECOND.into(), None);
+                asm.vex(&vex::VPXOR, ymm, t as u8, SCRATCH as u8, SECOND.into(), None);
+            } else {
+                lanes_into(asm, t, Loc::Xmm(SCRATCH), ymm);
             }
             write_lanes(asm, vreg_locs[dst], t, ymm);
         }
@@ -3790,6 +3906,13 @@ fn emit_whole_math(asm: &mut Asm, dst: VReg, op: MathOp, args: [VReg; 3], ty: Ir
             }
             return finish(asm, to, Reg::Rax);
         }
+        // The tops of lanes of four bytes or eight, all ones or none, gathered.
+        MathOp::Mask if matches!(ty, IrTy::Wide { of, .. } if of.bytes() >= 4) => {
+            let eight = matches!(ty, IrTy::Wide { of, .. } if of.bytes() == 8);
+            let x = in_lanes(asm, a, SCRATCH, ymm);
+            asm.vex(if eight { &vex::VMOVMSKPD } else { &vex::VMOVMSKPS }, ymm, result_reg(to) as u8, 0, x.into(), None);
+            return finish(asm, to, Reg::Rax);
+        }
         // The lowest bit of each byte moved to the top, and the tops gathered.
         MathOp::Mask => {
             let x = in_lanes(asm, a, SCRATCH, ymm);
@@ -3860,8 +3983,12 @@ fn emit_whole_math(asm: &mut Asm, dst: VReg, op: MathOp, args: [VReg; 3], ty: Ir
                     (1, false, SCRATCH.into())
                 }
             };
+            // The same bits.
+            if from == bytes {
+                lanes_into(asm, t, a, ymm);
+                return write_lanes(asm, to, t, ymm);
+            }
             let v = match (from, bytes, signed) {
-                (from, to, _) if from == to => &vex::VMOVUPS,
                 (1, 2, true) => &vex::VPMOVSXBW,
                 (1, 2, false) => &vex::VPMOVZXBW,
                 (1, 4, true) => &vex::VPMOVSXBD,
@@ -3885,26 +4012,101 @@ fn emit_whole_math(asm: &mut Asm, dst: VReg, op: MathOp, args: [VReg; 3], ty: Ir
         }
         MathOp::Narrow => {
             let IrTy::Wide { of: from, .. } = vreg_types[args[0]] else { unreachable!("a row's type") };
-            let (mut from, mut wide) = (from.bytes(), vreg_types[args[0]].ymm());
+            let (mut from, wide) = (from.bytes(), vreg_types[args[0]].ymm());
             let mut x = in_lanes(asm, a, SCRATCH, wide);
-            if from == 8 {
+            if from == 8 && bytes == 4 {
                 let high = if wide { asm.vex(&vex::VEXTRACTI128, true, x as u8, 0, SECOND.into(), Some(1)); SECOND } else { x };
                 asm.vex(&vex::VSHUFPS, false, SCRATCH as u8, x as u8, high.into(), Some(0b10_00_10_00));
-                (from, wide, x) = (4, false, SCRATCH);
+                (from, x) = (4, SCRATCH);
             }
             if from > bytes {
-                asm.vex(&vex::VPCMPEQD, wide, SECOND as u8, SECOND as u8, SECOND.into(), None);
-                let cut = 8 * (from - bytes) as u8;
-                asm.vex(if from == 4 { &vex::VPSRLD } else { &vex::VPSRLW }, wide, 2, SECOND as u8, SECOND.into(), Some(cut));
-                asm.vex(&vex::VPAND, wide, SCRATCH as u8, x as u8, SECOND.into(), None);
-                x = SCRATCH;
-                let high = if wide { asm.vex(&vex::VEXTRACTI128, true, x as u8, 0, SECOND.into(), Some(1)); SECOND } else { x };
-                asm.v3(if from == 4 { &vex::VPACKUSDW } else { &vex::VPACKUSWB }, SCRATCH, x, high);
-                if from == 4 && bytes == 1 {
-                    asm.v3(&vex::VPACKUSWB, SCRATCH, SCRATCH, SCRATCH);
+                // The bytes that stay moved together in each 16, and the two then.
+                let kept = (16 / from * bytes) as u8;
+                let ratio = from / bytes;
+                let which = std::array::from_fn(|i| if (i as u8) < kept { (i / bytes * bytes * ratio + i % bytes) as u8 } else { 0x80 });
+                let which = Mem::constant(asm.constants.id(Constant::bytes(which)));
+                if !wide {
+                    asm.vex(&vex::VPSHUFB, false, SCRATCH as u8, x as u8, which.into(), None);
+                } else {
+                    asm.vex(&vex::VBROADCASTI128, true, SECOND as u8, 0, which.into(), None);
+                    asm.vex(&vex::VPSHUFB, true, SCRATCH as u8, x as u8, SECOND.into(), None);
+                    if kept == 8 {
+                        asm.vex(&vex::VPERMQ, true, SCRATCH as u8, 0, SCRATCH.into(), Some(0b10_00));
+                    } else {
+                        asm.vex(&vex::VEXTRACTI128, true, SCRATCH as u8, 0, SECOND.into(), Some(1));
+                        asm.v3(if kept == 4 { &vex::VPUNPCKLDQ } else { &vex::VPUNPCKLWD }, SCRATCH, SCRATCH, SECOND);
+                    }
                 }
+                x = SCRATCH;
             }
             return write_lanes(asm, to, x, false);
+        }
+        // A pack works within each half of a row, so the halves are its two operands.
+        MathOp::Pack => {
+            let IrTy::Wide { of: from, .. } = vreg_types[args[0]] else { unreachable!("a row's type") };
+            let wide = vreg_types[args[0]].ymm();
+            let x = in_lanes(asm, a, SCRATCH, wide);
+            let high = if wide { asm.vex(&vex::VEXTRACTI128, true, x as u8, 0, SECOND.into(), Some(1)); SECOND } else { x };
+            let last = match (bytes, of.is_signed()) {
+                (1, true) => &vex::VPACKSSWB,
+                (1, false) => &vex::VPACKUSWB,
+                (_, true) => &vex::VPACKSSDW,
+                (_, false) => &vex::VPACKUSDW,
+            };
+            if from.bytes() == 4 && bytes == 1 {
+                asm.v3(&vex::VPACKSSDW, SCRATCH, x, high);
+                asm.v3(last, SCRATCH, SCRATCH, SCRATCH);
+            } else {
+                asm.v3(last, SCRATCH, x, high);
+            }
+            return write_lanes(asm, to, SCRATCH, false);
+        }
+        MathOp::Aes { back, last } => {
+            let v = match (back, last) {
+                (false, false) => &vex::VAESENC,
+                (false, true) => &vex::VAESENCLAST,
+                (true, false) => &vex::VAESDEC,
+                (true, true) => &vex::VAESDECLAST,
+            };
+            let x = in_lanes(asm, a, SCRATCH, false);
+            asm.vex(v, false, t as u8, x as u8, lanes_operand(b), None);
+        }
+        MathOp::AesKey => asm.vex(&vex::VAESIMC, false, t as u8, 0, lanes_operand(a), None),
+        MathOp::NoCarry(which) => {
+            let x = in_lanes(asm, a, SCRATCH, false);
+            asm.vex(&vex::VPCLMULQDQ, false, t as u8, x as u8, lanes_operand(b), Some(which));
+        }
+        MathOp::High | MathOp::HighRound | MathOp::Near(_) | MathOp::Average | MathOp::Pairs | MathOp::Apart => {
+            let v = match (op, bytes, of.is_signed()) {
+                (MathOp::High, _, true) => &vex::VPMULHW,
+                (MathOp::High, ..) => &vex::VPMULHUW,
+                (MathOp::HighRound, ..) => &vex::VPMULHRSW,
+                (MathOp::Near(BinaryOp::Add), 1, true) => &vex::VPADDSB,
+                (MathOp::Near(BinaryOp::Add), 1, false) => &vex::VPADDUSB,
+                (MathOp::Near(BinaryOp::Add), _, true) => &vex::VPADDSW,
+                (MathOp::Near(BinaryOp::Add), _, false) => &vex::VPADDUSW,
+                (MathOp::Near(_), 1, true) => &vex::VPSUBSB,
+                (MathOp::Near(_), 1, false) => &vex::VPSUBUSB,
+                (MathOp::Near(_), _, true) => &vex::VPSUBSW,
+                (MathOp::Near(_), _, false) => &vex::VPSUBUSW,
+                (MathOp::Average, 1, _) => &vex::VPAVGB,
+                (MathOp::Average, ..) => &vex::VPAVGW,
+                (MathOp::Pairs, ..) => &vex::VPMADDWD,
+                _ => &vex::VPSADBW,
+            };
+            let x = in_lanes(asm, a, SCRATCH, ymm);
+            asm.vex(v, ymm, t as u8, x as u8, lanes_operand(b), None);
+        }
+        // A NaN made 0, and one past the most made that; one below the least comes back as it.
+        MathOp::Whole if vreg_types[args[0]].single() == Some(false) => {
+            let wide = vreg_types[args[0]].ymm();
+            let x = in_lanes(asm, a, SECOND, wide);
+            asm.vex(&vex::VCMPPD, wide, SCRATCH as u8, x as u8, x.into(), Some(7));
+            asm.vex(&vex::VANDPD, wide, SCRATCH as u8, SCRATCH as u8, x.into(), None);
+            let most = FloatConst::F64(2147483647f64.to_bits()).mem(asm);
+            asm.vex(if wide { &vex::VBROADCASTSD } else { &vex::VMOVDDUP }, wide, SECOND as u8, 0, most.into(), None);
+            asm.vex(&vex::VMINPD, wide, SCRATCH as u8, SCRATCH as u8, SECOND.into(), None);
+            asm.vex(&vex::VCVTTPD2DQ, wide, t as u8, 0, SCRATCH.into(), None);
         }
         MathOp::Whole => {
             // One that does not fit comes back as the least there is. All ones where it is 2^31 or more,
@@ -4072,6 +4274,22 @@ fn emit_wide_math(asm: &mut Asm, dst: VReg, op: MathOp, args: [VReg; 3], ty: IrT
             }
             return write_xmm(asm, vreg_locs[dst], t);
         }
+        // The same bits.
+        MathOp::Extend => lanes_into(asm, t, a, ymm),
+        MathOp::Single => {
+            let wide = n == 4;
+            asm.vex(&vex::VCVTPD2PS, wide, t as u8, 0, lanes_operand(a), None);
+        }
+        MathOp::Weave(upper) => {
+            let v = match (single, upper) {
+                (true, 0) => &vex::VUNPCKLPS,
+                (true, _) => &vex::VUNPCKHPS,
+                (false, 0) => &vex::VUNPCKLPD,
+                (false, _) => &vex::VUNPCKHPD,
+            };
+            let x = in_lanes(asm, a, SCRATCH, ymm);
+            asm.vex(v, ymm, t as u8, x as u8, lanes_operand(b), None);
+        }
         MathOp::Pick(how) => {
             let x = in_lanes(asm, a, SCRATCH, ymm);
             let b = last_lanes(asm, b);
@@ -4225,7 +4443,7 @@ fn emit_instr(
         Instr::Pos { .. } => {}
         // Taken out by `crate::wide`; it has no code.
         Instr::Lanes { .. } | Instr::Below { .. } | Instr::Ended { .. } | Instr::Filled { .. } => {}
-        Instr::WideLoad { .. } | Instr::WideStore { .. } | Instr::WideOp { .. } | Instr::WideMath { .. } | Instr::Splat { .. } | Instr::Shuffle { .. } | Instr::WideSelect { .. } | Instr::WideMask { .. } => {
+        Instr::WideLoad { .. } | Instr::WideStore { .. } | Instr::LoadWhere { .. } | Instr::StoreWhere { .. } | Instr::WideOp { .. } | Instr::WideMath { .. } | Instr::Splat { .. } | Instr::Shuffle { .. } | Instr::WideSelect { .. } | Instr::WideMask { .. } => {
             emit_wide(asm, folded_mem, ins, vreg_locs, vreg_types)
         }
         // Between a comparison and what reads its flags, a 0 is written with no `xor`.

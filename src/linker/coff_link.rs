@@ -86,6 +86,11 @@ impl CoffSymbol {
         self.storage_class == IMAGE_SYM_CLASS_EXTERNAL && self.section_num > 0
     }
 
+    /// The number it is, where it is no place.
+    fn number(&self) -> Option<u32> {
+        (self.section_num == -1).then_some(self.value)
+    }
+
     /// The size of a variable any of the object files may hold.
     fn common(&self) -> Option<usize> {
         (self.storage_class == IMAGE_SYM_CLASS_EXTERNAL && self.section_num == 0 && self.value > 0).then_some(self.value as usize)
@@ -916,6 +921,12 @@ fn join(files: &[(String, Arc<CoffObject>)], options: &LinkOptions, own: &OwnCal
         }
     }
     let kept = kept(files);
+    for (f, (file, object)) in files.iter().enumerate() {
+        let too_far = |(s, sec): &(usize, &CoffSection)| kept[f][*s] && kind_of(sec).is_some() && sec.align > super::image::SECTION_ALIGN as usize;
+        if let Some((_, sec)) = object.sections.iter().enumerate().find(too_far) {
+            return Err(format!("{file}: section {} asks to be aligned to {} bytes: nothing in a program can be aligned to more than {}", sec.name, sec.align, super::image::SECTION_ALIGN));
+        }
+    }
     let mut merged = Merged { rdata_align: 16, zeros_align: 16, ..Merged::default() };
     // Where each file's sections are.
     let mut places: Vec<Vec<Option<(SecKind, usize)>>> = files.iter().map(|(_, object)| vec![None; object.sections.len()]).collect();
@@ -971,9 +982,8 @@ fn join(files: &[(String, Arc<CoffObject>)], options: &LinkOptions, own: &OwnCal
     }
 
     // A name defined twice is an error when it is used: when some object refers to it, or when
-    // it is the program's entry. Which definition was meant cannot be known. Every object made
-    // by `--obj` also defines names nothing outside it refers to (`DllMain`, and each function
-    // and global under its `m0_` name); two objects sharing such a name is no mistake.
+    // it is the program's entry. Which definition was meant cannot be known. A name nothing refers
+    // to is no mistake: two objects may each have an `up fn` of one name that only they call.
     if !duplicates.is_empty() {
         let mut used: HashSet<String> = files.iter().flat_map(|(_, object)| object.referenced_undefined_symbols()).collect();
         used.insert("_start".to_string());
@@ -1013,9 +1023,15 @@ fn join(files: &[(String, Arc<CoffObject>)], options: &LinkOptions, own: &OwnCal
         merged.data.extend_from_slice(&[0u8; 8]);
     }
 
-    let entry_name = if options.is_dll { "DllMain" } else { "_start" };
-    let Some(&(SecKind::Text, entry, _)) = names.get(entry_name) else {
-        return Err(format!("linker error: entry symbol '{entry_name}' not found in any input .obj"));
+    // What is the program's own, the first file's, goes by a name no other file sees.
+    let own_place = |name: &str| {
+        let (_, object) = files.first()?;
+        let sym = object.symbols.iter().flatten().find(|sym| sym.section_num > 0 && sym.name == name)?;
+        places[0].get(sym.section_num as usize - 1)?.map(|(kind, base)| (kind, base + sym.value as usize))
+    };
+    let entry = if options.is_dll { own_place("DllMain") } else { names.get("_start").map(|&(kind, off, _)| (kind, off)) };
+    let Some((SecKind::Text, entry)) = entry else {
+        return Err(format!("linker error: entry symbol '{}' not found in any input .obj", if options.is_dll { "DllMain" } else { "_start" }));
     };
 
     // Where each other name the files refer to is.
@@ -1031,7 +1047,9 @@ fn join(files: &[(String, Arc<CoffObject>)], options: &LinkOptions, own: &OwnCal
             let at = rel.sym_idx as usize;
             let Some(Some(sym)) = object.symbols.get(at) else { continue };
             let name = sym.name.as_str();
-            if std::mem::replace(&mut seen[at], true) || sym.section_num != 0 || names.contains_key(name) || sym.weak.is_some() || found.contains_key(name) {
+            // The weak `dll!Fn` of an object of Strata's says where it is; what it falls back on is for others.
+            let elsewhere = sym.weak.is_some() && !name.contains('!');
+            if std::mem::replace(&mut seen[at], true) || sym.section_num != 0 || names.contains_key(name) || elsewhere || found.contains_key(name) {
                 continue;
             }
             if name == "__ImageBase" {
@@ -1140,10 +1158,8 @@ fn join(files: &[(String, Arc<CoffObject>)], options: &LinkOptions, own: &OwnCal
                 SecKind::Zeros => data_rva + zeros_at as u32,
             }
     };
-    let own_table = match names.get(own.table.as_str()) {
-        Some(&(kind, off, _)) => place(kind, off),
-        None => 0,
-    };
+    let own_table = own_place(&own.table).map_or(0, |(kind, off)| place(kind, off));
+    assert!(own_table != 0 || own.places.is_empty(), "the table of the program's own DLLs is in the program");
     let place_of = |found: Found| -> u32 {
         match found {
             Found::Slot(dll, function) => tables.slots[dll][function],
@@ -1201,6 +1217,13 @@ fn join(files: &[(String, Arc<CoffObject>)], options: &LinkOptions, own: &OwnCal
                 }
             }
         };
+        // The number that stands for the symbol numbered `at`: 0 for C's `__attribute__((weak)) extern int f(void);`
+        // where no file has an `f`, which the program asks by `if (f)`.
+        let number = |at: u32| -> Option<u32> {
+            let sym = object.symbols.get(at as usize)?.as_ref()?;
+            let falls_back = sym.section_num == 0 && !names.contains_key(sym.name.as_str()) && !found.contains_key(sym.name.as_str());
+            sym.number().or_else(|| object.symbols.get(sym.weak.filter(|_| falls_back)? as usize)?.as_ref()?.number())
+        };
         for (sec, at) in object.sections.iter().zip(&places[f]) {
             let Some((kind, base)) = *at else { continue };
             for rel in &sec.relocs {
@@ -1216,7 +1239,12 @@ fn join(files: &[(String, Arc<CoffObject>)], options: &LinkOptions, own: &OwnCal
                 if offset + width > sec.data.len() {
                     return Err(format!("{file}: relocation at offset {offset} is outside section {} ({} bytes)", sec.name, sec.data.len()));
                 }
-                let target = target(rel.sym_idx)?;
+                let number = number(rel.sym_idx);
+                let target = match number {
+                    // How far it is from where the image asks to be: no call of it is made, as it is 0.
+                    Some(n) => (n as u64).wrapping_sub(IMAGE_BASE) as u32,
+                    None => target(rel.sym_idx)?,
+                };
                 let here = place(kind, base + offset);
                 let bytes: &mut [u8] = match kind {
                     SecKind::Text => &mut merged.text,
@@ -1229,6 +1257,10 @@ fn join(files: &[(String, Arc<CoffObject>)], options: &LinkOptions, own: &OwnCal
                 let field = &mut bytes[base + offset..base + offset + width];
                 if width == 8 {
                     let held = u64::from_le_bytes(field[..].try_into().expect("8 bytes"));
+                    if let Some(n) = number {
+                        field.copy_from_slice(&held.wrapping_add(n as u64).to_le_bytes());
+                        continue;
+                    }
                     field.copy_from_slice(&(IMAGE_BASE + target as u64).wrapping_add(held).to_le_bytes());
                     absolute.push(here);
                     continue;

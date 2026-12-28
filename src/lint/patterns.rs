@@ -470,6 +470,8 @@ impl Source<'_> {
             .collect();
         match block {
             _ if !left.is_empty() => edits.push((cond, format!(" {} ", left.join(" && ")))),
+            // What is said between the pattern and its `if` would go with the `if`.
+            None if self.comments(&(arm.pattern.end..cond.end)) > 0 => return None,
             None => edits.push((arm.pattern.end..cond.end, " ".to_string())),
             Some(open) => {
                 let held = open..self.closing(open)?;

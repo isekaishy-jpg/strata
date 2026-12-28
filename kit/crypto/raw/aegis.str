@@ -1,0 +1,327 @@
+//! AEGIS-256 (RFC 10032): a text kept secret and proved under one key, by the processor's AES. `kit.crypto.seal` is this with the
+//! nonce chosen and long texts in pieces; this is for a protocol or a format that says itself how it is laid out.
+//!
+//!     let tag = aegis.seal(&key, &nonce, header, text, text)          // where it lies
+//!     if !aegis.open(&key, &nonce, header, text, tag[..], text) { ... } // somebody has altered it
+//!
+//! **One nonce is for one text under a key.** Of 32 bytes, all of them random is right for as many texts as anybody has. Two different texts
+//! under the same nonce give away both.
+//!
+//! Asks for AES: a program that calls this does not start on a processor without it, and says so. Time and places tell nothing of the
+//! key and the text, only their lengths.
+//!
+//! 16 KB, i5-9600K: sealed in 1.7 us and opened in 4, as opening goes over it twice; 16 bytes in 40 ns and 85.
+
+use std.bytes
+use std.cpu
+use std.mem
+
+type Block = [16]u8
+
+let C0: Block = [
+    0x00, 0x01, 0x01, 0x02, 0x03, 0x05, 0x08, 0x0d, 0x15, 0x22, 0x37, 0x59, 0x90, 0xe9, 0x79, 0x62,
+]
+
+let C1: Block = [
+    0xdb, 0x3d, 0x18, 0x55, 0x6d, 0xc2, 0x2f, 0xf1, 0x20, 0x11, 0x31, 0x42, 0x73, 0xb5, 0x28, 0xdd,
+]
+
+fn at(p: ^u8) -> Block {
+    return (p as *Block).*
+}
+
+/// Fewer than 16 bytes, and zeros after them.
+fn part(b: []u8) -> Block {
+    var m: Block = [0; 16]
+    loop j in 0..b.len {
+        m[j] = b[j]
+    }
+    return m
+}
+
+// All of the cipher: the tag of 32 bytes. `opening` says that `from` is the ciphered text, `write` whether the other goes to `to`. The state is six blocks, each a round of AES further than the one before it was. They are six
+// variables and taken on where they stand: in a type of their own the compiler keeps them in memory, at two thirds of the speed.
+fn run(key: *[32]u8, nonce: *[32]u8, header: []u8, from: []u8, to: ^u8, opening: bool, write: bool) -> [32]u8 {
+    let k0 = at(^key[0])
+    let k1 = at(^key[16])
+    let n0 = at(^nonce[0]) ^ k0
+    let n1 = at(^nonce[16]) ^ k1
+    var (a, b, c, d, e, f) = (n0, n1, C1, C0, k0 ^ C0, k1 ^ C1)
+    loop _ in 0..4 {
+        let four = [k0, k1, n0, n1]
+        loop m in four[..] {
+            let t = cpu.aesenc(f, a ^ m)
+            f = cpu.aesenc(e, f)
+            e = cpu.aesenc(d, e)
+            d = cpu.aesenc(c, d)
+            c = cpu.aesenc(b, c)
+            b = cpu.aesenc(a, b)
+            a = t
+        }
+    }
+    var i = 0
+    loop i < header.len {
+        let t = cpu.aesenc(
+            f,
+            a ^ (if i + 16 <= header.len { at(^header[i]) } else { part(header[i..]) }),
+        )
+        f = cpu.aesenc(e, f)
+        e = cpu.aesenc(d, e)
+        d = cpu.aesenc(c, d)
+        c = cpu.aesenc(b, c)
+        b = cpu.aesenc(a, b)
+        a = t
+        i += 16
+    }
+    i = 0
+    loop i + 16 <= from.len {
+        let x = at(^from[i])
+        let y = x ^ b ^ e ^ f ^ (c & d)
+        if write {
+            (^to[i] as *Block).* = y
+        }
+        let t = cpu.aesenc(f, a ^ (if opening { y } else { x }))
+        f = cpu.aesenc(e, f)
+        e = cpu.aesenc(d, e)
+        d = cpu.aesenc(c, d)
+        c = cpu.aesenc(b, c)
+        b = cpu.aesenc(a, b)
+        a = t
+        i += 16
+    }
+    if i < from.len {
+        let n = from.len - i
+        let x = part(from[i..])
+        var y = x ^ b ^ e ^ f ^ (c & d)
+        if write {
+            loop j in 0..n {
+                to[i + j] = y[j]
+            }
+        }
+        // What is past the end counts as zeros.
+        let t = cpu.aesenc(f, a ^ (if opening { part(y[0..n]) } else { x }))
+        f = cpu.aesenc(e, f)
+        e = cpu.aesenc(d, e)
+        d = cpu.aesenc(c, d)
+        c = cpu.aesenc(b, c)
+        b = cpu.aesenc(a, b)
+        a = t
+    }
+    var sizes: [2]u64 = [header.len as u64 * 8, from.len as u64 * 8]
+    let m = d ^ (&sizes as *Block).*
+    loop _ in 0..7 {
+        let t = cpu.aesenc(f, a ^ m)
+        f = cpu.aesenc(e, f)
+        e = cpu.aesenc(d, e)
+        d = cpu.aesenc(c, d)
+        c = cpu.aesenc(b, c)
+        b = cpu.aesenc(a, b)
+        a = t
+    }
+    var tag: [2]Block = [a ^ b ^ c, d ^ e ^ f]
+    return (&tag as *[32]u8).*
+}
+
+/// Writes `text` ciphered to `to`, which has room for as much and is `text` itself or lies apart from it, and gives the tag that proves
+/// it and `header`. `header` stays as it is and has to be known again to open it.
+up fn seal(key: *[32]u8, nonce: *[32]u8, header: []u8, text: []u8, to: []u8) -> [32]u8 {
+    if to.len < text.len {
+        panic("aegis.seal: `to` is shorter than the text")
+    }
+    return run(key, nonce, header, text, to.ptr, false, true)
+}
+
+/// The tag of 16 bytes for those who send that one, from the one of 32. With it two keys that open the same can be found in 2^64
+/// tries, with 32 bytes in 2^128.
+up fn short(tag: [32]u8) -> [16]u8 {
+    let t = tag
+    return at(^t[0]) ^ at(^t[16])
+}
+
+/// Whether `tag`, of 16 bytes or 32, is right for this key, nonce, header and text. Nothing is written.
+up fn right(key: *[32]u8, nonce: *[32]u8, header: []u8, sealed: []u8, tag: []u8) -> bool {
+    if tag.len != 32 && tag.len != 16 {
+        panic("aegis.right: a tag is 16 bytes or 32")
+    }
+    let is = run(key, nonce, header, sealed, sealed.ptr, true, false)
+    let half = short(is)
+    return bytes.eq_constant_time(tag, if tag.len == 32 { is[..] } else { half[..] })
+}
+
+/// Writes the plain text of `sealed` to `to`, which has room for as much and is `sealed` itself or lies apart from it, **without asking whether it is
+/// right**: only after `right` has said so.
+up fn plain(key: *[32]u8, nonce: *[32]u8, header: []u8, sealed: []u8, to: []u8) {
+    if to.len < sealed.len {
+        panic("aegis.plain: `to` is shorter than the text")
+    }
+    let _ = run(key, nonce, header, sealed, to.ptr, true, true)
+}
+
+/// `right`, and if so `plain`; if not, nothing is written.
+up fn open(key: *[32]u8, nonce: *[32]u8, header: []u8, sealed: []u8, tag: []u8, to: []u8) -> bool {
+    if !right(key, nonce, header, sealed, tag) {
+        return false
+    }
+    plain(key, nonce, header, sealed, to)
+    return true
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+test use std.hex
+test use std.str
+test use std.testing
+test use kit.crypto.steady
+
+test fn same(b: []u8, h: str) -> bool {
+    var room: [600]u8 = [0; 600]
+    hex.encode_into(b, room[..])
+    return room[0..2 * b.len] as str == h
+}
+
+test var kept: u8 = 0
+
+test fn sealed(k: *[32]u8) {
+    let n: [32]u8 = [1; 32]
+    var d: [100]u8 = [0; 100]
+    loop i in 0..32 {
+        d[i * 3] = k[i]
+    }
+    kept = seal(k, &n, n[..], d[..], d[..])[3]
+}
+
+test fn opened(k: *[32]u8) {
+    let n: [32]u8 = [1; 32]
+    var d: [100]u8 = [0; 100]
+    let t = seal(k, &n, n[..], d[..], d[..])
+    kept = if open(k, &n, n[..], d[..], t[..], d[..]) { d[7] } else { 9 }
+}
+
+test "nothing is told of the key or the text" {
+    let keys = steady.some[32]()
+    assert(steady.same(sealed, keys[..]))
+    assert(steady.same(opened, keys[..]))
+}
+
+// What RFC 10032 shows in A.3: header, text, ciphered, both tags. All under one key and one nonce.
+test type Shown = {
+    header: str,
+    text: str,
+    sealed: str,
+    half: str,
+    whole: str,
+}
+
+test let SHOWN: [5]Shown = [
+    Shown {
+        header: "",
+        text: "00000000000000000000000000000000",
+        sealed: "754fc3d8c973246dcc6d741412a4b236",
+        half: "3fe91994768b332ed7f570a19ec5896e",
+        whole: "1181a1d18091082bf0266f66297d167d2e68b845f61a3b0527d31fc7b7b89f13",
+    },
+    Shown {
+        header: "",
+        text: "",
+        sealed: "",
+        half: "e3def978a0f054afd1e761d7553afba3",
+        whole: "6a348c930adbd654896e1666aad67de989ea75ebaa2b82fb588977b1ffec864a",
+    },
+    Shown {
+        header: "0001020304050607",
+        text: "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+        sealed: "f373079ed84b2709faee373584585d60accd191db310ef5d8b11833df9dec711",
+        half: "8d86f91ee606e9ff26a01b64ccbdd91d",
+        whole: "b7d28d0c3c0ebd409fd22b44160503073a547412da0854bfb9723020dab8da1a",
+    },
+    Shown {
+        header: "0001020304050607",
+        text: "000102030405060708090a0b0c0d",
+        sealed: "f373079ed84b2709faee37358458",
+        half: "c60b9c2d33ceb058f96e6dd03c215652",
+        whole: "8c1cc703c81281bee3f6d9966e14948b4a175b2efbdc31e61a98b4465235c2d9",
+    },
+    Shown {
+        header: "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20212223242526272829",
+        text: "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f3031323334353637",
+        sealed: "57754a7d09963e7c787583a2e7b859bb24fa1e04d49fd550b2511a358e3bca252a9b1b8b30cc4a67",
+        half: "ab8a7d53fd0e98d727accca94925e128",
+        whole: "a3aca270c006094d71c20e6910b5161c0826df233d08919a566ec2c05990f734",
+    },
+]
+
+test fn from_hex(h: str, room: []u8) -> []u8 {
+    return room[0..hex.decode_into(h, room) catch -1]
+}
+
+test "what RFC 10032 shows" {
+    var key: [32]u8 = [0; 32]
+    key[0] = 0x10
+    key[1] = 0x01
+    var nonce: [32]u8 = [0; 32]
+    nonce[0] = 0x10
+    nonce[2] = 0x02
+    loop s in SHOWN[..] {
+        var a: [64]u8 = [0; 64]
+        var b: [64]u8 = [0; 64]
+        var c: [64]u8 = [0; 64]
+        var plain: [64]u8 = [0; 64]
+        let header = from_hex(s.header, a[..])
+        let text = from_hex(s.text, b[..])
+        let out = c[0..text.len]
+        var tag = seal(&key, &nonce, header, text, out)
+        var half = short(tag)
+        assert(same(out, s.sealed) && same(tag[..], s.whole) && same(half[..], s.half))
+        assert(open(&key, &nonce, header, out, tag[..], plain[..]) && plain[0..text.len] as str == text as str)
+        assert(open(&key, &nonce, header, out, half[..], out) && out as str == text as str)
+        // Its four that have to fail: another key and nonce, a bit of the text, of the header and of the tag.
+        let _ = seal(&key, &nonce, header, text, out)
+        plain = [0xEE; 64]
+        assert(!open(&nonce, &key, header, out, tag[..], plain[..]))
+        if out.len > 0 {
+            out[out.len - 1] ^= 1
+            assert(!open(&key, &nonce, header, out, tag[..], plain[..]))
+            out[out.len - 1] ^= 1
+        }
+        if header.len > 0 {
+            header[header.len - 1] ^= 8
+            assert(!open(&key, &nonce, header, out, half[..], plain[..]))
+            header[header.len - 1] ^= 8
+        }
+        tag[31] ^= 1
+        half[0] ^= 128
+        assert(!open(&key, &nonce, header, out, tag[..], plain[..]) && !open(
+            &key,
+            &nonce,
+            header,
+            out,
+            half[..],
+            plain[..],
+        ))
+        loop x in plain[..] {
+            assert(x == 0xEE)
+        }
+    }
+}
+
+test "any length, any place" {
+    var key: [32]u8 = [7; 32]
+    var nonce: [32]u8 = [9; 32]
+    var d: [300]u8 = [0; 300]
+    var o: [300]u8 = [0; 300]
+    // The tags of all 300 lengths, each with a header of another, under one tag: Zig 0.17's `Aegis256_256` gives the same.
+    var all: [32]u8 = [0; 32]
+    loop n in 0..300 {
+        loop i in 0..300 {
+            d[i] = (i * 7 + n) as u8
+        }
+        let t = seal(&key, &nonce, d[0..n % 50], d[0..n], o[0..n])
+        loop i in 0..32 {
+            all[i] ^= t[i]
+        }
+        assert(open(&key, &nonce, d[0..n % 50], o[0..n], t[..], o[0..n]) && o[0..n] as str == d[0..n] as str)
+    }
+    assert(same(all[..], "2e476775354e4fa48c84b796ed4809ca5b905afe22f488d71c36ca776c38f4ca"))
+}

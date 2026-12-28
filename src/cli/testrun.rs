@@ -169,8 +169,11 @@ fn from(folder: &Path, path: String) -> String {
     if folder.as_os_str().is_empty() { path } else { folder.join(path).display().to_string() }
 }
 
+/// A kind of mark that is a text, by its letter.
+type OfText = (u8, fn(String) -> Mark);
+
 fn mark(line: &[u8]) -> Option<Mark> {
-    let texts: [(u8, fn(String) -> Mark); 6] =
+    let texts: [OfText; 6] =
         [(b'F', Mark::Fixture), (b'L', Mark::LookedAt), (b'D', Mark::Listed), (b'C', Mark::Moved), (b'V', Mark::Variable), (b'S', Mark::Skip)];
     for (kind, made) in texts {
         if let Some(text) = line.strip_prefix(&[2, kind]) {
@@ -338,10 +341,13 @@ fn one_process(exe: &Path, indices: &[usize], watch: &mut Watch, deliver: &mut d
                 at = pending.len();
                 break;
             };
-            let start = at + found;
+            // A mark ends its line and has no such byte inside, so it begins at the last one of the line:
+            // what is before that is the program's own, and may end in one with no line end after it.
+            let line = pending[at + found..].iter().position(|&b| b == b'\n').map_or(pending.len(), |len| at + found + len);
+            let start = pending[at..line].iter().rposition(|&b| b == 2).map_or(at + found, |last| at + last);
             output_to(&mut current, &pending[at..start], &mut before);
             at = start;
-            let Some(len) = pending[at..].iter().position(|&b| b == b'\n') else {
+            let Some(len) = pending.get(line).map(|_| line - at) else {
                 // A path, a list of points, a bench's times and why a test was skipped may be long, and
                 // arrive in pieces: they are waited for whole. Any other mark is short.
                 let long = matches!(pending.get(at + 1), Some(b'F' | b'L' | b'D' | b'C' | b'R' | b'V' | b'S' | b'B'));

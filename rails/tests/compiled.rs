@@ -922,6 +922,23 @@ fn both_engines_check_what_windows_is_given() {
     }
 }
 
+/// What the calls for keys and signatures read and fill, which `kit.crypto.raw.nist` and `rsa` make.
+#[test]
+fn what_windows_reads_and_fills_of_a_key_is_checked() {
+    let head = "use std.mem\nuse kit.crypto.raw.cng\n";
+    for (body, want) in [
+        ("_ = cng.BCryptExportKey(k, null, ^NAME[0], b, 80, &n, 0)\n    mem.free_array(&mem.heap, b, 72)", "finding"),
+        ("_ = cng.BCryptImportKeyPair(0x2e1 as cng.Handle, null, ^NAME[0], &k, b, 72, 0)\n    mem.free_array(&mem.heap, b, 72)", "before it was written"),
+        ("mem.zero_bytes(b, 72)\n    mem.free_array(&mem.heap, b, 72)\n    _ = cng.BCryptVerifySignature(k, null, b, 32, b, 64, 0)", "after it was freed"),
+        ("mem.zero_bytes(b, 72)\n    _ = cng.BCryptSignHash(k, null, b, 32, ^b[32], 64, &n, 0)\n    mem.free_array(&mem.heap, b, 72)", "finding"),
+        ("mem.zero_bytes(b, 72)\n    if cng.BCryptSignHash(k, null, b, 32, b, 64, &n, 0) != 0 || cng.BCryptExportKey(k, null, ^NAME[0], b, 72, &n, 0) != 0 { return 3 }\n    mem.free_array(&mem.heap, b, 72)", ""),
+    ] {
+        let text = format!("{head}let NAME: [24]u16 = cng.name(\"ECCPUBLICBLOB\")\nup fn main() -> i64 {{\n    let b = mem.alloc_bytes(&mem.heap, 72)\n    var n: u32 = 0\n    var k: cng.Handle = null\n    if cng.BCryptGenerateKeyPair(0x2e1 as cng.Handle, &k, 256, 0) != 0 || cng.BCryptFinalizeKeyPair(k, 0) != 0 {{ return 2 }}\n    {body}\n    return n as i64 * 0\n}}\n");
+        let (_, err) = program("keys", &text, &["--memory"], "");
+        assert!(if want.is_empty() { !err.contains("finding") && err.contains("exit code 0") } else { err.contains("finding: the program ") && err.contains(want) }, "{body}: {err}");
+    }
+}
+
 /// BUG 779: what Windows reads and fills for a program was no access of the thread that called it.
 #[test]
 fn both_engines_see_a_race_with_what_windows_reads_and_fills() {

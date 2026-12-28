@@ -370,7 +370,7 @@ fn read(command: &'static Command, rest: &[String]) -> Result<Invocation, Failur
             let value = match opt.value {
                 None => None,
                 Some(what) => {
-                    let Some(value) = rest.get(i) else {
+                    let Some(value) = rest.get(i).filter(|v| !v.is_empty()) else {
                         return Err(Failure::misuse(format!("'{arg}' needs a value: {arg} <{what}>")));
                     };
                     i += 1;
@@ -427,7 +427,7 @@ fn help() -> String {
     }
     text.push_str("  strata rails [level] [--check...] [file.str] [options]\n      Run rails' checks: strata-rails.exe, installed beside the compiler\n");
     text.push_str("  strata version [--build]\n      Print the compiler's version, or with --build the build it is\n");
-    text.push_str("Every command also accepts --quiet (-q), which hides status lines, and --max-memory <GB>, the most memory\nthe compiler takes (half the machine's when not given).\n");
+    text.push_str("Every command also accepts --help (-h), which tells of that command alone, --quiet (-q), which hides status\nlines, and --max-memory <GB>, the most memory the compiler takes (half the machine's when not given).\n");
     text
 }
 
@@ -495,6 +495,10 @@ pub fn run(args: Vec<String>) -> ExitCode {
         }
         return ExitCode::from(2);
     };
+    if args[1..].iter().take_while(|a| *a != "--").any(|a| a == "--help" || a == "-h") {
+        println!("usage: {}\n    {}", usage(command), command.about);
+        return ExitCode::SUCCESS;
+    }
     let outcome = read(command, &args[1..]).and_then(|invocation| {
         let most = invocation.value(MAX_MEMORY.name).map(crate::memory::gigabytes).transpose().map_err(Failure::misuse)?;
         crate::memory::limit_to(most);

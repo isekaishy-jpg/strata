@@ -1,0 +1,838 @@
+//! ML-KEM-768 and ML-KEM-1024 (FIPS 203, once called Kyber): to come to a secret with somebody, that a quantum computer does not find out either. It is
+//! a part for protocols, and hides nothing by itself. `kit.crypto.box` does not use it yet.
+//!
+//!     let key = mlkem.Key.new[mlkem.K768]()                          // keep `key.seed`, 64 bytes, where nobody else reads
+//!     defer key.wipe()
+//!     send(key.public.bytes[..])                                      // 1,184 bytes, or 1,568
+//!
+//!     let theirs = mlkem.Public.of[mlkem.K768](received) catch { ... }
+//!     let w = theirs.encapsulate()                                   // `w.secret`, 32 bytes, and `w.sealed`, 1,088 or 1,568
+//!
+//!     let secret = key.decapsulate(&sealed)                          // the same 32 bytes
+//!
+//! **What is promised.** Who has only what was sent does not find the secret. If `sealed` was altered, `decapsulate` gives another secret and says nothing, as the standard wants it: what is
+//! sealed with it later does not open. Time and places tell nothing of the key. **What is not:** who the other is. And the mathematics are young: take X25519 beside it,
+//! and make the key of both secrets and all that was sent, by `raw.hkdf`.
+//!
+//! The key is made by its seed each time it is read, and has all else made ready.
+//!
+//! i5-9600K, us, K768 and K1024: a key from its seed 16 and 22, a public half read 12 and 17, `encapsulate` 5 and 7, `decapsulate` 11 and 14. OpenSSL takes 38, 22 and
+//! 30 for K768, without the second.
+
+use std.bytes
+use std.math
+use std.mem
+use std.rand
+use kit.crypto.raw.sha3
+use kit.crypto.raw.wipe
+
+/// Which, by how many polynomials a key has.
+up let K768: i64 = 3
+
+up let K1024: i64 = 4
+
+up type KeyErr =
+    /// It is not as long as it should be, or a number in it is too large.
+    | Unreadable
+
+let Q: i16 = 3329
+
+// 1 / Q modulo 2^16.
+let BACK: i16 = -3327
+
+// ---------------------------------------------------------------------------------
+// Sixteen numbers modulo Q at a time. A product comes out divided by 2^16 (Montgomery), between -Q and Q.
+// ---------------------------------------------------------------------------------
+
+type Row = [16]i16
+
+// 256 numbers: in order a row after another, or turned, where number `16 c + r` is in row `r`, place `c`.
+type Poly = [16]Row
+
+// By a factor that is known: `z` and `z` times BACK.
+fn times(x: Row, z: Row, zq: Row) -> Row {
+    var r: Row = [0; 16]
+    loop i in 0..16 {
+        r[i] = ((x[i] as i32 *% z[i] as i32) >> 16) as i16 -% (((x[i] *% zq[i]) as i32 *% Q as i32) >> 16) as i16
+    }
+    return r
+}
+
+// By where they are: a row that is given itself, and has a name, is copied in eight pieces.
+fn product(x: *Row, y: *Row) -> Row {
+    var r: Row = [0; 16]
+    loop i in 0..16 {
+        r[i] = ((x[i] as i32 *% y[i] as i32) >> 16) as i16 -% (((x[i] *% y[i] *% BACK) as i32 *% Q as i32) >> 16) as i16
+    }
+    return r
+}
+
+// The same number modulo Q, from 0 to Q: 20159 is 2^26 / Q.
+fn lowered(x: Row) -> Row {
+    var r: Row = [0; 16]
+    loop i in 0..16 {
+        r[i] = x[i] -% ((x[i] as i32 *% 20159) >> 26) as i16 *% Q
+    }
+    return r
+}
+
+// From 0 to Q - 1.
+fn exact(p: *Poly) {
+    loop i in 0..16 {
+        let x = lowered(p[i]) -% Q
+        p[i] = x +% (x >> 15 & Q)
+    }
+}
+
+fn power(n: i64) -> i64 {
+    var v = 1
+    loop _ in 0..n {
+        v = v * 17 % 3329
+    }
+    return v
+}
+
+// 17 to the power of `i`, its seven bits turned round, times 2^16, between -Q / 2 and Q / 2.
+fn zeta(i: i64) -> i16 {
+    var turned = 0
+    loop b in 0..7 {
+        turned |= (i >> b & 1) << (6 - b)
+    }
+    let v = power(turned) * 65536 % 3329
+    return (if v > 1664 { v - 3329 } else { v }) as i16
+}
+
+// A factor for each place of a row, and the same times BACK.
+type Factor = [2]Row
+
+// How the layers go down: 1, 2, 4 and 8 factors for whole rows, then 1, 2 and 4 with another for each place.
+fn factors(back: bool) -> [22]Factor {
+    var f: [22]Factor = [[[0; 16]; 2]; 22]
+    var n = 0
+    loop layer in 0..7 {
+        let blocks = if layer < 4 { 1 << layer } else { 1 << (layer - 4) }
+        loop h in 0..blocks {
+            loop c in 0..16 {
+                let k = if layer < 4 { h } else { c * blocks + h }
+                let z = zeta(if back { (2 << layer) - 1 - k } else { (1 << layer) + k })
+                f[n][0][c] = z
+                f[n][1][c] = z *% BACK
+            }
+            n += 1
+        }
+    }
+    return f
+}
+
+let DOWN: [22]Factor = factors(false)
+
+let UP: [22]Factor = factors(true)
+
+// By pairs of two rows, which are turned as numbers of four bytes, eight by eight.
+fn turned(p: *Poly) -> Poly {
+    var t: Poly = mem.unfilled()
+    let out = &t as *[2][8][8]f32
+    var near: [8][8]u32 = mem.unfilled()
+    var far: [8][8]u32 = mem.unfilled()
+    loop r in 0..8 {
+        let one = &p[2 * r]
+        let two = &p[2 * r + 1]
+        loop c in 0..8 {
+            near[r][c] = one[c] as u16 as u32 | two[c] as u16 as u32 << 16
+        }
+        loop c in 0..8 {
+            far[r][c] = one[8 + c] as u16 as u32 | two[8 + c] as u16 as u32 << 16
+        }
+    }
+    out[0] = math.transpose((&near as *[8][8]f32).*)
+    out[1] = math.transpose((&far as *[8][8]f32).*)
+    return t
+}
+
+// Four layers or three, across whole rows. No number becomes larger than 8 Q in all seven.
+fn layers_down(p: *Poly, first: i64, layers: i64) {
+    var f = first
+    loop layer in 0..layers {
+        let gap = 8 >> layer
+        var from = 0
+        loop from < 16 {
+            loop i in from..from + gap {
+                let t = times(p[i + gap], DOWN[f][0], DOWN[f][1])
+                let x = p[i]
+                p[i] = x +% t
+                p[i + gap] = x -% t
+            }
+            from += 2 * gap
+            f += 1
+        }
+    }
+}
+
+fn layers_up(p: *Poly, first: i64, layers: i64) {
+    loop l in 0..layers {
+        let layer = layers - 1 - l
+        let gap = 8 >> layer
+        var f = first + (1 << layer) - 1
+        var from = 0
+        loop from < 16 {
+            loop i in from..from + gap {
+                let x = p[i]
+                let y = p[i + gap]
+                p[i] = lowered(x +% y)
+                p[i + gap] = times(y -% x, UP[f][0], UP[f][1])
+            }
+            from += 2 * gap
+            f += 1
+        }
+    }
+}
+
+// To where products are quick, and turned.
+fn transform(p: *Poly) {
+    layers_down(p, 0, 4)
+    p.* = turned(p)
+    layers_down(p, 15, 3)
+}
+
+// And back, times 2^16, which takes away what a product left.
+fn transform_back(p: *Poly) {
+    layers_up(p, 15, 3)
+    p.* = turned(p)
+    layers_up(p, 0, 4)
+    let f: Row = [1441; 16]
+    let fq: Row = [1441 *% BACK; 16]
+    loop i in 0..16 {
+        p[i] = times(p[i], f, fq)
+    }
+}
+
+// The sum of `a[i]` times `b[i]`: products of pairs, modulo x^2 less a factor. All turned.
+fn dot[K: i64](a: *[K]Poly, b: *[K]Poly) -> Poly {
+    var out: Poly = [[0; 16]; 16]
+    loop half in 0..8 {
+        let r = 2 * half
+        var low: Row = [0; 16]
+        var high: Row = [0; 16]
+        loop k in 0..K {
+            let a0 = &a[k][r]
+            let a1 = &a[k][r + 1]
+            let b0 = &b[k][r]
+            let b1 = &b[k][r + 1]
+            let t = times(product(a1, b1), DOWN[18 + r / 4][0], DOWN[18 + r / 4][1])
+            low = low +% product(a0, b0)
+            low = if (half & 1) == 0 { low +% t } else { low -% t }
+            high = high +% product(a0, b1) +% product(a1, b0)
+        }
+        out[r] = lowered(low)
+        out[r + 1] = lowered(high)
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------------
+// Numbers as bytes
+// ---------------------------------------------------------------------------------
+
+// 256 numbers of `D` bits, 4 to 12, as 32 `D` bytes: first two are put together, then four, then eight.
+fn pack[D: i64](p: *[256]i16, to: ^u8) {
+    var two: [128]u32 = mem.unfilled()
+    var four: [64]u64 = mem.unfilled()
+    var out: [32 * D + 16]u8 = mem.unfilled()
+    let pairs = p as *[128]u32
+    loop i in 0..128 {
+        two[i] = pairs[i] & 0xffff | pairs[i] >> 16 << D as u32
+    }
+    let fours = &two as *[64]u64
+    loop i in 0..64 {
+        four[i] = fours[i] & 0xffff_ffff | fours[i] >> 32 << (2 * D) as u64
+    }
+    loop g in 0..32 {
+        (^out[g * D] as ^u64)[0] = four[2 * g] | four[2 * g + 1] << (4 * D) as u64
+        if D > 8 {
+            (^out[g * D + 8] as ^u32)[0] = (four[2 * g + 1] >> (64 - 4 * D) as u64) as u32
+        }
+    }
+    mem.copy_bytes(to, ^out[0], 32 * D)
+    wipe.bytes((^two[0] as ^u8)[0..512])
+    wipe.bytes((^four[0] as ^u8)[0..512])
+    wipe.bytes(out[..])
+}
+
+fn unpack[D: i64](from: ^u8, p: *[256]i16) {
+    var room: [32 * D + 16]u8 = [0; 32 * D + 16]
+    mem.copy_bytes(^room[0], from, 32 * D)
+    let four = p as *[64]u64
+    let mask = (1 as u64 << (4 * D) as u64) - 1
+    loop g in 0..32 {
+        let first = (^room[g * D] as ^u64)[0]
+        let rest = if D > 8 { (^room[g * D + 8] as ^u32)[0] as u64 << (64 - 4 * D) as u64 } else { 0 }
+        four[2 * g] = first & mask
+        four[2 * g + 1] = (first >> (4 * D) as u64 | rest) & mask
+    }
+    loop i in 0..64 {
+        four[i] = four[i] & ((1 as u64 << (2 * D) as u64) - 1) | four[i] >> (2 * D) as u64 << 32
+    }
+    let two = p as *[128]u32
+    loop i in 0..128 {
+        two[i] = two[i] & ((1 as u32 << D as u32) - 1) | two[i] >> D as u32 << 16
+    }
+}
+
+// 2^D x / Q to the nearest, modulo 2^D, for `x` from 0 to Q - 1. By a product and a shift: a division takes longer for one number than for another, and that has
+// given keys away. 1290168 is 2^32 / Q, and what is too much falls off at the top.
+fn squeezed[D: i64](x: i16) -> i16 {
+    return ((x as u32 *% 1290168 +% ((1 << (31 - D)) - 500) as u32) >> (32 - D) as u32) as i16
+}
+
+fn widened[D: i64](y: i16) -> i16 {
+    return ((y as i32 * 3329 + (1 << (D - 1))) >> D as i32) as i16
+}
+
+fn squeeze[D: i64](p: *Poly, to: ^u8) {
+    exact(p)
+    let all = p as *[256]i16
+    loop i in 0..256 {
+        all[i] = squeezed[D](all[i])
+    }
+    pack[D](all, to)
+}
+
+fn widen[D: i64](from: ^u8, p: *Poly) {
+    let all = p as *[256]i16
+    unpack[D](from, all)
+    loop i in 0..256 {
+        all[i] = widened[D](all[i])
+    }
+}
+
+// ---------------------------------------------------------------------------------
+// Numbers by chance
+// ---------------------------------------------------------------------------------
+
+// The matrix, turned, four at a time: from three bytes come two numbers, and those from Q on are left out. All of it is public.
+fn matrix[K: i64](seed: *[32]u8, a: *[K][K]Poly) {
+    var at = 0
+    loop at < K * K {
+        var from: [4][34]u8 = [[0; 34]; 4]
+        loop k in 0..4 {
+            (^from[k][0] as *[32]u8).* = seed.*
+            from[k][32] = ((at + k) % K) as u8
+            from[k][33] = ((at + k) / K) as u8
+        }
+        var x = sha3.Shake4.new(128, [from[0][..], from[1][..], from[2][..], from[3][..]])
+        var found: [4][368]i16 = mem.unfilled()
+        // Where fewer than four are left the others are done from the start.
+        var n: [4]i64 = [0; 4]
+        loop k in 0..4 {
+            if at + k >= K * K {
+                n[k] = 256
+            }
+        }
+        loop n[0] < 256 || n[1] < 256 || n[2] < 256 || n[3] < 256 {
+            // And eight behind, for the last are read eight at a time, too.
+            var block: [85]u64 = mem.unfilled()
+            x.next(&block as *[4][168]u8)
+            loop k in 0..4 {
+                if n[k] >= 256 {
+                    continue
+                }
+                let bytes = ^(^block[21 * k] as ^u8)[0]
+                let to = &found[k]
+                var m = n[k]
+                loop i in 0..28 {
+                    let four = (^bytes[6 * i] as ^u64)[0]
+                    loop j in 0..4 {
+                        let one = (four >> (12 * j) as u64 & 0xfff) as i64
+                        to[m] = one as i16
+                        m += (one < 3329) as i64
+                    }
+                }
+                n[k] = m
+            }
+        }
+        loop k in 0..4 {
+            if at + k < K * K {
+                a[(at + k) / K][(at + k) % K] = turned(^found[k][0] as *Poly)
+            }
+        }
+        at += 4
+    }
+}
+
+// Small ones, -2 to 2: `n` polynomials of the seed and a number that counts from `first`.
+fn small(seed: *[32]u8, first: i64, to: [][16]Row) {
+    var at = 0
+    loop at < to.len {
+        var from: [4][33]u8 = [[0; 33]; 4]
+        loop k in 0..4 {
+            (^from[k][0] as *[32]u8).* = seed.*
+            from[k][32] = (first + at + k) as u8
+        }
+        var x = sha3.Shake4.new(256, [from[0][..], from[1][..], from[2][..], from[3][..]])
+        var block: [4][168]u8 = mem.unfilled()
+        x.next(&block)
+        loop k in 0..4 {
+            if at + k == to.len {
+                break
+            }
+            let p = &to[at + k] as *[128]u32
+            let from = &block[k]
+            loop i in 0..128 {
+                // Two bits summed less two bits summed, twice from a byte.
+                let b = from[i] as u32
+                let two = (b & 0x55) + (b >> 1 & 0x55)
+                p[i] = (two & 3) -% (two >> 2 & 3) & 0xffff | (two >> 4 & 3) -% (two >> 6) << 16
+            }
+        }
+        x.wipe()
+        wipe.bytes((^block[0][0] as ^u8)[0..672])
+        wipe.bytes((^from[0][0] as ^u8)[0..132])
+        at += 4
+    }
+}
+
+// ---------------------------------------------------------------------------------
+// The keys
+// ---------------------------------------------------------------------------------
+
+/// The half that everybody may have.
+up type Public[K: i64] = {
+    /// As it is sent: 1,184 bytes or 1,568.
+    bytes: [384 * K + 32]u8,
+    hash: [32]u8,
+    t: [K]Poly,
+    a: [K][K]Poly,
+}
+
+/// What `encapsulate` gives: the secret, and what the other side needs to come to it: 1,088 bytes or 1,568.
+up type Wrapped[K: i64] = {
+    secret: [32]u8,
+    sealed: [32 * (15 * K - 11)]u8,
+}
+
+/// From what was sent.
+up fn Public.of[K: i64](bytes: []u8) -> Public[K] ! KeyErr {
+    if K != K768 && K != K1024 {
+        panic("mlkem: there are K768 and K1024")
+    }
+    if bytes.len != 384 * K + 32 {
+        return err(KeyErr.Unreadable)
+    }
+    var p: Public[K] = mem.unfilled()
+    mem.copy_bytes(^p.bytes[0], bytes.ptr, bytes.len)
+    var most: i16 = 0
+    loop k in 0..K {
+        var one: Poly = mem.unfilled()
+        unpack[12](^p.bytes[384 * k], &one as *[256]i16)
+        loop v in (&one as *[256]i16)[..] {
+            if v > most {
+                most = v
+            }
+        }
+        p.t[k] = turned(&one)
+    }
+    if most >= Q {
+        return err(KeyErr.Unreadable)
+    }
+    p.hash = sha3.sum[32](bytes)
+    matrix[K](^p.bytes[384 * K] as *[32]u8, &p.a)
+    return ok(p)
+}
+
+// The bits of `m` for row `j`: each is 0, or half of Q.
+fn bits_of(m: *[32]u8, j: i64) -> Row {
+    var bits: Row = [0; 16]
+    let two = m[2 * j] as i16 | m[2 * j + 1] as i16 << 8
+    loop i in 0..16 {
+        bits[i] = (0 -% (two >> i as i16 & 1)) & 1665
+    }
+    return bits
+}
+
+// What `m` is as sealed with `chance`, which is used up: K polynomials to multiply with, K and one to add.
+fn Public.seal_with[K: i64](p: *Public[K], m: *[32]u8, chance: *[2 * K + 1]Poly) -> [32 * (15 * K - 11)]u8 {
+    var out: [32 * (15 * K - 11)]u8 = mem.unfilled()
+    let y = &chance[0] as *[K]Poly
+    loop k in 0..K {
+        transform(&y[k])
+    }
+    loop i in 0..K {
+        var column: [K]Poly = mem.unfilled()
+        loop k in 0..K {
+            column[k] = p.a[k][i]
+        }
+        var u = dot[K](&column, y)
+        transform_back(&u)
+        loop j in 0..16 {
+            u[j] = u[j] +% chance[K + i][j]
+        }
+        if K == 3 {
+            squeeze[10](&u, ^out[320 * i])
+        } else {
+            squeeze[11](&u, ^out[352 * i])
+        }
+    }
+    var v = dot[K](&p.t, y)
+    transform_back(&v)
+    loop j in 0..16 {
+        v[j] = v[j] +% chance[2 * K][j] +% bits_of(m, j)
+    }
+    if K == 3 {
+        squeeze[4](&v, ^out[320 * K])
+    } else {
+        squeeze[5](&v, ^out[352 * K])
+    }
+    wipe.bytes((&v as ^u8)[0..512])
+    return out
+}
+
+// And with the chance that `r` gives.
+fn Public.encrypt[K: i64](p: *Public[K], m: *[32]u8, r: *[32]u8) -> [32 * (15 * K - 11)]u8 {
+    var chance: [2 * K + 1]Poly = mem.unfilled()
+    small(r, 0, chance[..])
+    let out = p.seal_with(m, &chance)
+    wipe.bytes((^chance[0] as ^u8)[0..512 * (2 * K + 1)])
+    return out
+}
+
+fn Public.wrap[K: i64](p: *Public[K], m: *[32]u8) -> Wrapped[K] {
+    var both: [64]u8 = [0; 64]
+    (^both[0] as *[32]u8).* = m.*
+    (^both[32] as *[32]u8).* = p.hash
+    var g = sha3.sum[64](both[..])
+    let w = Wrapped[K] { secret: (^g[0] as *[32]u8).*, sealed: p.encrypt(m, ^g[32] as *[32]u8) }
+    wipe.bytes(g[..])
+    wipe.bytes(both[..])
+    return w
+}
+
+/// A new secret, and what lets the other side come to it.
+up fn Public.encapsulate[K: i64](p: *Public[K]) -> Wrapped[K] {
+    var m: [32]u8 = [0; 32]
+    rand.fill_secure(m[..])
+    let w = p.wrap(&m)
+    wipe.bytes(m[..])
+    return w
+}
+
+/// Both halves.
+up type Key[K: i64] = {
+    /// All that has to be kept.
+    seed: [64]u8,
+    public: Public[K],
+    s: [K]Poly,
+}
+
+/// From its seed.
+up fn Key.of[K: i64](seed: *[64]u8) -> Key[K] {
+    if K != K768 && K != K1024 {
+        panic("mlkem: there are K768 and K1024")
+    }
+    var key: Key[K] = mem.unfilled()
+    key.seed = seed.*
+    var d: [33]u8 = [K as u8; 33]
+    (^d[0] as *[32]u8).* = (^seed[0] as *[32]u8).*
+    var g = sha3.sum[64](d[..])
+    let p = &key.public
+    (^p.bytes[384 * K] as *[32]u8).* = (^g[0] as *[32]u8).*
+    matrix[K](^g[0] as *[32]u8, &p.a)
+    var chance: [2 * K]Poly = mem.unfilled()
+    small(^g[32] as *[32]u8, 0, chance[..])
+    loop k in 0..K {
+        transform(&chance[k])
+        exact(&chance[k])
+        key.s[k] = chance[k]
+        transform(&chance[K + k])
+    }
+    let f: Row = [1353; 16]
+    let fq: Row = [1353 *% BACK; 16]
+    loop i in 0..K {
+        var t = dot[K](&p.a[i], &key.s)
+        loop j in 0..16 {
+            t[j] = times(t[j], f, fq) +% chance[K + i][j]
+        }
+        exact(&t)
+        p.t[i] = t
+        var one = turned(&t)
+        pack[12](&one as *[256]i16, ^p.bytes[384 * i])
+    }
+    p.hash = sha3.sum[32](p.bytes[..])
+    wipe.bytes((^chance[0] as ^u8)[0..1024 * K])
+    wipe.bytes(g[..])
+    wipe.bytes(d[..])
+    return key
+}
+
+/// A new one, which nobody can guess.
+up fn Key.new[K: i64]() -> Key[K] {
+    var seed: [64]u8 = [0; 64]
+    rand.fill_secure(seed[..])
+    let k = Key.of[K](&seed)
+    wipe.bytes(seed[..])
+    return k
+}
+
+// What was sealed, if nothing was altered.
+fn Key.message[K: i64](key: *Key[K], sealed: *[32 * (15 * K - 11)]u8) -> [32]u8 {
+    var u: [K]Poly = mem.unfilled()
+    loop k in 0..K {
+        if K == 3 {
+            widen[10](^sealed[320 * k], &u[k])
+        } else {
+            widen[11](^sealed[352 * k], &u[k])
+        }
+        transform(&u[k])
+    }
+    var w = dot[K](&key.s, &u)
+    transform_back(&w)
+    var v: Poly = mem.unfilled()
+    if K == 3 {
+        widen[4](^sealed[320 * K], &v)
+    } else {
+        widen[5](^sealed[352 * K], &v)
+    }
+    loop j in 0..16 {
+        v[j] = v[j] -% w[j]
+    }
+    exact(&v)
+    var m: [32]u8 = [0; 32]
+    loop j in 0..256 {
+        m[j / 8] |= squeezed[1](v[j / 16][j % 16]) as u8 << (j % 8) as u8
+    }
+    wipe.bytes((&v as ^u8)[0..512])
+    wipe.bytes((&w as ^u8)[0..512])
+    return m
+}
+
+// The secret of `w` where that was sealed to the very same, and otherwise `other`.
+fn Wrapped.secret_if_same[K: i64](w: *Wrapped[K], sealed: *[32 * (15 * K - 11)]u8, other: *[32]u8) -> [32]u8 {
+    let mask = 0 as u8 -% bytes.eq_constant_time(w.sealed[..], sealed[..]) as u8
+    var secret = other.*
+    loop i in 0..32 {
+        secret[i] ^= mask & (secret[i] ^ w.secret[i])
+    }
+    return secret
+}
+
+/// The secret that belongs to `sealed`. If that was altered it is one that nobody else has.
+up fn Key.decapsulate[K: i64](key: *Key[K], sealed: *[32 * (15 * K - 11)]u8) -> [32]u8 {
+    var m = key.message(sealed)
+    var again = key.public.wrap(&m)
+    // What it is if the two are not the same, which only this key comes to.
+    var x = sha3.Shake.new(256)
+    x.update(key.seed[32..64])
+    x.update(sealed[..])
+    var other: [32]u8 = [0; 32]
+    x.read(other[..])
+    let secret = again.secret_if_same(sealed, &other)
+    x.wipe()
+    wipe.bytes(other[..])
+    wipe.bytes(again.secret[..])
+    wipe.bytes(m[..])
+    return secret
+}
+
+up fn Key.wipe[K: i64](key: *Key[K]) {
+    wipe.bytes(key.seed[..])
+    wipe.bytes((^key.s[0] as ^u8)[0..512 * K])
+}
+
+test use std.hex
+test use kit.crypto.steady
+
+test fn is(b: []u8, h: str) -> bool {
+    var room: [64]u8 = [0; 64]
+    hex.encode_into(b, room[..])
+    return room[0..2 * b.len] as str == h
+}
+
+test fn counted[N: i64](a: i64, b: i64) -> [N]u8 {
+    var d: [N]u8 = [0; N]
+    loop i in 0..N {
+        d[i] = (i * a + b) as u8
+    }
+    return d
+}
+
+// Of a key by a known seed and a secret by known chance: the public half and what is sealed, each by its SHA3-256; the secret; and the one that comes of an altered text.
+test fn as_theirs[K: i64](public: str, sealed: str, secret: str, other: str) {
+    let seed = counted[64](7, 1)
+    var key = Key.of[K](&seed)
+    let a = sha3.sum[32](key.public.bytes[..])
+    assert(is(a[..], public))
+    let m = counted[32](11, 5)
+    var w = key.public.wrap(&m)
+    let b = sha3.sum[32](w.sealed[..])
+    assert(is(b[..], sealed) && is(w.secret[..], secret))
+    assert(key.decapsulate(&w.sealed) == w.secret)
+    w.sealed[5] ^= 1
+    let c = key.decapsulate(&w.sealed)
+    assert(is(c[..], other))
+}
+
+test "what OpenSSL makes of the same seed and the same chance" {
+    as_theirs[K768](
+        "5dde8e46fb63451cd71cf08f1e0167f05f02307a72eb18193482f26dfa1bc3ee",
+        "4d4ad52d4c34c7524e7ea24c04ed07c8a0ad87e48bdaa73d50682c21acdbcd55",
+        "95d87b5b879d1f755a54b6b6bf1ea5c3f84d93a69b97460c303ac4f1b40a0cf8",
+        "aaf5cad19d84f6f5f0b021026bd68066fc5b3053180cf10fdb51278e8f87d8d2",
+    )
+    as_theirs[K1024](
+        "b2e598467b5ec3717a1f27dc295a53d486c2280f05990b129b6cb23fe7dda3d7",
+        "927d2d190aa88750199aab467e3f43656d078c6ec75d2d4c7dace6517a08248f",
+        "c34c1d93760720bde9c1db5bd8a818051b682c6439b7389a7d5652cd444dcedf",
+        "ead803c96c41edf47b6e893331dea56fda25a54159bf3958527ea549f92986ee",
+    )
+}
+
+test fn there_and_back[K: i64]() -> void ! KeyErr {
+    loop _ in 0..20 {
+        var key = Key.new[K]()
+        defer key.wipe()
+        var theirs = try Public.of[K](key.public.bytes[..])
+        assert(theirs.hash == key.public.hash && theirs.t == key.public.t && theirs.a == key.public.a)
+        var w = theirs.encapsulate()
+        assert(key.decapsulate(&w.sealed) == w.secret)
+        loop at in [0, 100, w.sealed.len - 1][..] {
+            w.sealed[at] ^= 0x80
+            assert(key.decapsulate(&w.sealed) != w.secret)
+            w.sealed[at] ^= 0x80
+        }
+        var again = Key.of[K](&key.seed)
+        assert(again.decapsulate(&w.sealed) == w.secret)
+    }
+    return ok()
+}
+
+test "there and back, and altered in any part" {
+    try there_and_back[K768]()
+    try there_and_back[K1024]()
+}
+
+test "a public half that is none" {
+    var key = Key.new[K768]()
+    var bytes = key.public.bytes
+    // The first number as Q, the smallest that is too large.
+    bytes[0] = 0x01
+    bytes[1] = bytes[1] & 0xf0 | 0x0d
+    let _ = Public.of[K768](bytes[..]) catch |e| {
+        assert(e == KeyErr.Unreadable)
+        bytes[0] = 0
+        let _ = try Public.of[K768](bytes[..])
+        let _ = Public.of[K768](bytes[1..]) catch {
+            return
+        }
+        assert(false)
+        return
+    }
+    assert(false)
+}
+
+test fn squeezes_as_said[D: i64]() -> bool {
+    loop x in 0..3329 {
+        if squeezed[D](x as i16) as i64 != ((x << D) * 2 + 3329) / 6658 % (1 << D) {
+            return false
+        }
+    }
+    loop y in 0..1 << D {
+        if widened[D](y as i16) as i64 != (y * 3329 * 2 + (1 << D)) / (2 << D) {
+            return false
+        }
+    }
+    return true
+}
+
+test "the product and shift for every number are the division they stand for" {
+    assert(squeezes_as_said[1]() && squeezes_as_said[4]() && squeezes_as_said[5]() && squeezes_as_said[10]() && squeezes_as_said[11]())
+}
+
+test fn packs[D: i64]() -> bool {
+    var p: [256]i16 = [0; 256]
+    loop i in 0..256 {
+        p[i] = (i * 2741 + 13) as i16 & ((1 << D) - 1) as i16
+    }
+    var b: [384]u8 = [0; 384]
+    pack[D](&p, ^b[0])
+    loop i in 0..256 {
+        loop j in 0..D {
+            if (b[(i * D + j) / 8] >> ((i * D + j) % 8) as u8 & 1) as i16 != (p[i] >> j as i16 & 1) {
+                return false
+            }
+        }
+    }
+    var q: [256]i16 = [0; 256]
+    unpack[D](^b[0], &q)
+    return p == q
+}
+
+test "each bit of a number where it belongs" {
+    assert(packs[4]() && packs[5]() && packs[10]() && packs[11]() && packs[12]())
+}
+
+test "the numbers stay in their rows at their largest" {
+    // Down and back is times 2^16.
+    loop start in [3328 as i16, -3328, 1][..] {
+        var p: Poly = [[start; 16]; 16]
+        loop i in 0..16 {
+            p[i][i] = -start
+        }
+        let from = p
+        transform(&p)
+        transform_back(&p)
+        loop i in 0..16 {
+            loop j in 0..16 {
+                assert((p[i][j] as i64 - from[i][j] as i64 * 65536) % 3329 == 0)
+            }
+        }
+    }
+}
+
+test var held: [1]Key[K768] = mem.unfilled()
+
+test var sent: [1088]u8 = [9; 1088]
+
+// The parts of `decapsulate` and with them of `encapsulate`, for all of it is more steps than `steady` follows. The sums between them are watched in `sha3`.
+test fn opens(b: *[32]u8) {
+    loop k in 0..3 {
+        loop i in 0..256 {
+            held[0].s[k][i / 16][i % 16] = b[(i + k) % 32] as i16 * 13
+        }
+    }
+    let m = held[0].message(&sent)
+}
+
+test fn draws(b: *[32]u8) {
+    var four: [4]Poly = mem.unfilled()
+    small(b, 0, four[..])
+}
+
+test fn seals(b: *[32]u8) {
+    // What is sealed goes the way of `opens`, but for this.
+    var v: Poly = mem.unfilled()
+    loop j in 0..16 {
+        v[j] = bits_of(b, j)
+    }
+    var out: [320]u8 = mem.unfilled()
+    squeeze[4](&v, ^out[0])
+    squeeze[10](&v, ^out[0])
+}
+
+test fn chooses(b: *[32]u8) {
+    // Of the four there are, one is the same as what was sent.
+    var w: Wrapped[K768] = mem.unfilled()
+    w.secret = b.*
+    loop i in 0..1088 {
+        w.sealed[i] = sent[i] ^ b[i % 32]
+    }
+    let secret = w.secret_if_same(&sent, b)
+}
+
+test "nothing is told of the key, nor of what it is to be" {
+    let seed = counted[64](7, 1)
+    held[0] = Key.of[K768](&seed)
+    let secrets = steady.some[32]()
+    assert(steady.same(opens, secrets[..]))
+    assert(steady.same(draws, secrets[..]))
+    assert(steady.same(seals, secrets[..]))
+    assert(steady.same(chooses, secrets[..]))
+}

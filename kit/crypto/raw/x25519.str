@@ -1,0 +1,167 @@
+//! X25519 (RFC 7748): two who have never met agree on 32 bytes that nobody else knows, though everybody hears what they say. For who writes a protocol;
+//! to send something to somebody, `kit.crypto.box`.
+//!
+//!     var mine: [32]u8 = [0; 32]
+//!     rand.fill_secure(mine[..])                                // any 32 random bytes are a secret
+//!     let sent = x25519.public(&mine)                           // for the other
+//!     let both = match x25519.shared(&mine, &theirs) { null => return ..., b => b }     // `null`: theirs is no good
+//!
+//! **What comes out is not a key yet**, for its bits are not all as likely: put it, with both public halves, through `raw.hkdf`. Nor does it say who the other is.
+//!
+//! Time and places tell nothing of the secret. i5-9600K: 76 us for either.
+
+use kit.crypto.raw.field
+use kit.crypto.raw.wipe
+
+type Fe = field.Fe
+
+// `u` as often as `k` says, of whose bits those from `from` down count.
+fn ladder(k: *[32]u8, u: *[32]u8, from: i64) -> [32]u8 {
+    var x1 = field.load(u)
+    var x2: Fe = [1, 0, 0, 0, 0]
+    var z2: Fe = [0; 5]
+    var x3 = x1
+    var z3: Fe = [1, 0, 0, 0, 0]
+    var last: u64 = 0
+    var t = from
+    loop t >= 0 {
+        let bit = ((k[t >> 3] >> (t & 7)) & 1) as u64
+        let m = 0 -% (last ^ bit)
+        last = bit
+        field.swap(&x2, &x3, m)
+        field.swap(&z2, &z3, m)
+        var a = field.add(&x2, &z2)
+        var b = field.sub(&x2, &z2)
+        var c = field.add(&x3, &z3)
+        var d = field.sub(&x3, &z3)
+        var aa = field.sqr(&a)
+        var bb = field.sqr(&b)
+        var da = field.mul(&d, &a)
+        var cb = field.mul(&c, &b)
+        var s = field.add(&da, &cb)
+        x3 = field.sqr(&s)
+        s = field.sub(&da, &cb)
+        s = field.sqr(&s)
+        z3 = field.mul(&x1, &s)
+        x2 = field.mul(&aa, &bb)
+        var e = field.sub(&aa, &bb)
+        s = field.small(&e, 121665)
+        s = field.add(&aa, &s)
+        z2 = field.mul(&e, &s)
+        t -= 1
+    }
+    let m = 0 -% last
+    field.swap(&x2, &x3, m)
+    field.swap(&z2, &z3, m)
+    z2 = field.invert(&z2)
+    var r = field.mul(&x2, &z2)
+    return field.store(&r)
+}
+
+fn of(secret: *[32]u8, u: *[32]u8) -> [32]u8 {
+    var k = secret.*
+    k[0] &= 248
+    k[31] = (k[31] & 127) | 64
+    let r = ladder(&k, u, 254)
+    wipe.bytes(k[..])
+    return r
+}
+
+/// What the other needs, made of one's own secret.
+up fn public(secret: *[32]u8) -> [32]u8 {
+    var nine: [32]u8 = [0; 32]
+    nine[0] = 9
+    return of(secret, &nine)
+}
+
+/// What both come to; `null` if `theirs` is one of the few that give 0 with every secret, which nobody honest sends.
+up fn shared(secret: *[32]u8, theirs: *[32]u8) -> ?[32]u8 {
+    let r = of(secret, theirs)
+    var any: u8 = 0
+    loop x in r[..] {
+        any |= x
+    }
+    return if any == 0 { null } else { r }
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+test use std.hex
+test use std.sha2
+test use kit.crypto.steady
+
+test fn told(s: str) -> [32]u8 {
+    var b: [32]u8 = [0; 32]
+    let _ = hex.decode_into(s, b[..]) catch {
+        return b
+    }
+    return b
+}
+
+test "what RFC 7748 shows" {
+    var k = told("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4")
+    var u = told("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c")
+    assert(of(&k, &u) == told("c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552"))
+    k = told("4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d")
+    u = told("e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493")
+    assert(of(&k, &u) == told("95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957"))
+    // Section 6.1: what both send, and what both come to.
+    var a = told("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+    var b = told("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")
+    var (from_a, from_b) = (public(&a), public(&b))
+    assert(from_a == told("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"))
+    assert(from_b == told("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f"))
+    let both = told("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742")
+    let (one, other) = (shared(&a, &from_b), shared(&b, &from_a))
+    assert(one != null && one == both && other != null && other == both)
+}
+
+test "a thousand times over, as RFC 7748 has it" {
+    var k: [32]u8 = [0; 32]
+    k[0] = 9
+    var u = k
+    loop i in 0..1000 {
+        let r = of(&k, &u)
+        u = k
+        k = r
+        if i == 0 {
+            assert(k == told("422c8e7a6227d7bca1350b3e2bb7279f7897b87bb6854b783c60e80311ae3079"))
+        }
+    }
+    // After a million it is 7c3911e0ab2586fd864497297e575e6f3bc601c0883c30df5f4dd2d24f665424, tried on the day this was written.
+    assert(k == told("684cf59ba83309552800ef566f2f4d3c1c3887c49360e3875f2eb94d99532c51"))
+}
+
+test "what gives 0 with every secret is refused" {
+    var k = sha2.sha256("k")
+    let bad = [
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "0100000000000000000000000000000000000000000000000000000000000000",
+        "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",
+        "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157",
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    ]
+    loop s in bad[..] {
+        var u = told(s)
+        assert(shared(&k, &u) == null)
+        u[31] ^= 128
+        assert(shared(&k, &u) == null)
+    }
+}
+
+test var kept: u8 = 0
+
+test fn short_ladder(k: *[32]u8) {
+    var u: [32]u8 = [5; 32]
+    kept = ladder(k, &u, 20)[0]
+}
+
+test "nothing is told of the secret" {
+    // Of the 255 rounds, which are all alike, 21.
+    let keys = steady.some[32]()
+    assert(steady.same(short_ladder, keys[..]))
+}

@@ -1,0 +1,324 @@
+//! Whole numbers modulo 2^255 - 19, which `raw.x25519` and `kit.crypto.sign` reckon with. For who writes another thing on that curve.
+//!
+//! A number is five limbs of 51 bits, the lowest first, in words of 64: what is left over lets sums go uncarried. So each function says how large its
+//! numbers may be; larger ones give wrong answers. "A product" is what `mul`, `sqr`, `small` and `load` give: each limb is
+//! less than 2^51 + 2^15.
+//!
+//! Every function takes the same time and touches the same places, whatever the numbers, in a `--debug` build too: there `*` looks at what it multiplies and branches, so here
+//! it is `*%`, and the bounds are what keeps it right.
+//!
+//! i5-9600K: 36 ns for a product, 21 for a square, 6 us for `invert`.
+
+use std.bits
+
+up type Fe = [5]u64
+
+let LOW: u64 = (1 << 51) - 1
+
+// To the 128 bits of `s`, the low half first, `a` times `b`. What is carried is a comparison made a number: as an `if` it is a branch in a `--debug` build.
+fn mac(s: *[2]u64, a: u64, b: u64) {
+    let lo = a *% b
+    let l = s[0] +% lo
+    s[1] = s[1] +% bits.mul_high(a, b) +% (l < lo) as u64
+    s[0] = l
+}
+
+fn five(a0: u64, b0: u64, a1: u64, b1: u64, a2: u64, b2: u64, a3: u64, b3: u64, a4: u64, b4: u64) -> [2]u64 {
+    var s: [2]u64 = [a0 *% b0, bits.mul_high(a0, b0)]
+    mac(&s, a1, b1)
+    mac(&s, a2, b2)
+    mac(&s, a3, b3)
+    mac(&s, a4, b4)
+    return s
+}
+
+// The five sums brought down to a product.
+fn carry(r0: [2]u64, r1: [2]u64, r2: [2]u64, r3: [2]u64, r4: [2]u64) -> Fe {
+    var c = (r0[0] >> 51) | (r0[1] << 13)
+    var l0 = r0[0] & LOW
+    var x = r1[0] +% c
+    var h = r1[1] +% (x < c) as u64
+    let l1 = x & LOW
+    c = (x >> 51) | (h << 13)
+    x = r2[0] +% c
+    h = r2[1] +% (x < c) as u64
+    let l2 = x & LOW
+    c = (x >> 51) | (h << 13)
+    x = r3[0] +% c
+    h = r3[1] +% (x < c) as u64
+    let l3 = x & LOW
+    c = (x >> 51) | (h << 13)
+    x = r4[0] +% c
+    h = r4[1] +% (x < c) as u64
+    let l4 = x & LOW
+    c = (x >> 51) | (h << 13)
+    l0 += c *% 19
+    return [l0 & LOW, l1 + (l0 >> 51), l2, l3, l4]
+}
+
+/// Of numbers whose limbs are below 2^54.
+up fn mul(a: *Fe, b: *Fe) -> Fe {
+    let (a0, a1, a2, a3, a4) = (a[0], a[1], a[2], a[3], a[4])
+    let (b0, b1, b2, b3, b4) = (b[0], b[1], b[2], b[3], b[4])
+    let (c1, c2, c3, c4) = (b1 *% 19, b2 *% 19, b3 *% 19, b4 *% 19)
+    return carry(
+        five(a0, b0, a1, c4, a2, c3, a3, c2, a4, c1),
+        five(a0, b1, a1, b0, a2, c4, a3, c3, a4, c2),
+        five(a0, b2, a1, b1, a2, b0, a3, c4, a4, c3),
+        five(a0, b3, a1, b2, a2, b1, a3, b0, a4, c4),
+        five(a0, b4, a1, b3, a2, b2, a3, b1, a4, b0),
+    )
+}
+
+fn three(a0: u64, b0: u64, a1: u64, b1: u64, a2: u64, b2: u64) -> [2]u64 {
+    var s: [2]u64 = [a0 *% b0, bits.mul_high(a0, b0)]
+    mac(&s, a1, b1)
+    mac(&s, a2, b2)
+    return s
+}
+
+/// `a` times itself, in two thirds of the time. As `mul`.
+up fn sqr(a: *Fe) -> Fe {
+    let (a0, a1, a2, a3, a4) = (a[0], a[1], a[2], a[3], a[4])
+    let (d0, d1, d2) = (a0 *% 2, a1 *% 2, a2 *% 2)
+    let (t3, t4) = (a3 *% 19, a4 *% 19)
+    return carry(
+        three(a0, a0, d1, t4, d2, t3),
+        three(d0, a1, d2, t4, a3, t3),
+        three(d0, a2, a1, a1, 2 *% a3, t4),
+        three(d0, a3, d1, a2, a4, t4),
+        three(d0, a4, d1, a3, a2, a2),
+    )
+}
+
+/// Times `k`, which is below 2^32.
+up fn small(a: *Fe, k: u64) -> Fe {
+    return carry(
+        [a[0] *% k, bits.mul_high(a[0], k)],
+        [a[1] *% k, bits.mul_high(a[1], k)],
+        [a[2] *% k, bits.mul_high(a[2], k)],
+        [a[3] *% k, bits.mul_high(a[3], k)],
+        [a[4] *% k, bits.mul_high(a[4], k)],
+    )
+}
+
+/// Limb by limb: a sum of two products is below 2^52 + 2^16.
+up fn add(a: *Fe, b: *Fe) -> Fe {
+    return a.* + b.*
+}
+
+// Four times 2^255 - 19, in limbs that are larger than any of a sum of two products.
+let ROOM: Fe = [
+    0x1fffffffffffb4, 0x1ffffffffffffc, 0x1ffffffffffffc, 0x1ffffffffffffc, 0x1ffffffffffffc,
+]
+
+/// `b` is a product or a sum of two. The limbs are below 2^53 more than those of `a`.
+up fn sub(a: *Fe, b: *Fe) -> Fe {
+    return a.* + ROOM - b.*
+}
+
+/// Changes them about if `m` is all ones, and not if it is 0.
+up fn swap(a: *Fe, b: *Fe, m: u64) {
+    let t = (a.* ^ b.*) & m
+    a.* = a.* ^ t
+    b.* = b.* ^ t
+}
+
+/// Squared `n` times.
+up fn squared(a: *Fe, n: i64) -> Fe {
+    var r = a.*
+    loop _ in 0..n {
+        r = sqr(&r)
+    }
+    return r
+}
+
+// `z` to the power of 2^250 - 1, and of 11, from which both that follow are a few steps.
+fn power(z: *Fe) -> (Fe, Fe) {
+    var z2 = sqr(z)
+    var t = squared(&z2, 2)
+    var z9 = mul(&t, z)
+    var z11 = mul(&z9, &z2)
+    t = sqr(&z11)
+    var a5 = mul(&t, &z9)
+    t = squared(&a5, 5)
+    var a10 = mul(&t, &a5)
+    t = squared(&a10, 10)
+    var a20 = mul(&t, &a10)
+    t = squared(&a20, 20)
+    t = mul(&t, &a20)
+    t = squared(&t, 10)
+    var a50 = mul(&t, &a10)
+    t = squared(&a50, 50)
+    var a100 = mul(&t, &a50)
+    t = squared(&a100, 100)
+    t = mul(&t, &a100)
+    t = squared(&t, 50)
+    return (mul(&t, &a50), z11)
+}
+
+/// 1 divided by it; 0 for 0.
+up fn invert(z: *Fe) -> Fe {
+    var (t, z11) = power(z)
+    t = squared(&t, 5)
+    return mul(&t, &z11)
+}
+
+/// To the power of 2^252 - 3, which a square root is made of.
+up fn rooted(z: *Fe) -> Fe {
+    var (t, _) = power(z)
+    t = squared(&t, 2)
+    return mul(&t, z)
+}
+
+/// The number of 32 bytes, the lowest first. The top bit is passed over, and 2^255 - 19 and what is above it are taken as they are.
+up fn load(b: *[32]u8) -> Fe {
+    let w = ^b[0] as ^u64
+    return [
+        w[0] & LOW,
+        ((w[0] >> 51) | (w[1] << 13)) & LOW,
+        ((w[1] >> 38) | (w[2] << 26)) & LOW,
+        ((w[2] >> 25) | (w[3] << 39)) & LOW,
+        (w[3] >> 12) & LOW,
+    ]
+}
+
+/// Its 32 bytes, in the one way there is: below 2^255 - 19. Its limbs may be anything below 2^63.
+up fn store(a: *Fe) -> [32]u8 {
+    var v = a.*
+    loop _ in 0..2 {
+        loop i in 0..4 {
+            v[i + 1] += v[i] >> 51
+            v[i] &= LOW
+        }
+        v[0] += 19 *% (v[4] >> 51)
+        v[4] &= LOW
+    }
+    // 1 if it is 2^255 - 19 or more: then 19 more go over the top, which is left out.
+    var q = (v[0] + 19) >> 51
+    loop i in 1..5 {
+        q = (v[i] + q) >> 51
+    }
+    v[0] += 19 *% q
+    loop i in 0..4 {
+        v[i + 1] += v[i] >> 51
+        v[i] &= LOW
+    }
+    v[4] &= LOW
+    var o: [32]u8 = [0; 32]
+    let w = ^o[0] as ^u64
+    w[0] = v[0] | (v[1] << 51)
+    w[1] = (v[1] >> 13) | (v[2] << 38)
+    w[2] = (v[2] >> 26) | (v[3] << 25)
+    w[3] = (v[3] >> 39) | (v[4] << 12)
+    return o
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+test use std.bytes
+test use std.sha2
+test use kit.crypto.steady
+
+test fn number(i: i64) -> [32]u8 {
+    var seed: [8]u8 = [0; 8]
+    (^seed[0] as *i64).* = i
+    return sha2.sha256(seed[..])
+}
+
+test fn same(a: Fe, b: Fe) -> bool {
+    var (x, y) = (a, b)
+    return store(&x) == store(&y)
+}
+
+test "bytes to a number and back, and what is too large" {
+    loop i in 0..200 {
+        var b = number(i)
+        b[31] &= 127
+        var x = load(&b)
+        assert(store(&x) == b)
+    }
+    // From 2^255 - 19 on, the same numbers once more.
+    loop i in 0..19 {
+        var b: [32]u8 = [255; 32]
+        b[0] = (0xed + i) as u8
+        b[31] = 127
+        var x = load(&b)
+        let s = store(&x)
+        assert(s[0] == i as u8 && bytes.count_byte(s[1..], 0) == 31)
+    }
+    // And with the most a limb may hold.
+    var most: Fe = [(1 << 63) - 1; 5]
+    var once = load(&number(1))
+    let made = store(&most)
+    var again = load(&made)
+    assert(same(most, again) && !same(most, once))
+}
+
+test "the laws of numbers" {
+    loop i in 0..200 {
+        var (a, b, c) = (load(&number(3 * i)), load(&number(3 * i + 1)), load(&number(3 * i + 2)))
+        var (ab, ba) = (mul(&a, &b), mul(&b, &a))
+        assert(same(ab, ba) && same(sqr(&a), mul(&a, &a)))
+        // (a + b)(a - b) = a a - b b, with sums and differences uncarried, as they come in the curve's formulas.
+        var (s, d) = (add(&a, &b), sub(&a, &b))
+        var (aa, bb) = (sqr(&a), sqr(&b))
+        assert(same(mul(&s, &d), sub(&aa, &bb)) && same(mul(&d, &s), sub(&aa, &bb)))
+        var (bc, sum) = (mul(&b, &c), add(&b, &c))
+        var ac = mul(&a, &c)
+        assert(same(mul(&ab, &c), mul(&a, &bc)) && same(mul(&a, &sum), add(&ab, &ac)))
+        var k: Fe = [121665, 0, 0, 0, 0]
+        assert(same(small(&a, 121665), mul(&a, &k)))
+        var over = invert(&a)
+        assert(same(mul(&a, &over), [1, 0, 0, 0, 0]))
+        // 8 (2^252 - 3) + 5 is 2^255 - 19, to the power of which a number is itself.
+        var r = rooted(&a)
+        r = squared(&r, 3)
+        var five = squared(&a, 2)
+        five = mul(&five, &a)
+        assert(same(mul(&r, &five), a))
+        var (x, y) = (a, b)
+        swap(&x, &y, 0)
+        assert(same(x, a) && same(y, b))
+        swap(&x, &y, 0 -% 1)
+        assert(same(x, b) && same(y, a))
+    }
+}
+
+test "limbs as large as they may be" {
+    var most: Fe = [(1 << 54) - 1; 5]
+    let b = store(&most)
+    var x = load(&b)
+    assert(same(mul(&most, &most), mul(&x, &x)) && same(sqr(&most), sqr(&x)) && same(
+        small(&most, 0xffff_ffff),
+        small(&x, 0xffff_ffff),
+    ))
+    var product: Fe = [(1 << 51) + (1 << 15); 5]
+    var two = add(&product, &product)
+    var zero: Fe = [0; 5]
+    var low = sub(&zero, &two)
+    loop limb in low[..] {
+        assert(limb < 1 << 53)
+    }
+    var back = add(&low, &two)
+    assert(same(back, zero))
+}
+
+test var kept: [32]u8 = [0; 32]
+
+test fn reckoned(k: *[32]u8) {
+    var a = load(k)
+    var b = add(&a, &a)
+    b = sub(&b, &a)
+    swap(&a, &b, 0 -% (k[0] & 1) as u64)
+    b = small(&b, 121665)
+    b = invert(&b)
+    kept = store(&b)
+}
+
+test "nothing is told of the numbers" {
+    let keys = steady.some[32]()
+    assert(steady.same(reckoned, keys[..]))
+}

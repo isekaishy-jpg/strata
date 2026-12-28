@@ -105,9 +105,11 @@ enum Handed {
     Object(usize, bool, bool),
     /// Waits for objects, so many as the one argument says, where the other says.
     Each(usize, usize),
-    /// What goes in through a pipe, a socket, a port or a window's messages comes out of it later. Which of
-    /// them it was is not asked: they are all one object.
+    /// What goes in through a pipe, a socket, a port, a window's messages or a function Windows is given to
+    /// call comes out of it later. Which of them it was is not asked: they are all one object.
     Through(bool, bool),
+    /// Has the function this argument is called, now or later: it takes what was handed in, and hands on.
+    Calls(usize),
 }
 
 /// The object all of `Handed::Through` is: no address of the program's.
@@ -119,7 +121,11 @@ fn handed(name: &str) -> Vec<Handed> {
     use Handed::*;
     match name {
         "AcquireSRWLockExclusive" | "AcquireSRWLockShared" | "TryAcquireSRWLockExclusive" | "TryAcquireSRWLockShared" | "EnterCriticalSection" | "TryEnterCriticalSection" => vec![Object(0, false, true)],
-        "ReleaseSRWLockExclusive" | "ReleaseSRWLockShared" | "LeaveCriticalSection" | "SetEvent" | "ReleaseSemaphore" | "ReleaseMutex" | "WakeByAddressSingle" | "WakeByAddressAll" => vec![Object(0, true, false)],
+        "ReleaseSRWLockExclusive" | "ReleaseSRWLockShared" | "LeaveCriticalSection" | "SetEvent" | "PulseEvent" | "SetWaitableTimer" | "SetWaitableTimerEx" | "ReleaseSemaphore" | "ReleaseMutex" | "WakeByAddressSingle" | "WakeByAddressAll" => vec![Object(0, true, false)],
+        "EnterSynchronizationBarrier" => vec![Object(0, true, true)],
+        // The function it is given does the work, and may have done it for another thread.
+        "InitOnceExecuteOnce" => vec![Calls(1), Through(false, true)],
+        "QueueUserAPC" | "QueueUserAPC2" => vec![Calls(0), Through(true, false)],
         "InitOnceBeginInitialize" => vec![Object(0, false, true)],
         "InitOnceComplete" => vec![Object(0, true, false)],
         "WaitForSingleObject" | "WaitForSingleObjectEx" | "WaitOnAddress" => vec![Object(0, false, true)],
@@ -146,6 +152,14 @@ fn buffers(name: &str) -> &'static [(usize, usize, i64, bool)] {
         "WriteConsoleW" => &[(1, 2, 2, false)],
         "ReadConsoleW" => &[(1, 2, 2, true)],
         "ProcessPrng" => &[(0, 1, 1, true)],
+        "BCryptHashData" => &[(1, 2, 1, false)],
+        "BCryptFinishHash" => &[(1, 2, 1, true)],
+        "BCryptImportKeyPair" => &[(4, 5, 1, false)],
+        "BCryptExportKey" => &[(3, 4, 1, true)],
+        "BCryptSignHash" => &[(2, 3, 1, false), (4, 5, 1, true)],
+        "BCryptVerifySignature" => &[(2, 3, 1, false), (4, 5, 1, false)],
+        "BCryptDeriveKey" => &[(3, 4, 1, true)],
+        "BCryptEncrypt" | "BCryptDecrypt" => &[(1, 2, 1, false), (6, 7, 1, true)],
         "MultiByteToWideChar" => &[(2, 3, 1, false), (4, 5, 2, true)],
         "WideCharToMultiByte" => &[(2, 3, 2, false), (4, 5, 1, true)],
         _ => &[],
@@ -223,6 +237,20 @@ fn pass_with(ir: &mut IrProgram, threads: bool) {
         })
         .collect();
     let syncs: Vec<(usize, Handed)> = ir.externs.iter().flat_map(|e| handed(&e.name).into_iter().map(|h| (e.id, h))).collect();
+    let mut called_back: Vec<usize> = Vec::new();
+    for f in &ir.functions {
+        let all = || f.blocks.iter().flat_map(|b| &b.instrs);
+        for i in all() {
+            let Instr::CallExtern { extern_id, args, .. } = i else { continue };
+            for (_, handed) in syncs.iter().filter(|(id, _)| id == extern_id) {
+                if let Handed::Calls(at) = handed
+                    && let Some(given) = args.get(*at)
+                {
+                    called_back.extend(all().filter_map(|i| if let Instr::FnAddr { dst, fn_id } = i { (*dst == given.0).then_some(*fn_id) } else { None }));
+                }
+            }
+        }
+    }
     for f in &mut ir.functions {
         if f.name.starts_with(&module) && (f.name.contains("rails_") || copy_fns.contains(&f.id) || zero_fns.contains(&f.id)) {
             continue;
@@ -404,6 +432,7 @@ fn pass_with(ir: &mut IrProgram, threads: bool) {
                                         out.push(Instr::ConstInt { dst: through, val: THROUGH });
                                         (Some(through), releases, acquires)
                                     }
+                                    Handed::Calls(_) => continue,
                                     Handed::Each(count, first) => {
                                         if let (Some(each), Some((n, _)), Some((p, _))) = (each, args.get(count), args.get(first)) {
                                             after.push(call(each, vec![*n, *p]));
@@ -433,6 +462,15 @@ fn pass_with(ir: &mut IrProgram, threads: bool) {
                 out.extend(after);
             }
             b.instrs = out;
+        }
+        // Windows calls it for the thread that gave it, or in place of another that waits for it to end.
+        if let Some((_, release, acquire, _)) = races.filter(|_| called_back.contains(&f.id)) {
+            let through = new_reg(&mut f.vreg_types);
+            let tell = |fn_id| [Instr::ConstInt { dst: through, val: THROUGH }, Instr::Call { dst: None, fn_id, args: vec![(through, IrTy::I64)], ret_ty: None }];
+            f.blocks[0].instrs.splice(0..0, tell(*acquire));
+            for b in f.blocks.iter_mut().filter(|b| matches!(b.term, strata::ir::Terminator::Ret(_))) {
+                b.instrs.extend(tell(*release));
+            }
         }
     }
     if let (Some(leaks), Some(entry)) = (leaks, entry)

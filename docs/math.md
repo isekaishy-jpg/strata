@@ -2,7 +2,7 @@
 
 [Strata](../README.md) · [Language reference](../REFERENCE.md) · [Specification](../SPEC.md) · [Benchmarks](benchmarks.md)
 
-What Strata's numbers, vectors and matrices do, and every function there is for them, as built in Strata `v1.10.5`. The functions are in `std.math`, those for a number's bits in `std.bits`, and those over slices in `std.vmath`. Each function's own comment has its details; `strata doc` shows them.
+What Strata's numbers, vectors and matrices do, and every function there is for them, as built in Strata `v1.11.0`. The functions are in `std.math`, those for a number's bits in `std.bits`, and those over slices in `std.vmath`. Each function's own comment has its details; `strata doc` shows them.
 
 ~~~strata
 use std.fmt
@@ -246,6 +246,6 @@ There is one optimized build and no option that names a processor. Every program
 | AMD | Every Ryzen, since 2017, and the [Excavator](https://en.wikipedia.org/wiki/Excavator_(microarchitecture)) processors just before them |
 | Windows on Arm | Windows 11 24H2 with its [updates of late 2025](https://techcommunity.microsoft.com/blog/windowsosplatform/windows-on-arm-runs-more-apps-and-games-with-new-prism-update/4475631), which run such programs by translating them |
 
-**A program on a processor without them says so and stops** before `main`: it names what is missing on standard error, or in a message box for a `--gui` program, and exits with 216. A DLL does not load. Code built with `--obj` and linked by another linker cannot ask by itself, so its program calls `cpu.can_run()` first.
+**A program on a processor without them says so and stops** before `main`: it names what is missing on standard error, or in a message box for a `--gui` program, and exits with 216. A DLL does not load. Code built with `--obj` and linked by another linker cannot ask by itself, so its program calls `cpu.can_run()` first. A program that uses the steps of AES or the product with no carry in `std.cpu` asks for those two as well, and is stopped the same way where they are missing.
 
 The check picks no code. Nothing here chooses its instructions by the processor, which is part of why the bits are the same everywhere. A later version may need more of a processor; that would change a program's speed and where it runs, never its results.

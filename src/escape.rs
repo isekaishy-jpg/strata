@@ -10,7 +10,8 @@
 //! changes. A value that points into a local, or into memory a local owns, may not be
 //! returned, stored in a global or stored where a caller can see it through a parameter.
 //! Nor may the address of a local be kept in one of a block further out, which goes on when
-//! the inner block, or a loop's turn, has ended.
+//! the inner block, or a loop's turn, has ended. A value with no name whose address is taken
+//! (`&P { x: 1 }`, `[a, b][..]`, `make()[..]`) is a local of the block it is written in.
 //!
 //! What it does not follow: stores a callee makes through its parameters, memory reached
 //! through a fresh allocation, and calls through function values, which are taken to return
@@ -76,6 +77,9 @@ type Parts = Vec<(usize, usize, Set)>;
 fn together(parts: &Parts) -> Set {
     parts.iter().flat_map(|x| x.2.iter().copied()).collect()
 }
+
+/// The name of a local that stands for a value with none: nothing in a program is written so.
+const NAMELESS: &str = "value#";
 
 /// The byte range of a whole local.
 const WHOLE: usize = usize::MAX;
@@ -232,6 +236,8 @@ pub(crate) enum Seen<'t> {
     Expr(&'t TypedExpr),
     /// What an assignment writes to, before the expressions in it.
     Assigned(&'t TypedExpr),
+    /// An `assert` or a `panic`: the program may end here.
+    Stops,
 }
 
 /// Every expression in a block, inner ones included: each before the expressions inside it.
@@ -264,6 +270,7 @@ fn visit_stmt<'t>(s: &'t TypedStmt, f: &mut dyn FnMut(Seen<'t>)) {
         TypedStmt::Expr(e) | TypedStmt::Return(Some(e)) => visit_expr(e, f),
         // What it says when it fails reads values that nothing else in the block may (BUG 429).
         TypedStmt::Assert { cond, explain, .. } => {
+            f(Seen::Stops);
             visit_expr(cond, f);
             explain.iter().for_each(|s| visit_stmt(s, f));
         }
@@ -298,8 +305,11 @@ fn visit_stmt<'t>(s: &'t TypedStmt, f: &mut dyn FnMut(Seen<'t>)) {
         }
         TypedStmt::Defer(s) | TypedStmt::ErrDefer(s) => visit_stmt(s, f),
         TypedStmt::Block(b) => visit_block(b, f),
-        TypedStmt::Panic { msg: Some(e), .. } => visit_expr(e, f),
-        TypedStmt::Return(None) | TypedStmt::Break(_) | TypedStmt::Continue(_) | TypedStmt::Panic { msg: None, .. } => {}
+        TypedStmt::Panic { msg, .. } => {
+            f(Seen::Stops);
+            msg.iter().for_each(|e| visit_expr(e, f));
+        }
+        TypedStmt::Return(None) | TypedStmt::Break(_) | TypedStmt::Continue(_) => {}
     }
 }
 
@@ -397,6 +407,15 @@ enum Taken {
     Local(usize, usize),
 }
 
+/// Whether a part of a local is, or lies in, an item of an array: which item is not known.
+fn in_array(e: &TypedExpr) -> bool {
+    match &e.kind {
+        TypedExprKind::Field { base, .. } => in_array(base),
+        TypedExprKind::Index { .. } => true,
+        _ => false,
+    }
+}
+
 /// Whether a value of `ty` can hold an address.
 fn holds_pointer(ty: &Ty, types: &TypeTable) -> bool {
     match ty.base() {
@@ -424,6 +443,11 @@ struct FnAnalysis<'a> {
     /// that every pass gives a declaration the same local.
     decls: Vec<usize>,
     next_decl: usize,
+    /// The same of the values with no name whose address is taken, and how many blocks are open where the
+    /// statement being looked at stands, which is where they are.
+    nameless: Vec<usize>,
+    next_nameless: usize,
+    home: usize,
     /// The local last declared under each name, for a name read where no block in scope
     /// declares it, and the locals made for names nothing declared.
     names: HashMap<String, usize>,
@@ -472,6 +496,9 @@ impl<'a> FnAnalysis<'a> {
             scopes: vec![Vec::new()],
             decls: Vec::new(),
             next_decl: 0,
+            nameless: Vec::new(),
+            next_nameless: 0,
+            home: 1,
             names: HashMap::default(),
             local_names: Vec::new(),
             origins: Vec::new(),
@@ -522,6 +549,28 @@ impl<'a> FnAnalysis<'a> {
         n
     }
 
+    /// The address of a value with no name, which holds what may point into `held`.
+    fn address_of_nameless(&mut self, held: &Set) -> Set {
+        let k = self.next_nameless;
+        self.next_nameless += 1;
+        let n = match self.nameless.get(k) {
+            Some(&n) => n,
+            None => {
+                let n = self.new_local(NAMELESS);
+                self.depth[n] = self.home;
+                self.nameless.push(n);
+                n
+            }
+        };
+        self.add(n, held);
+        Set::from([Origin::Local(n)])
+    }
+
+    /// Whether local `n` stands for a value the program gave no name: nothing frees what it holds.
+    fn is_nameless(&self, n: usize) -> bool {
+        self.local_names[n] == NAMELESS || self.local_names[n].starts_with(crate::sema::LOOP_ITER)
+    }
+
     fn declare_only(&mut self, name: &str) -> usize {
         let k = self.next_decl;
         self.next_decl += 1;
@@ -557,6 +606,7 @@ impl<'a> FnAnalysis<'a> {
         loop {
             self.changed = false;
             self.next_decl = 0;
+            self.next_nameless = 0;
             self.scopes.truncate(1);
             self.visit_block(&self.f.body);
             if !self.changed {
@@ -626,6 +676,12 @@ impl<'a> FnAnalysis<'a> {
     }
 
     fn visit_stmt(&mut self, s: &TypedStmt) {
+        let outer = std::mem::replace(&mut self.home, self.scopes.len());
+        self.visit_stmt_inner(s);
+        self.home = outer;
+    }
+
+    fn visit_stmt_inner(&mut self, s: &TypedStmt) {
         match s {
             TypedStmt::Let { name, ty, init, .. } => {
                 // The value is read before the name is in scope: `let p = p` reads an outer `p`.
@@ -648,7 +704,7 @@ impl<'a> FnAnalysis<'a> {
             }
             TypedStmt::LetPattern { pattern, init, .. } => {
                 let v = self.matched(init, std::iter::once(&**pattern));
-                self.bind_taken(pattern, &v);
+                self.bind_taken(pattern, &v, self.scopes.len());
             }
             TypedStmt::Assign { target, value, .. } => {
                 if let TypedExprKind::Local(name) = &target.kind
@@ -657,7 +713,7 @@ impl<'a> FnAnalysis<'a> {
                     let n = self.local(name);
                     self.changed |= self.numbers.insert(n);
                 }
-                let v = self.eval(value);
+                let v = self.eval_parts(value);
                 self.store(target, &v);
             }
             TypedStmt::Expr(e) | TypedStmt::Assert { cond: e, .. } => {
@@ -672,6 +728,7 @@ impl<'a> FnAnalysis<'a> {
             }
             TypedStmt::Loop { kind, body, .. } => {
                 // The loop's own names are in scope for its body alone.
+                let level = self.scopes.len();
                 self.scopes.push(Vec::new());
                 match &**kind {
                     TypedLoopKind::While(c) => {
@@ -685,6 +742,8 @@ impl<'a> FnAnalysis<'a> {
                     TypedLoopKind::Each { index_var, var, view, iterable, elem_ty } => {
                         // Each element is read from the slice's memory, or pointed to in it.
                         let it = self.eval(iterable);
+                        // What the items lie in is there till the loop ends.
+                        self.outlived_at(&it, var, level);
                         let elems = if *view { it } else { self.deep(&it, elem_ty) };
                         if let Some(index) = index_var {
                             self.declare(index);
@@ -692,6 +751,9 @@ impl<'a> FnAnalysis<'a> {
                         let n = self.declare(var);
                         if !*view {
                             self.copies.insert(n);
+                        }
+                        if holds_pointer(elem_ty, &self.program.types) {
+                            self.outlived_at(&elems, var, level);
                         }
                         self.add(n, &elems);
                     }
@@ -702,9 +764,10 @@ impl<'a> FnAnalysis<'a> {
             }
             TypedStmt::Match { scrutinee, arms } => {
                 let v = self.matched(scrutinee, arms.iter().map(|a| &a.pattern));
+                let level = self.scopes.len();
                 for a in arms {
                     self.scopes.push(Vec::new());
-                    self.bind_taken(&a.pattern, &v);
+                    self.bind_taken(&a.pattern, &v, level);
                     if let Some(g) = &a.guard {
                         self.eval(g);
                     }
@@ -801,7 +864,8 @@ impl<'a> FnAnalysis<'a> {
         v
     }
 
-    fn bind_taken(&mut self, p: &TypedPattern, v: &Taken) {
+    /// The names of `p` hold what they are matched with, a value that is made with `level` blocks open.
+    fn bind_taken(&mut self, p: &TypedPattern, v: &Taken, level: usize) {
         let within = |fa: &Self, off: usize, len: usize| -> Set {
             match v {
                 Taken::Whole(v) => v.clone(),
@@ -812,15 +876,15 @@ impl<'a> FnAnalysis<'a> {
         if let (TypedPattern::Parts(parts), Taken::Fields(_) | Taken::Local(..)) = (p, v) {
             for part in parts {
                 let v = within(self, part.off, self.program.types.size_of(&part.ty));
-                self.bind_pattern(&part.pattern, &v);
+                self.bind_pattern(&part.pattern, &v, level);
             }
         } else {
             let v = within(self, 0, WHOLE);
-            self.bind_pattern(p, &v);
+            self.bind_pattern(p, &v, level);
         }
     }
 
-    fn bind_pattern(&mut self, p: &TypedPattern, v: &Set) {
+    fn bind_pattern(&mut self, p: &TypedPattern, v: &Set, level: usize) {
         p.each(&mut |p| {
             if let TypedPattern::Held(h) = p {
                 let n = self.declare(&h.name);
@@ -832,6 +896,9 @@ impl<'a> FnAnalysis<'a> {
             }
         });
         for b in p.bindings() {
+            if b.view || holds_pointer(&b.ty, &self.program.types) {
+                self.outlived_at(v, &b.name, level);
+            }
             let n = self.declare(&b.name);
             self.add(n, v);
         }
@@ -844,6 +911,14 @@ impl<'a> FnAnalysis<'a> {
         }
         let Some(o) = v.iter().find(|o| matches!(o, Origin::Local(_) | Origin::Owned(_))) else { return };
         let msg = match (*o, how) {
+            (Origin::Local(n) | Origin::Owned(n), how) if self.local_names[n] == NAMELESS => {
+                let what = match how {
+                    Leaving::Return => "return a pointer or view",
+                    Leaving::Global => "store a pointer or view in a global",
+                    Leaving::Caller => "store a pointer or view where the caller can reach it",
+                };
+                format!("cannot {what} into a value made here, which ends with the function; give the value itself, or memory from an allocator")
+            }
             // It has no name to tell.
             (Origin::Local(n) | Origin::Owned(n), how) if self.local_names[n].starts_with(crate::sema::LOOP_ITER) => {
                 let what = match how {
@@ -906,8 +981,8 @@ impl<'a> FnAnalysis<'a> {
         if matches!(held, Ty::Struct(_) | Ty::Array { .. } | Ty::Union(_) | Ty::ErrorUnion { .. }) {
             return v;
         }
-        // What gives a loop its items has no name, so nothing frees what it holds: that goes on.
-        if self.local_names[n].starts_with(crate::sema::LOOP_ITER) {
+        // What has no name nothing frees: what it holds goes on.
+        if self.is_nameless(n) {
             return v;
         }
         v.iter().map(|o| if *o == Origin::Fresh { Origin::Owned(n) } else { *o }).collect()
@@ -946,23 +1021,37 @@ impl<'a> FnAnalysis<'a> {
             }
             K::Deref(p) => self.eval(p),
             K::OptValue(x) => self.address(x),
-            K::Global(_) => Set::new(),
-            _ => self.eval(e),
+            K::Global(_) | K::ExternRef(_) => Set::new(),
+            K::Cast { expr, .. } => self.address(expr),
+            // Not a place: what is pointed at is a copy in the function's own memory.
+            _ => {
+                let held = self.eval(e);
+                self.address_of_nameless(&held)
+            }
         }
     }
 
     /// `v` is put in local `n`, or in what is reached through it: an error if it points into a local of a block
     /// that ends before `n` does, or into memory such a block frees as it ends.
     fn outlived(&mut self, v: &Set, n: usize) {
-        if self.error.is_some() || self.giving.contains(&n) {
+        if !self.giving.contains(&n) {
+            self.outlived_at(v, &self.local_names[n].clone(), self.depth[n]);
+        }
+    }
+
+    /// The same of a local `into` that goes on where `level` blocks are open.
+    fn outlived_at(&mut self, v: &Set, into: &str, level: usize) {
+        if self.error.is_some() {
             return;
         }
-        let ends = |m: usize| self.depth[m] > self.depth[n];
+        let ends = |m: usize| self.depth[m] > level;
         let msg = v.iter().find_map(|o| {
-            let into = &self.local_names[n];
             match *o {
                 Origin::Local(m) if ends(m) && self.local_names[m].starts_with(crate::sema::LOOP_ITER) => {
                     Some(format!("cannot keep in `{into}` a pointer into the value made in the loop's line, which ends with the loop, and `{into}` goes on; take a copy of the item"))
+                }
+                Origin::Local(m) if ends(m) && self.local_names[m] == NAMELESS => {
+                    Some(format!("cannot keep in `{into}` a pointer or view into a value made in a block that ends before `{into}` does; keep the value itself, or make it, with a name, where `{into}` is"))
                 }
                 Origin::Local(m) if ends(m) && self.copies.contains(&m) => {
                     let m = &self.local_names[m];
@@ -1012,14 +1101,21 @@ impl<'a> FnAnalysis<'a> {
         }
     }
 
-    /// A store of a value with origins `v` into lvalue `target`.
-    fn store(&mut self, target: &TypedExpr, v: &Set) {
+    /// A store of a value that may point into `parts` into lvalue `target`.
+    fn store(&mut self, target: &TypedExpr, parts: &Parts) {
         let holds = holds_pointer(&target.ty, &self.program.types);
+        let v = &together(parts);
         if let Some((n, off, len)) = self.path(target) {
             if holds {
                 self.outlived(v, n);
             }
-            self.add_range(n, off, len, v);
+            if holds && !in_array(target) {
+                for (at, l, v) in parts {
+                    self.add_range(n, off + at, (*l).min(len.saturating_sub(*at)), v);
+                }
+            } else {
+                self.add_range(n, off, len, v);
+            }
             return;
         }
         if self.is_global_lvalue(target) {
@@ -1145,14 +1241,7 @@ impl<'a> FnAnalysis<'a> {
             K::Try(x) => return self.eval_try(x),
             // The value of a `?T` is at its start.
             K::OptWrap(x) | K::OptValue(x) => return self.eval_parts(x),
-            K::IfExpr { cond, then_expr, else_expr } => {
-                self.eval(cond);
-                let mut parts = self.eval_parts(then_expr);
-                for (off, len, s) in self.eval_parts(else_expr) {
-                    put(&mut parts, off, len, &s);
-                }
-                return parts;
-            }
+            K::IfExpr { .. } | K::MatchExpr { .. } | K::Catch { .. } | K::Block { .. } => return self.one_of(e),
             // A field of what a call gave.
             K::Field { base, offset, is_ptr_auto_deref: false } if self.path(e).is_none() => {
                 let end = offset.saturating_add(self.program.types.size_of(&e.ty));
@@ -1162,6 +1251,56 @@ impl<'a> FnAnalysis<'a> {
             _ => {}
         }
         vec![(0, WHOLE, self.eval(e))]
+    }
+
+    /// What a value may point into that is that of one of several others, or of a block.
+    fn one_of(&mut self, e: &TypedExpr) -> Parts {
+        let mut out = Parts::new();
+        let mut or = |parts: Parts| parts.iter().for_each(|(off, len, s)| _ = put(&mut out, *off, *len, s));
+        match &e.kind {
+            TypedExprKind::IfExpr { cond, then_expr, else_expr } => {
+                self.eval(cond);
+                or(self.eval_parts(then_expr));
+                or(self.eval_parts(else_expr));
+            }
+            TypedExprKind::MatchExpr { scrutinee, arms } => {
+                let v = self.matched(scrutinee, arms.iter().map(|a| &a.pattern));
+                let level = self.scopes.len();
+                for a in arms {
+                    self.scopes.push(Vec::new());
+                    self.bind_taken(&a.pattern, &v, level);
+                    if let Some(g) = &a.guard {
+                        self.eval(g);
+                    }
+                    or(self.eval_parts(&a.body));
+                    self.scopes.pop();
+                }
+            }
+            TypedExprKind::Catch { expr, err_binding, handler } => {
+                let (value, error) = self.eval_result(expr);
+                or(value);
+                let level = self.scopes.len();
+                self.scopes.push(Vec::new());
+                if let Some((name, _)) = err_binding.as_deref() {
+                    self.outlived_at(&error, name, level);
+                    let n = self.declare(name);
+                    self.add(n, &error);
+                }
+                or(self.block_value(handler));
+                self.scopes.pop();
+            }
+            // The value reads the names the statements before it declared.
+            TypedExprKind::Block { body, value } => {
+                let at = self.at;
+                self.scopes.push(Vec::new());
+                self.visit_stmts(body);
+                or(self.eval_parts(value));
+                self.scopes.pop();
+                self.at = at;
+            }
+            _ => unreachable!("one of several values, or a block"),
+        }
+        out
     }
 
     /// The error goes to the caller.
@@ -1348,59 +1487,20 @@ impl<'a> FnAnalysis<'a> {
                 out
             }
             K::ArrayRepeat { val, .. } => self.eval(val),
-            K::Catch { expr, err_binding, handler } => {
-                let (value, error) = self.eval_result(expr);
-                let mut out = together(&value);
-                self.scopes.push(Vec::new());
-                if let Some((name, _)) = err_binding.as_deref() {
-                    let n = self.declare(name);
-                    self.add(n, &error);
-                }
-                out.extend(self.block_value(handler));
-                self.scopes.pop();
-                out
-            }
-            K::IfExpr { cond, then_expr, else_expr } => {
-                self.eval(cond);
-                let mut out = self.eval(then_expr);
-                out.extend(self.eval(else_expr));
-                out
-            }
-            K::MatchExpr { scrutinee, arms } => {
-                let v = self.matched(scrutinee, arms.iter().map(|a| &a.pattern));
-                let mut out = Set::new();
-                for a in arms {
-                    self.scopes.push(Vec::new());
-                    self.bind_taken(&a.pattern, &v);
-                    if let Some(g) = &a.guard {
-                        self.eval(g);
-                    }
-                    out.extend(self.eval(&a.body));
-                    self.scopes.pop();
-                }
-                out
-            }
+            K::IfExpr { .. } | K::MatchExpr { .. } | K::Catch { .. } | K::Block { .. } => together(&self.one_of(e)),
             K::Bits { x, n, .. } => {
                 self.eval(x);
                 self.eval(n);
                 Set::new()
-            }
-            // The value reads the names the statements before it declared.
-            K::Block { body, value } => {
-                self.scopes.push(Vec::new());
-                self.visit_stmts(body);
-                let v = self.eval(value);
-                self.scopes.pop();
-                v
             }
         }
     }
 
     /// Visit a block and give what its last expression statement may point into (a `catch`
     /// handler's value).
-    fn block_value(&mut self, b: &TypedBlock) -> Set {
+    fn block_value(&mut self, b: &TypedBlock) -> Parts {
         let saved = self.at;
-        let mut out = Set::new();
+        let mut out = Parts::new();
         self.scopes.push(Vec::new());
         for (i, s) in b.stmts.iter().enumerate() {
             if let Some(p) = b.positions.get(i) {
@@ -1409,7 +1509,7 @@ impl<'a> FnAnalysis<'a> {
             if i + 1 == b.stmts.len()
                 && let TypedStmt::Expr(e) = s
             {
-                out = self.eval(e);
+                out = self.eval_parts(e);
                 continue;
             }
             self.visit_stmt(s);

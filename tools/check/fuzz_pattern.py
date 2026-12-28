@@ -21,6 +21,9 @@ NUMBERS = [0, 1, 3, 5, 90, 200]
 # letter no pattern has.
 TEXTS = [''.join(s) for n in range(5) for s in itertools.product('ab', repeat=n)] \
     + ['c'] + [x for s in itertools.product('ab', repeat=2) for x in (s[0] + 'c', 'c' + s[0], 'c' + ''.join(s), ''.join(s) + 'c', s[0] + 'c' + s[1])]
+# The most items of a slice a pattern names, by what they are. A slice is as long as two such patterns, one from
+# the front and one from the back, and no longer: from there on they look at different items (BUG 899).
+MOST = {'bool': 3, 'int': 2, 'text': 1}
 CONSTANTS = {'Five': 5, 'One': 1}
 LOWER = {'five_too': 5}
 
@@ -102,7 +105,7 @@ def domain(t):
     if kind == 'array':
         return list(itertools.product(domain(t[2]), repeat=t[3]))
     if kind == 'slice':
-        return [vs for n in range(4 if t[2][0] != 'text' else 3) for vs in itertools.product(domain(t[2]), repeat=n)]
+        return [vs for n in range(2 * MOST[t[2][0]] + 1) for vs in itertools.product(domain(t[2]), repeat=n)]
     return list(itertools.product(*map(domain, t[2])))
 
 
@@ -128,7 +131,7 @@ def size(t):
     if kind == 'array':
         return size(t[2]) ** t[3]
     if kind == 'slice':
-        return sum(size(t[2]) ** k for k in range(4 if t[2][0] != 'text' else 3))
+        return sum(size(t[2]) ** k for k in range(2 * MOST[t[2][0]] + 1))
     n = 1
     for x in t[2]:
         n *= size(x)
@@ -225,7 +228,7 @@ class Patterns:
     def items(self, t, inner, names):
         r = self.r
         array = t[0] == 'array'
-        most = t[3] if array else (2 if t[2][0] != 'text' else 1)
+        most = t[3] if array else MOST[t[2][0]]
         n = most if array and r.random() < 0.7 else r.randint(0, most)
         rest = n < most if array else r.random() < 0.5
         items = [inner(t[2]) for _ in range(n)]

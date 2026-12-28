@@ -1,0 +1,348 @@
+//! Whether a function's time tells anything of a secret, asked of the machine code itself. For tests.
+//!
+//!     test use kit.crypto.steady
+//!     fn exchange(k: *[32]u8) { ... }
+//!     test "the exchange tells nothing of the key" { assert(steady.same(exchange, keys[..])) }
+//!
+//! The function is run an instruction at a time, once for each secret. Its time may tell something if, for one secret and another,
+//! it runs other instructions (a branch, a loop that ends early) or reads or writes memory elsewhere (a table, which the cache
+//! gives away). Either is found wherever it is, in what the optimizer made of the source too.
+//!
+//! What it does not see: how long one instruction takes. Of those Strata writes only the divisions of whole numbers and of floats
+//! take longer for some numbers than for others; `Seen.divisions` counts those of whole numbers, and says nothing of what they divide. It
+//! proves nothing about secrets that were not tried: give it all zeros, all ones and some that are mixed.
+//!
+//! An instruction takes some 3 us so, and all together may be 4,000,000. One function at a time in a program, on one thread; what other
+//! threads do is not looked at.
+
+use std.atomic
+use std.fmt
+use std.mem
+
+extern "kernel32.dll" {
+    fn AddVectoredExceptionHandler(first: u32, h: extern fn(*Told) -> i32) -> ?*u8
+    fn RemoveVectoredExceptionHandler(h: ?*u8) -> u32
+    fn RaiseException(code: u32, flags: u32, n: u32, args: ?^u64)
+}
+
+type Told = {
+    record: *Record,
+    context: ^u8,
+}
+
+type Record = {
+    code: u32,
+    flags: u32,
+}
+
+let OURS: u32 = 0xE057_EAD1
+
+let ONE_STEP: u32 = 0x8000_0004
+
+/// What the processor stops for after every instruction, in its flags.
+let TRAP: u32 = 0x100
+
+// Of Windows' CONTEXT: the flags, rax and what follows in the processor's order, rip.
+let FLAGS: i64 = 0x44
+
+let RAX: i64 = 0x78
+
+let RIP: i64 = 0xF8
+
+let MOST: i64 = 4_000_000
+
+/// An instruction and what it reads or writes in memory, 0 for nothing.
+type Step = {
+    at: u64,
+    place: u64,
+}
+
+var on = false
+
+/// The first secret's steps, which the others' are held against.
+var first: []Step = []
+
+var first_len: i64 = 0
+
+var held = false
+
+var steps: i64 = 0
+
+var divisions: i64 = 0
+
+var way = true
+
+var places = true
+
+var parted: u64 = 0
+
+/// The function's address. Read from here, so that the function itself is run: one the compiler knows it puts into a copy of `watch`.
+var entry: u64 = 0
+
+/// The memory the instruction at `ip` reads or writes, or 0 if none, or if it is always the same (told from `rip`).
+fn place(ip: ^u8, c: ^u8) -> u64 {
+    let regs = ^c[RAX] as ^u64
+    var i = 0
+    var rex: u8 = 0
+    loop ip[i] == 0x66 || ip[i] == 0xF2 || ip[i] == 0xF3 || ip[i] == 0xF0 || ip[i] == 0x65 {
+        i += 1
+    }
+    if (ip[i] & 0xF0) == 0x40 {
+        rex = ip[i]
+        i += 1
+    }
+    // Which table the operation is in, and the high bits of the index and the base.
+    var table: u8 = 0
+    var x = (rex >> 1) & 1
+    var b = rex & 1
+    if ip[i] == 0xC5 {
+        table = 1
+        i += 2
+    } else if ip[i] == 0xC4 {
+        table = ip[i + 1] & 31
+        x = ((ip[i + 1] >> 6) & 1) ^ 1
+        b = ((ip[i + 1] >> 5) & 1) ^ 1
+        i += 3
+    } else if ip[i] == 0x0F {
+        i += 1
+        table = 1
+        if ip[i] == 0x38 {
+            table = 2
+            i += 1
+        } else if ip[i] == 0x3A {
+            table = 3
+            i += 1
+        }
+    }
+    let op = ip[i]
+    i += 1
+    // Those that name no memory by a byte of their own.
+    if table == 0 {
+        // movs, cmps, stos, lods and scas go by rsi and rdi.
+        if op >= 0xA4 && op <= 0xAF && op != 0xA8 && op != 0xA9 {
+            return regs[6] ^ (regs[7] << 1)
+        }
+        let none = if op < 0x40 { (op & 7) > 3 } else { op < 0x63 || op >= 0x64 && op < 0x69 || op == 0x6A || op >= 0x6C && op < 0x80 || op == 0x8D || op >= 0x90 && op < 0xC0 || op == 0xC2 || op == 0xC3 || op >= 0xC8 && op < 0xD0 || op >= 0xD4 && op < 0xD8 || op >= 0xE0 && op < 0xF6 || op >= 0xF8 && op < 0xFE }
+        if none {
+            return 0
+        }
+    }
+    if table == 1 && (op >= 0x80 && op < 0x90 || op == 0x1F || op == 0x05 || op == 0xA2 || op == 0x31 || op == 0x77 || op >= 0xC8 && op < 0xD0) {
+        return 0
+    }
+    let m = ip[i]
+    if table == 0 && op >= 0xF6 && op <= 0xF7 && ((m >> 3) & 7) >= 6 {
+        divisions += 1
+    }
+    let mode = m >> 6
+    if mode == 3 {
+        return 0
+    }
+    var rm = (m & 7) as i64
+    var based = true
+    var at: u64 = 0
+    i += 1
+    if rm == 4 {
+        let s = ip[i]
+        i += 1
+        rm = (s & 7) as i64
+        let index = ((s >> 3) & 7) as i64 + 8 * x as i64
+        if index != 4 {
+            at = regs[index] << (s >> 6) as u64
+        }
+        if rm == 5 && mode == 0 {
+            based = false
+        }
+    } else if rm == 5 && mode == 0 {
+        return 0
+    }
+    if based {
+        at = at +% regs[rm + 8 * b as i64]
+    }
+    if mode == 1 {
+        at = at +% (ip[i] as i8) as i64 as u64
+    }
+    if mode == 2 || !based {
+        at = at +% (^ip[i] as *i32).* as i64 as u64
+    }
+    return at
+}
+
+/// Windows calls this before each instruction while `on`.
+extern fn step(t: *Told) -> i32 {
+    let code = t.record.code
+    if code != OURS && code != ONE_STEP {
+        return 0
+    }
+    // The last step comes when `on` is false already.
+    if !on {
+        return -1
+    }
+    let c = t.context
+    let flags = ^c[FLAGS] as *u32
+    flags.* = flags.* | TRAP
+    if code == OURS {
+        return -1
+    }
+    let ip = (^c[RIP] as *u64).*
+    let now = Step { at: ip, place: place(ip as ^u8, c) }
+    if steps < MOST {
+        if !held {
+            first[steps] = now
+        } else if way {
+            let was = first[steps]
+            if steps >= first_len || was.at != now.at {
+                way = false
+                if parted == 0 {
+                    parted = ip
+                }
+            } else if was.place != now.place {
+                places = false
+                if parted == 0 {
+                    parted = ip
+                }
+            }
+        }
+    }
+    steps += 1
+    return -1
+}
+
+/// What `watch` saw. `steps` and `divisions` are of the last secret; `way` is whether every secret ran the same instructions, `places`
+/// whether each read and wrote the same memory for all. Where the first difference was, `at` is how many bytes past the start of `f` that
+/// instruction lies in what `strata disasm` lists; `null` if there was none.
+up type Seen = {
+    steps: i64,
+    way: bool,
+    places: bool,
+    divisions: i64,
+    at: ?i64,
+}
+
+/// Runs `f` for each of `secrets`, which lies at the same place each time. `f` runs once before, so that what happens only once
+/// is not counted.
+up fn watch[T](f: fn(*T) -> void, secrets: []T) -> Seen {
+    assert(secrets.len > 1, "steady: two secrets at least")
+    let room = mem.alloc_pages((MOST * sizeof(Step)) as u64)
+    defer mem.free_pages(room)
+    first = (room as ^Step)[0..MOST]
+    let handler = AddVectoredExceptionHandler(1, step)
+    defer {
+        let _ = RemoveVectoredExceptionHandler(handler)
+    }
+    held = false
+    way = true
+    places = true
+    parted = 0
+    atomic.store(&entry, f as u64, atomic.Order.Relaxed)
+    let itself = atomic.load(&entry, atomic.Order.Relaxed) as fn(*T) -> void
+    var k = secrets[0]
+    itself(&k)
+    loop s in secrets {
+        k = s
+        steps = 0
+        divisions = 0
+        on = true
+        RaiseException(OURS, 0, 0, null)
+        itself(&k)
+        on = false
+        RaiseException(OURS, 0, 0, null)
+        assert(steps <= MOST, "steady: more than 4,000,000 instructions")
+        if !held {
+            first_len = steps
+        } else if steps != first_len {
+            way = false
+        }
+        held = true
+    }
+    return Seen {
+        steps,
+        way,
+        places,
+        divisions,
+        at: if parted == 0 { null } else { (parted -% entry) as i64 },
+    }
+}
+
+/// Whether `f` runs the same instructions and touches the same memory for each of `secrets`.
+up fn same[T](f: fn(*T) -> void, secrets: []T) -> bool {
+    let s = watch(f, secrets)
+    return s.way && s.places
+}
+
+/// Zeros, ones, and two that are mixed: a start for secrets that are bytes.
+up fn some[N: i64]() -> [4][N]u8 {
+    var r: [4][N]u8 = [[0; N], [255; N], [0; N], [0; N]]
+    loop i in 0..N {
+        r[2][i] = (i * 73 + 5) as u8
+        r[3][i] = (i * i * 29 + 131) as u8
+    }
+    return r
+}
+
+// =================================================================================
+// Tests
+// =================================================================================
+
+test use std.bytes
+test use std.sha2
+
+test var TABLE: [256]u8 = [3; 256]
+
+test var kept: u8 = 0
+
+test fn stops_early(k: *[32]u8) {
+    loop i in 0..32 {
+        if k[i] != 7 {
+            kept = i as u8
+            return
+        }
+    }
+}
+
+test fn by_table(k: *[32]u8) {
+    kept = TABLE[k[3]]
+}
+
+test fn by_branch(k: *[32]u8) {
+    if (k[0] & 1) == 1 {
+        kept = kept *% 3 +% k[1]
+    }
+}
+
+test fn divided(k: *[32]u8) {
+    kept = (1000 / (k[0] as i64 + 1)) as u8
+}
+
+test fn compared(k: *[32]u8) {
+    let z: [32]u8 = [9; 32]
+    kept = if bytes.eq_constant_time(k[..], z[..]) { 1 } else { 0 }
+}
+
+test fn hashed(k: *[32]u8) {
+    kept = sha2.sha256(k[..])[0]
+}
+
+test "what tells is found" {
+    let keys = some[32]()
+    var sevens = keys
+    sevens[1] = [7; 32]
+    let early = watch(stops_early, sevens[..])
+    assert(!early.way && early.at != null)
+    let table = watch(by_table, keys[..])
+    assert(table.way && !table.places)
+    // Inside of the function itself, which is short.
+    let at = table.at
+    assert(at != null && at > 0 && at < 200)
+    assert(!same(by_branch, keys[..]))
+    assert(watch(divided, keys[..]).divisions == 1)
+}
+
+test "what tells nothing is not" {
+    let keys = some[32]()
+    assert(same(compared, keys[..]))
+    let s = watch(hashed, keys[..])
+    assert(s.way && s.places && s.at == null && s.steps > 1000)
+    // Again, after one that differed.
+    assert(!same(by_table, keys[..]) && same(compared, keys[..]))
+}

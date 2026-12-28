@@ -2,6 +2,7 @@
 //! brings it in and by the module of its receiver's type, so that of two of one name the right one is shown.
 
 use super::*;
+use crate::ast::TypeExprKind;
 use crate::lexer::{Token, TokenKind as K};
 use crate::names::Name;
 use std::cell::{OnceCell, RefCell};
@@ -41,12 +42,194 @@ pub(super) fn uses(tokens: &[Token]) -> Vec<Use> {
     out
 }
 
+/// The bracket that opens the one closed at `k`, or, from anywhere else, the one `k` is in.
+pub(super) fn opened(tokens: &[Token], k: usize) -> Option<usize> {
+    let mut nest = usize::from(!matches!(tokens[k].kind, K::RParen | K::RBracket | K::RBrace));
+    for at in (0..k + usize::from(nest == 0)).rev() {
+        match tokens[at].kind {
+            K::RParen | K::RBracket | K::RBrace => nest += 1,
+            K::LParen | K::LBracket | K::LBrace => {
+                nest -= 1;
+                if nest == 0 {
+                    return Some(at);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Where the value that ends with token `k` begins: `a` in `a.b[i](x).c`.
+pub(super) fn value_start(tokens: &[Token], mut k: usize) -> usize {
+    let ends = |k: usize| matches!(tokens[k].kind, K::RParen | K::RBracket | K::DotStar) || crate::names::word(&tokens[k]).is_some();
+    loop {
+        if matches!(tokens[k].kind, K::RParen | K::RBracket | K::RBrace) {
+            let Some(open) = opened(tokens, k) else { return k };
+            // What is called or indexed, or the type of a record made.
+            if open == 0 || !ends(open - 1) {
+                return open;
+            }
+            k = open - 1;
+        } else if matches!(tokens[k].kind, K::DotStar) && k > 0 {
+            k -= 1;
+        } else if k >= 2 && matches!(tokens[k - 1].kind, K::Dot) {
+            k -= 2;
+        } else {
+            return k;
+        }
+    }
+}
+
+/// The type of the record that token `index` is a field's name of, in a record made or taken apart, or in the
+/// type itself: its first token and its last, and the bracket the fields are in.
+pub(super) fn record_of(tokens: &[Token], index: usize) -> Option<(usize, usize, usize)> {
+    let open = opened(tokens, index).filter(|&at| at > 0 && matches!(tokens[at].kind, K::LBrace))?;
+    let is_eq = matches!(tokens[open - 1].kind, K::Eq);
+    let mut last = open.checked_sub(1 + usize::from(is_eq))?;
+    if matches!(tokens[last].kind, K::RBracket) {
+        last = opened(tokens, last)?.checked_sub(1)?;
+    }
+    crate::names::word(&tokens[last])?;
+    let first = value_start(tokens, last);
+    (!is_eq || first > 0 && matches!(tokens[first - 1].kind, K::Type)).then_some((first, last, open))
+}
+
+/// The bracket that closes the one opened at `k`.
+pub(super) fn closed(tokens: &[Token], k: usize) -> Option<usize> {
+    let mut nest = 0;
+    (k..tokens.len()).find(|&at| {
+        nest += i32::from(matches!(tokens[at].kind, K::LParen | K::LBracket | K::LBrace)) - i32::from(matches!(tokens[at].kind, K::RParen | K::RBracket | K::RBrace));
+        nest == 0
+    })
+}
+
+/// The value that is matched where token `index` begins an arm's pattern, or one of its `|`: its first token and its last.
+pub(super) fn matched_at(tokens: &[Token], index: usize) -> Option<(usize, usize)> {
+    let follows = tokens.get(index + 1).is_some_and(|t| matches!(t.kind, K::FatArrow | K::Pipe | K::LParen | K::If));
+    if !follows || index == 0 || matches!(tokens[index - 1].kind, K::FatArrow | K::Dot) {
+        return None;
+    }
+    matched_in(tokens, opened(tokens, index)?)
+}
+
+/// The same, where a pattern may be written before token `index`, whatever comes after.
+pub(super) fn matched_before(tokens: &[Token], index: usize) -> Option<(usize, usize)> {
+    let before = (0..index).rev().find(|&k| !matches!(tokens[k].kind, K::Newline))?;
+    match tokens[before].kind {
+        K::LBrace | K::Comma => {}
+        // Of a pattern, and not of what an arm gives, on its line or the next.
+        K::Pipe => {
+            let ends = tokens[..before].iter().rposition(|t| matches!(t.kind, K::LBrace | K::Comma | K::Newline | K::FatArrow))?;
+            let ends = tokens[..=ends].iter().rposition(|t| !matches!(t.kind, K::Newline))?;
+            if matches!(tokens[ends].kind, K::FatArrow) {
+                return None;
+            }
+        }
+        K::FatArrow => return None,
+        _ if before + 1 < index => {}
+        _ => return None,
+    }
+    matched_in(tokens, opened(tokens, index.min(tokens.len() - 1))?)
+}
+
+/// The value whose arms are in the braces opened at `open`.
+fn matched_in(tokens: &[Token], open: usize) -> Option<(usize, usize)> {
+    if !matches!(tokens[open].kind, K::LBrace) {
+        return None;
+    }
+    let mut k = open;
+    while k > 0 {
+        k -= 1;
+        match tokens[k].kind {
+            K::Match => return (k + 1 < open).then_some((k + 1, open - 1)),
+            K::RParen | K::RBracket | K::RBrace => k = opened(tokens, k)?,
+            K::LParen | K::LBracket | K::LBrace | K::Newline | K::FatArrow => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The type parameter called `name` of the function or the type that token `index` is in, by the token that declares it.
+pub(super) fn type_parameter(tokens: &[Token], index: usize, name: &str) -> Option<usize> {
+    let mut nest = 0;
+    let mut item = None;
+    for (k, t) in tokens[..index].iter().enumerate() {
+        match t.kind {
+            K::LParen | K::LBracket | K::LBrace => nest += 1,
+            K::RParen | K::RBracket | K::RBrace => nest -= 1,
+            K::Fn | K::Type if nest == 0 => item = Some(k),
+            K::Use | K::Let | K::Var | K::Extern if nest == 0 => item = None,
+            _ if nest == 0 && crate::names::word(t).is_some_and(|(n, _)| matches!(n, "test" | "bench")) => item = None,
+            _ => {}
+        }
+    }
+    let mut k = item? + 1;
+    while crate::names::word(tokens.get(k)?).is_some() && matches!(tokens.get(k + 1)?.kind, K::Dot) {
+        k += 2;
+    }
+    k += 1;
+    if !matches!(tokens.get(k)?.kind, K::LBracket) {
+        return None;
+    }
+    let mut nest = 0;
+    for at in k..tokens.len() {
+        match tokens[at].kind {
+            K::LParen | K::LBracket => nest += 1,
+            K::RParen | K::RBracket => {
+                nest -= 1;
+                if nest == 0 {
+                    return None;
+                }
+            }
+            _ if nest == 1 && matches!(tokens[at - 1].kind, K::LBracket | K::Comma) && crate::names::word(&tokens[at]).is_some_and(|(n, _)| n == name) => return Some(at),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// What is written from token `at` to the end of its place in a list: `n: i64` in `(m: i64, n: i64)`.
+pub(super) fn entry<'s>(src: &'s str, tokens: &[Token], at: usize) -> Option<&'s str> {
+    let mut nest = 0;
+    let mut end = at;
+    for t in &tokens[at..] {
+        match t.kind {
+            K::LParen | K::LBracket | K::LBrace => nest += 1,
+            K::Comma if nest == 0 => break,
+            K::RParen | K::RBracket | K::RBrace if nest == 0 => break,
+            K::RParen | K::RBracket | K::RBrace => nest -= 1,
+            _ => {}
+        }
+        end = t.span.end();
+    }
+    src.get(tokens[at].span.start()..end)
+}
+
 /// A function's header: its name, how it reads, and each parameter as it is written there.
 pub(super) struct Header {
     pub name: String,
     pub up: bool,
+    /// One an interface asks for: it is called of a value, and not of the interface.
+    pub asked: bool,
     pub label: String,
     pub params: Vec<String>,
+}
+
+/// The header of the function `item` is, or of each its interface asks for.
+fn headers_of(item: &crate::ast::Item) -> Vec<Header> {
+    let up = matches!(item.vis, crate::ast::Visibility::Up);
+    match &item.kind {
+        ItemKind::TypeDef { name: ty, body: TypeDefBody::Interface(asked), .. } => asked
+            .iter()
+            .map(|m| {
+                let own = m.params.iter().map(|p| format!("{}: {}", p.name, format_type_expr(&p.ty)));
+                Header { name: format!("{ty}.{}", m.name), up, asked: true, label: asked_signature(ty, m), params: std::iter::once(format!("self: {ty}")).chain(own).collect() }
+            })
+            .collect(),
+        _ => header(item).into_iter().collect(),
+    }
 }
 
 fn header(item: &crate::ast::Item) -> Option<Header> {
@@ -60,7 +243,7 @@ fn header(item: &crate::ast::Item) -> Option<Header> {
     if variadic {
         params.push("...".to_string());
     }
-    Some(Header { name, up: matches!(item.vis, crate::ast::Visibility::Up), label, params })
+    Some(Header { name, up: matches!(item.vis, crate::ast::Visibility::Up), asked: false, label, params })
 }
 
 /// The headers of the functions in `src`. In a text that does not parse, as one being typed does not, each is
@@ -68,7 +251,7 @@ fn header(item: &crate::ast::Item) -> Option<Header> {
 fn headers(uri: &str, src: &str) -> Vec<Header> {
     let parse = |text: &str| Lexer::new(text, 0, uri).tokenize().ok().and_then(|tokens| Parser::new(tokens, uri).parse_module().ok());
     if let Some(ast) = parse(src) {
-        return ast.items.iter().filter_map(header).collect();
+        return ast.items.iter().flat_map(headers_of).collect();
     }
     let mut out = Vec::new();
     let mut start = 0;
@@ -76,6 +259,12 @@ fn headers(uri: &str, src: &str) -> Vec<Header> {
         let from = start + (line.len() - line.trim_start().len());
         start += line.len();
         let text = &src[from..];
+        // An interface, to the end of its braces: no other stand in it.
+        if ["type ", "up type "].iter().any(|lead| text.starts_with(lead)) && line.contains("interface {") {
+            let whole = text.split_inclusive('}').next().unwrap_or(text);
+            out.extend(parse(&format!("{whole}\n")).iter().flat_map(|ast| &ast.items).flat_map(headers_of));
+            continue;
+        }
         if !["fn ", "up fn ", "extern ", "up extern "].iter().any(|lead| text.starts_with(lead)) {
             continue;
         }
@@ -108,15 +297,23 @@ pub(super) enum At {
     Item(Rc<Module>, String),
 }
 
+/// A type the program names: the module that declares it, its name there, and its fields with their types.
+type Record = (Rc<Module>, String, Vec<(String, String)>);
+
+/// An import, by the file it is in and the words of its path.
+type Import = (String, Vec<String>);
+
 pub(super) struct Lookup<'d> {
     pub here: Rc<Module>,
     docs: &'d HashMap<String, String>,
     facts: Option<&'d crate::lint::Facts>,
     names: Vec<Option<Name>>,
     read: RefCell<HashMap<String, Rc<Module>>>,
-    named: RefCell<HashMap<(String, Vec<String>), Option<Rc<Module>>>>,
+    named: RefCell<HashMap<Import, Option<Rc<Module>>>>,
     /// What `module_in` found: which file a path is, Windows is asked, and that takes its time.
     files: RefCell<HashMap<std::path::PathBuf, Option<Rc<Module>>>>,
+    /// What `body` read, by the module.
+    types: RefCell<HashMap<String, HashMap<String, Rc<TypeDefBody>>>>,
     /// What `named_in` found, by the module, the name and `lifted`: a file asks for the same few many times.
     leads: RefCell<HashMap<(String, String, bool), Option<At>>>,
     /// Where the facts are of the text as it was before an edit: that text's expressions by how they are
@@ -128,7 +325,7 @@ type Before<'d> = (HashMap<&'d str, Vec<&'d (usize, usize, usize)>>, Vec<usize>)
 
 impl<'d> Lookup<'d> {
     pub fn new(uri: &str, src: &str, docs: &'d HashMap<String, String>, facts: Option<&'d crate::lint::Facts>) -> Self {
-        let mut out = Lookup { here: Rc::new(module(uri, src.to_string())), docs, facts, names: Vec::new(), read: Default::default(), named: Default::default(), files: Default::default(), leads: Default::default(), before: OnceCell::new() };
+        let mut out = Lookup { here: Rc::new(module(uri, src.to_string())), docs, facts, names: Vec::new(), read: Default::default(), named: Default::default(), files: Default::default(), leads: Default::default(), types: Default::default(), before: OnceCell::new() };
         out.names = crate::names::resolve(&out.here.tokens);
         out.read.borrow_mut().insert(uri.to_string(), out.here.clone());
         out
@@ -182,29 +379,30 @@ impl<'d> Lookup<'d> {
         if let Some(known) = self.leads.borrow().get(&key) {
             return known.clone();
         }
-        let found = self.look_for(from, name, lifted);
+        let found = self.look_for(from, name, lifted, 8);
         self.leads.borrow_mut().insert(key, found.clone());
         found
     }
 
-    fn look_for(&self, from: &Rc<Module>, name: &str, lifted: bool) -> Option<At> {
-        let (mut from, mut name, mut lifted) = (from.clone(), name.to_string(), lifted);
-        // From `up use` to `up use`, which go round in a circle only in a program that is wrong.
-        for _ in 0..16 {
-            if declared_item(&from.tokens, &name).is_some_and(|up| up || !lifted) {
-                return Some(At::Item(from, name));
-            }
-            let by = from.uses.iter().find(|u| u.given == name && (u.up || !lifted))?;
-            if let Some(module) = self.module_named(&from, &by.parts) {
+    /// The same, from `up use` to `up use` at most `deep` times: they go round in a circle only in a program
+    /// that is wrong.
+    fn look_for(&self, from: &Rc<Module>, name: &str, lifted: bool, deep: usize) -> Option<At> {
+        if deep == 0 {
+            return None;
+        }
+        if declared_item(&from.tokens, name).is_some_and(|up| up || !lifted) {
+            return Some(At::Item(from.clone(), name.to_string()));
+        }
+        if let Some(by) = from.uses.iter().find(|u| u.given == name && (u.up || !lifted)) {
+            if let Some(module) = self.module_named(from, &by.parts) {
                 return Some(At::Module(module));
             }
             let (item, path) = by.parts.split_last().filter(|(_, path)| !path.is_empty())?;
-            let next = self.module_named(&from, path)?;
-            name = item.clone();
-            from = next;
-            lifted = true;
+            return self.look_for(&self.module_named(from, path)?, item, true, deep - 1);
         }
-        None
+        // `up use a.b`, of a module, hands on all that `b` lifts.
+        let mut whole = from.uses.iter().filter(|u| u.up && lifted);
+        whole.find_map(|u| self.look_for(&self.module_named(from, &u.parts)?, name, true, deep - 1))
     }
 
     /// Whether the name written at `at` is a local.
@@ -226,7 +424,99 @@ impl<'d> Lookup<'d> {
         })
     }
 
+    /// Where the value that ends at `end` begins; by its letters alone in a text that does not lex.
+    pub fn receiver(&self, end: usize) -> usize {
+        let tokens = &self.here.tokens;
+        match tokens.partition_point(|t| t.span.end() < end) {
+            last if tokens.get(last).is_some_and(|t| t.span.end() == end) => tokens[value_start(tokens, last)].span.start(),
+            _ => chain_start(self.here.src.as_bytes(), end),
+        }
+    }
+
+    /// The type written where the name at `from..to` is declared, `m: *Tree[K, V]`, or the field that a chain
+    /// of them ends with, `m.root`, if that is one with members of its own.
+    fn declared(&self, from: usize, to: usize) -> Option<(Rc<Module>, String)> {
+        let tokens = &self.here.tokens;
+        let index = tokens.partition_point(|t| t.span.start() < from);
+        tokens.get(index).filter(|t| t.span.start() == from)?;
+        let end = index + tokens[index..].iter().position(|t| t.span.end() == to)?;
+        if end > index {
+            let field = crate::names::word(&tokens[end])?.0;
+            let before = end.checked_sub(2).filter(|&k| k >= index && matches!(tokens[k + 1].kind, K::Dot))?;
+            let (module, ty) = self.declared(from, tokens[before].span.end())?;
+            let body = self.body(&module, &ty)?;
+            let TypeDefBody::Struct { fields, .. } = &*body else { return None };
+            let mut of = &fields.iter().find(|f| f.name == field)?.ty;
+            while let TypeExprKind::Ptr(to) = &of.kind {
+                of = to;
+            }
+            let TypeExprKind::Named { module: by, name, .. } = &of.kind else { return None };
+            return self.with_members(match by {
+                None => self.named_in(&module, name, false)?,
+                Some(by) => match self.named_in(&module, by, false)? {
+                    At::Module(other) => self.named_in(&other, name, true)?,
+                    At::Item(..) => return None,
+                },
+            });
+        }
+        let Some(Name::Local(by)) = self.names[index] else { return None };
+        if !matches!(tokens.get(by + 1)?.kind, K::Colon) {
+            return None;
+        }
+        let first = (by + 2..tokens.len()).find(|&k| !matches!(tokens[k].kind, K::Star))?;
+        let mut last = first;
+        while matches!(tokens.get(last + 1)?.kind, K::Dot) {
+            last += 2;
+        }
+        crate::names::word(tokens.get(last)?)?;
+        self.with_members(self.path_at(tokens[first].span.start(), tokens[last].span.end())?)
+    }
+
+    /// The type `at` is, if it is a record, a choice or an interface.
+    fn with_members(&self, at: At) -> Option<(Rc<Module>, String)> {
+        match at {
+            At::Item(module, item) => matches!(*self.body(&module, &item)?, TypeDefBody::Struct { .. } | TypeDefBody::Union(..) | TypeDefBody::Interface(_)).then_some((module, item)),
+            At::Module(_) => None,
+        }
+    }
+
+    /// What `ty` of `module` is made of. While a line is being typed its text does not parse: as it was when it
+    /// last did.
+    pub fn body(&self, module: &Module, ty: &str) -> Option<Rc<TypeDefBody>> {
+        let mut types = self.types.borrow_mut();
+        let of_module = types.entry(module.uri.clone()).or_insert_with(|| {
+            let text = self.facts.filter(|_| module.uri == self.here.uri).map_or(module.src.as_str(), |f| f.src.as_str());
+            let ast = Lexer::new(text, 0, &module.uri).tokenize().and_then(|tokens| Parser::new(tokens, &module.uri).parse_module());
+            let items = ast.map(|ast| ast.items).unwrap_or_default();
+            items.into_iter().filter_map(|item| if let ItemKind::TypeDef { name, body, .. } = item.kind { Some((name, Rc::new(body))) } else { None }).collect()
+        });
+        of_module.get(ty).cloned()
+    }
+
+    /// The type of the value at `from..to`, where the program names it. As it is written where the value is declared, and otherwise as the last check has it.
+    pub fn record(&self, from: usize, to: usize) -> Option<Record> {
+        let checked = self.kind(from, to).and_then(|kind| self.type_of(kind).map(|(module, name)| (module, name, kind.fields.clone())));
+        match self.declared(from, to) {
+            Some((module, name)) if !checked.as_ref().is_some_and(|c| c.0.uri == module.uri && c.1 == name) => {
+                let fields = match self.body(&module, &name).as_deref() {
+                    Some(TypeDefBody::Struct { fields, .. }) => fields.iter().map(|f| (f.name.clone(), format_type_expr(&f.ty))).collect(),
+                    _ => Vec::new(),
+                };
+                Some((module, name, fields))
+            }
+            _ => checked,
+        }
+    }
+
     pub fn kind(&self, from: usize, to: usize) -> Option<&'d crate::lint::Kind> {
+        // Brackets around the whole of it are no part of the value.
+        let tokens = &self.here.tokens;
+        let first = tokens.partition_point(|t| t.span.start() < from);
+        if tokens.get(first).is_some_and(|t| t.span.start() == from && matches!(t.kind, K::LParen))
+            && let Some(last) = closed(tokens, first).filter(|&last| last > first + 1 && tokens[last].span.end() == to)
+        {
+            return self.kind(tokens[first + 1].span.start(), tokens[last - 1].span.end());
+        }
         let facts = self.facts?;
         let text = self.here.src.get(from..to).filter(|t| !t.is_empty())?;
         let before = self.before.get_or_init(|| {
@@ -269,11 +559,13 @@ impl<'d> Lookup<'d> {
             Some(At::Item(module, item)) if self.is_type(&module, &item) => return Ok(Some((module, format!("{item}.{name}"), false))),
             _ => {}
         }
-        let kind = self.kind(from, to).ok_or(())?;
-        let home = self.type_of(kind);
-        if let Some((module, record)) = &home {
+        let home = self.record(from, to);
+        if home.is_none() && self.kind(from, to).is_none() {
+            return Err(());
+        }
+        if let Some((module, record, fields)) = &home {
             let whole = format!("{record}.{name}");
-            if kind.fields.iter().any(|(field, _)| field == name) || module.functions.iter().any(|f| f.name == whole && self.sees(module, f.up)) {
+            if fields.iter().any(|(field, _)| field == name) || module.functions.iter().any(|f| f.name == whole && self.sees(module, f.up)) {
                 return Ok(Some((module.clone(), whole, true)));
             }
         }
@@ -332,7 +624,7 @@ fn module(uri: &str, src: String) -> Module {
 }
 
 /// The names in scope at the end of `src`, the innermost first: what may be read where it stops.
-pub(super) fn locals_at_end(uri: &str, src: &str) -> Vec<String> {
+pub(super) fn locals_at_end(uri: &str, src: &str) -> Vec<(String, bool)> {
     let tokens = Lexer::new(src, 0, uri).tokenize().unwrap_or_default();
     crate::names::in_scope(&tokens)
 }

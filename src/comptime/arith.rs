@@ -256,7 +256,7 @@ pub fn math(op: MathOp, args: [u64; 3], ty: IrTy) -> Option<u64> {
         MathOp::Bools => Some((0..8).fold(0, |all, i| all | (args[0] >> i & 1) << (8 * i))),
         MathOp::Mask => Some((0..8).fold(0, |all, i| all | (args[0] >> (8 * i) & 1) << i)),
         MathOp::Join | MathOp::Spread(..) | MathOp::Widen | MathOp::Negate | MathOp::Item(_) | MathOp::Put(_) | MathOp::Half(_) => None,
-        MathOp::Whole | MathOp::Pick(_) | MathOp::Sides(_) | MathOp::Word | MathOp::Holds(_) | MathOp::Extend | MathOp::Narrow | MathOp::LowHalves(_) | MathOp::Flip | MathOp::Turned | MathOp::Up | MathOp::Down | MathOp::UpBy(_) | MathOp::DownBy(_) => None,
+        MathOp::Whole | MathOp::Pick(_) | MathOp::Sides(_) | MathOp::Word | MathOp::Holds(_) | MathOp::Extend | MathOp::Narrow | MathOp::Aes { .. } | MathOp::AesKey | MathOp::NoCarry(_) | MathOp::High | MathOp::HighRound | MathOp::Near(_) | MathOp::Average | MathOp::Pairs | MathOp::Apart | MathOp::Weave(_) | MathOp::Single | MathOp::Pack | MathOp::Past(_) | MathOp::Where(_) | MathOp::Keep(_) | MathOp::LowHalves(_) | MathOp::Flip | MathOp::Turned | MathOp::Up | MathOp::Down | MathOp::UpBy(_) | MathOp::DownBy(_) => None,
         MathOp::AndNot => Some(!args[0] & args[1]),
         MathOp::AddOver => Some((args[0] as i64).checked_add(args[1] as i64).is_none() as u64),
         MathOp::SubOver => Some((args[0] as i64).checked_sub(args[1] as i64).is_none() as u64),

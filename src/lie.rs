@@ -28,6 +28,8 @@ struct Fill {
 struct Uses {
     place: HashMap<VReg, Place>,
     fills: Vec<Vec<Fill>>,
+    /// Where each slot is read, or a place in it worked out.
+    met: Vec<Vec<(BlockId, usize)>>,
     /// Used for more than being copied to, read and pointed into.
     more: Vec<bool>,
     /// The address is held by something other than this function's own loads and stores.
@@ -89,7 +91,7 @@ fn once(f: &mut IrFn, calls: &dyn Fn(FnId) -> Calls) -> bool {
 /// Whether `ins` reads slot `s`.
 fn reads(ins: &Instr, s: SlotId, uses: &Uses) -> bool {
     match *ins {
-        Instr::Load { addr, .. } | Instr::WideLoad { addr, .. } => uses.place.get(&addr).is_some_and(|p| p.0 == s),
+        Instr::Load { addr, .. } | Instr::WideLoad { addr, .. } | Instr::LoadWhere { addr, .. } => uses.place.get(&addr).is_some_and(|p| p.0 == s),
         Instr::MemCopy { src, .. } => uses.place.get(&src).is_some_and(|p| p.0 == s),
         _ => false,
     }
@@ -140,10 +142,10 @@ fn uses_of(f: &IrFn, defs: &[usize]) -> Uses {
             for &u in &used {
                 let Some(&(s, off)) = place.get(&u) else { continue };
                 match *ins {
-                    Instr::Load { .. } | Instr::WideLoad { .. } => {}
+                    Instr::Load { .. } | Instr::WideLoad { .. } | Instr::LoadWhere { .. } => {}
                     Instr::Copy { dst, .. } | Instr::AddImm { dst, .. } | Instr::BinOp { dst, .. } if place.get(&dst).is_some_and(|p| p.0 == s) => {}
                     Instr::Store { addr, val, .. } if addr == u && val != u => more[s] = true,
-                    Instr::WideStore { addr, val, .. } if addr == u && val != u => more[s] = true,
+                    Instr::WideStore { addr, val, .. } | Instr::StoreWhere { addr, val, .. } if addr == u && val != u => more[s] = true,
                     Instr::MemZero { .. } => more[s] = true,
                     Instr::MemCopy { dst, src, size, .. } => {
                         if dst == u && src == u {
@@ -183,7 +185,25 @@ fn uses_of(f: &IrFn, defs: &[usize]) -> Uses {
             given[slot] = true;
         }
     }
-    Uses { place, fills, more, given }
+    let mut met = vec![Vec::new(); n];
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for (at, ins) in b.instrs.iter().enumerate() {
+            let (Instr::Load { addr: v, .. }
+            | Instr::WideLoad { addr: v, .. }
+            | Instr::LoadWhere { addr: v, .. }
+            | Instr::MemCopy { src: v, .. }
+            | Instr::Copy { dst: v, .. }
+            | Instr::AddImm { dst: v, .. }
+            | Instr::BinOp { dst: v, .. }) = *ins
+            else {
+                continue;
+            };
+            if let Some(&(s, _)) = place.get(&v) {
+                met[s].push((bi, at));
+            }
+        }
+    }
+    Uses { place, fills, met, more, given }
 }
 
 /// Whether `ins` may write what was copied into slot `own`: from slot `from`, or from anywhere.
@@ -195,7 +215,7 @@ fn writes(ins: &Instr, from: Option<SlotId>, own: SlotId, uses: &Uses, calls: &d
         None => reached,
     };
     match *ins {
-        Instr::Store { addr, .. } | Instr::WideStore { addr, .. } => to(addr),
+        Instr::Store { addr, .. } | Instr::WideStore { addr, .. } | Instr::StoreWhere { addr, .. } => to(addr),
         Instr::MemCopy { dst, .. } | Instr::MemZero { dst, .. } => to(dst),
         Instr::Call { fn_id, .. } => reached && calls(fn_id) == Calls::Acts,
         Instr::CallExtern { .. } | Instr::CallIndirect { .. } | Instr::Intrinsic { .. } => reached,
@@ -209,27 +229,29 @@ fn reads_follow(f: &IrFn, s: SlotId, uses: &Uses, after: &dyn Fn(BlockId, usize)
     let fills = &uses.fills[s];
     let whole = fills.len() == 1 && fills[0].to == 0 && fills[0].size == f.slots[s].size;
     let held = |off: i64, len: i64| fills.iter().any(|w| off >= w.to && off + len <= w.to + w.size as i64);
-    f.blocks.iter().enumerate().all(|(bi, b)| {
-        b.instrs.iter().enumerate().all(|(at, ins)| {
-            let (addr, len) = match *ins {
-                Instr::Load { addr, size, .. } => (addr, crate::opt::mem_size_bytes(size)),
-                Instr::WideLoad { addr, bytes, .. } => (addr, bytes as i64),
-                Instr::MemCopy { src, size, .. } => (src, size as i64),
-                Instr::Copy { dst, .. } | Instr::AddImm { dst, .. } | Instr::BinOp { dst, .. } => {
-                    return uses.place.get(&dst).is_none_or(|p| p.0 != s || p.1.is_some() || after(bi, at));
-                }
-                _ => return true,
-            };
-            match uses.place.get(&addr) {
-                Some(&(x, off)) if x == s => after(bi, at) && off.map_or(whole, |o| held(o, len)),
-                _ => true,
+    uses.met[s].iter().all(|&(bi, at)| {
+        let (addr, len) = match f.blocks[bi].instrs[at] {
+            Instr::Load { addr, size, .. } => (addr, crate::opt::mem_size_bytes(size)),
+            Instr::WideLoad { addr, bytes, .. } | Instr::LoadWhere { addr, bytes, .. } => (addr, bytes as i64),
+            Instr::MemCopy { src, size, .. } => (src, size as i64),
+            Instr::Copy { dst, .. } | Instr::AddImm { dst, .. } | Instr::BinOp { dst, .. } => {
+                return uses.place[&dst].1.is_some() || after(bi, at);
             }
-        })
+            _ => unreachable!("those are noted alone"),
+        };
+        after(bi, at) && uses.place[&addr].1.map_or(whole, |o| held(o, len))
     })
 }
 
 /// Whether on some way from the copy, which ends at `end`, to a read of slot `s` the source may be written.
 fn written_before_read(f: &IrFn, s: SlotId, from: Option<SlotId>, end: (BlockId, usize), uses: &Uses, calls: &dyn Fn(FnId) -> Calls) -> bool {
+    let read = || uses.met[s].iter().filter(|&&(b, at)| reads(&f.blocks[b].instrs[at], s, uses));
+    // All read in the block it is made in, as most are, and after it: what comes after the last read does not matter.
+    if read().all(|r| r.0 == end.0) {
+        let Some(last) = read().map(|r| r.1).max() else { return false };
+        let written = f.blocks[end.0].instrs[end.1 + 1..last].iter().position(|i| writes(i, from, s, uses, calls));
+        return written.is_some_and(|k| read().any(|r| r.1 > end.1 + 1 + k));
+    }
     // Come to with the source as it was, and come to with it written.
     let mut seen = vec![[false; 2]; f.blocks.len()];
     let mut go: Vec<(BlockId, usize, bool)> = vec![(end.0, end.1 + 1, false)];
@@ -282,7 +304,7 @@ fn go_to_source(f: &mut IrFn, s: SlotId, at: (BlockId, usize, usize), root: VReg
             }
             // Where a place that is known is read, or a place that is not is worked out from one.
             let moves = match ins {
-                Instr::Load { addr, .. } | Instr::WideLoad { addr, .. } => mine.contains(&addr),
+                Instr::Load { addr, .. } | Instr::WideLoad { addr, .. } | Instr::LoadWhere { addr, .. } => mine.contains(&addr),
                 Instr::MemCopy { src, .. } => mine.contains(&src),
                 Instr::Copy { dst, .. } | Instr::AddImm { dst, .. } | Instr::BinOp { dst, .. } => uses.place.get(&dst).is_some_and(|p| p.0 == s && p.1.is_none()),
                 _ => false,
@@ -296,7 +318,7 @@ fn go_to_source(f: &mut IrFn, s: SlotId, at: (BlockId, usize, usize), root: VReg
                     }
                 };
                 match &mut ins {
-                    Instr::Load { addr, .. } | Instr::WideLoad { addr, .. } => to(addr),
+                    Instr::Load { addr, .. } | Instr::WideLoad { addr, .. } | Instr::LoadWhere { addr, .. } => to(addr),
                     Instr::Copy { src, .. } | Instr::AddImm { src, .. } => to(src),
                     Instr::BinOp { lhs, rhs, .. } => {
                         to(lhs);

@@ -381,7 +381,7 @@ fn made_up(seed: u64) -> IrFn {
         };
         blocks.push(BasicBlock { id, instrs, term });
     }
-    IrFn { pure_fn: false, ends: false, instead: None, id: 0, name: format!("made_up_{seed}"), params, ret_ty: None, has_sret: false, gives: None, outside: false, slots, blocks, vreg_types: m.types }
+    IrFn { pure_fn: false, ends: false, instead: None, id: 0, name: format!("made_up_{seed}"), params, ret_ty: None, has_sret: false, gives: None, outside: false, slots, scopes: Vec::new(), blocks, vreg_types: m.types }
 }
 
 #[test]
@@ -403,6 +403,7 @@ fn the_allocator_passes_its_checks_on_functions_made_up_at_random() {
             debug_types: Vec::new(),
             trace_stop: None,
             trace_stop_from: None,
+            trace_tell: None,
             stops: Vec::new(),
             crashed: None,
             panicked: None,

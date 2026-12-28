@@ -63,6 +63,9 @@ fn run_job(job: Job) {
 // Each block starts with a header: the previous block and this block's capacity.
 let SCRATCH_HEADER: i64 = 32
 let SCRATCH_FIRST: i64 = 65536
+// No size or alignment past these is given, as `std.mem`'s own have it: no sum below can go round.
+let SCRATCH_MOST: u64 = 1 << 50
+let SCRATCH_ALIGN: u64 = 1 << 20
 
 threadlocal var SCR_BASE: ?^u8 = null
 threadlocal var SCR_OFF: i64 = 0
@@ -142,6 +145,7 @@ fn scratch_release_thread() {
 /// may ask.
 up fn Scratch.alloc(s: *Scratch, size: u64, align: u64) -> ?^u8 {
     scratch_check(s, "std.jobs.Scratch: only the innermost open scope may allocate")
+    if size > SCRATCH_MOST || align > SCRATCH_ALIGN { return null }
     let a = if align < 8 { 8 as u64 } else { align }
     let base = SCR_BASE
     if base != null {
@@ -169,9 +173,9 @@ up fn Scratch.alloc(s: *Scratch, size: u64, align: u64) -> ?^u8 {
 up fn Scratch.resize(s: *Scratch, ptr: ^u8, old_size: u64, new_size: u64, align: u64) -> bool {
     scratch_check(s, "std.jobs.Scratch: only the innermost open scope may allocate")
     let base = SCR_BASE
-    if base == null { return new_size <= old_size }
-    let is_last = ptr as u64 + old_size == base as u64 + SCR_OFF as u64
-    if !is_last { return new_size <= old_size }
+    let is_last = base != null && ptr as u64 + old_size == base as u64 + SCR_OFF as u64
+    if base == null || !is_last { return new_size > 0 && new_size <= old_size }
+    if new_size > SCRATCH_MOST { return false }
     let start = (ptr as u64 - base as u64) as i64
     if start + new_size as i64 > SCR_CAP { return false }
     SCR_OFF = start + new_size as i64
@@ -440,4 +444,16 @@ test "scopes of scratch memory within one another" {
     z[0] = 8
     assert(x[99] == 7 && (z as u64) >= (x as u64) + 800)
     a.end()
+}
+
+test "bug809 scratch memory that cannot be had is not given" {
+    var room = Scratch.begin()
+    defer room.end()
+    let first = room.alloc(64, 8)
+    assert(first != null)
+    loop n in [0x7FFF_FFFF_FFFF_FFFF as u64, 0x7FFF_FFFF_FFFF_FFE0, 0x8000_0000_0000_0000, 0xFFFF_FFFF_FFFF_FFF0][..] {
+        assert(room.alloc(n, 16) == null && !room.resize(first, 64, n, 8))
+    }
+    // What was there is there still, and grows.
+    assert(room.resize(first, 64, 128, 8) && room.alloc(32, 8) != null && !room.resize(first, 128, 0, 8))
 }

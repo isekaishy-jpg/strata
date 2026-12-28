@@ -13,6 +13,7 @@ use crate::quick::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, SystemTime};
 
 use super::Failure;
 use crate::driver::{self, BuildRequest, TestInfo};
@@ -351,15 +352,26 @@ pub(super) const LOOKED_AT: &str = "there:";
 pub(super) const LISTED: &str = "folder:";
 
 /// The state of something a test read, to tell later whether it is as it was: a file's
-/// contents, a file's size, a folder's entries, or a variable's value, hashed; 0 for a file that is not
-/// there (one the test wrote and took away again) or a variable that is not set.
+/// contents, a file's size, a folder's entries, where a link leads, or a variable's value, hashed; 0 for a file that is
+/// not there (one the test wrote and took away again) or a variable that is not set. The variable `=`, a name none has,
+/// is what variables there are.
 fn state_of(read: &str, dir: &Path) -> u64 {
     let what_is = |found: fs::Metadata| if found.is_dir() { "folder".to_string() } else { found.len().to_string() };
     let state = |text: String| content_hash(text.as_bytes()) | 1;
-    if let Some(name) = read.strip_prefix(VARIABLE) {
+    if read.strip_prefix(VARIABLE) == Some("=") {
+        let mut names: Vec<String> = std::env::vars_os().map(|(name, _)| format!("{}\n", name.to_string_lossy())).collect();
+        names.sort();
+        state(names.concat())
+    } else if let Some(name) = read.strip_prefix(VARIABLE) {
         std::env::var_os(name).map_or(0, |value| state(value.to_string_lossy().into_owned()))
     } else if let Some(path) = read.strip_prefix(LOOKED_AT) {
-        fs::metadata(dir.join(path)).map_or(0, |found| state(what_is(found)))
+        let path = dir.join(path);
+        let leads_to = fs::read_link(&path).ok();
+        match (fs::metadata(&path).ok(), leads_to) {
+            (None, None) => 0,
+            (found, None) => state(found.map_or(String::new(), what_is)),
+            (found, Some(to)) => state(format!("{} {}", found.map_or(String::new(), what_is), to.display())),
+        }
     } else if let Some(path) = read.strip_prefix(LISTED) {
         fs::read_dir(dir.join(path)).map_or(0, |entries| {
             let mut entries: Vec<String> = entries.flatten().map(|e| format!("{} {}\n", e.metadata().map_or(String::new(), what_is), e.file_name().to_string_lossy())).collect();
@@ -368,6 +380,36 @@ fn state_of(read: &str, dir: &Path) -> u64 {
         })
     } else {
         fs::read(dir.join(read)).map_or(0, |bytes| content_hash(&bytes) | 1)
+    }
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetSystemTimeAsFileTime(time: *mut [u32; 2]);
+}
+
+/// The time as Windows would give it to a file written now: of its clock's last tick, up to 16 ms ago.
+pub fn now_for_a_file() -> SystemTime {
+    let mut t = [0u32; 2];
+    unsafe { GetSystemTimeAsFileTime(&mut t) };
+    // 100 ns each, from 1601; 1970 is 11,644,473,600 s after it.
+    let ticks = u64::from(t[1]) << 32 | u64::from(t[0]);
+    SystemTime::UNIX_EPOCH + Duration::new(ticks / 10_000_000, (ticks % 10_000_000) as u32 * 100) - Duration::from_secs(11_644_473_600)
+}
+
+/// Whether what a test read (see `state_of`) has changed since `when`, or in the same tick of the clock: what is there now is then not what it read, or
+/// may not be, for a later test of the run may have written it, or whoever is at the keyboard.
+fn changed_since(read: &str, dir: &Path, when: SystemTime) -> bool {
+    // A folder's time is of its entries, and nothing is said of those but by its list.
+    let new = |found: &fs::Metadata| if found.is_dir() { found.created() } else { found.modified() }.is_ok_and(|t| t >= when);
+    if read.starts_with(VARIABLE) {
+        false
+    } else if let Some(path) = read.strip_prefix(LISTED) {
+        let folder = dir.join(path);
+        fs::metadata(&folder).and_then(|m| m.modified()).is_ok_and(|t| t >= when)
+            || fs::read_dir(folder).is_ok_and(|entries| entries.flatten().filter_map(|e| e.metadata().ok()).any(|m| new(&m)))
+    } else {
+        fs::metadata(dir.join(read.strip_prefix(LOOKED_AT).unwrap_or(read))).is_ok_and(|m| new(&m))
     }
 }
 
@@ -408,10 +450,14 @@ impl Passes {
         self.tests.get(&(name.to_string(), nth)).is_some_and(|read| read.iter().all(|(what, state)| state_of(what, dir) == *state))
     }
 
-    /// Record that `name` (see `holds`) passed, having read `fixtures`: files, named from
-    /// `dir`, and environment variables.
-    pub fn passed(&mut self, name: &str, nth: usize, fixtures: &[String], dir: &Path) {
+    /// Record that `name` (see `holds`) passed in a run that began at `began` (`now_for_a_file`), having read `fixtures`: files, named from
+    /// `dir`, and environment variables. It is not kept where one of them has changed since.
+    pub fn passed(&mut self, name: &str, nth: usize, fixtures: &[String], dir: &Path, began: SystemTime) {
         let read: Vec<(String, u64)> = fixtures.iter().map(|f| (f.clone(), state_of(f, dir))).collect();
+        // Asked after the states are taken: the tests after this one are running already.
+        if fixtures.iter().any(|f| changed_since(f, dir, began)) {
+            return self.failed(name, nth);
+        }
         self.tests.insert((name.to_string(), nth), read);
     }
 

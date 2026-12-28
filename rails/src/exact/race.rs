@@ -333,6 +333,12 @@ impl Threads {
         }
     }
 
+    /// An atomic store to the location at `a` puts another value there: what was given with the one before goes
+    /// with it. A change in one step (an add, an exchange) keeps it, as C++'s release sequences do.
+    pub fn atomic_replaced(&mut self, a: u64) {
+        self.syncs.remove(&Sync::Atomic(a));
+    }
+
     /// What an atomic access by thread `t` to the location at `a` takes in, before the access itself, for
     /// what is there was given with it.
     pub fn atomic_takes(&mut self, t: usize, a: u64, acquire: bool) {

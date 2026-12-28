@@ -1,0 +1,689 @@
+//! RSA, for what others chose: signatures of certificates, licences and tokens, and keys sent under it. Whoever may choose takes
+//! `kit.crypto.sign` and `kit.crypto.box`, whose keys and signatures are a tenth as long.
+//!
+//!     let theirs = rsa.Public.read(text) catch { ... }             // a file's, or `rsa.Public.of(n, e)`
+//!     defer theirs.free()
+//!     if !theirs.right_pkcs1[rsa.SHA256](message, signature) { ... }
+//!
+//!     let key = rsa.Key.read(text) catch { ... }                   // or `rsa.Key.new(3072)`, which may take a second
+//!     defer key.free()
+//!     let s = key.sign_pss[rsa.SHA256](message, alloc)          // as long as the key: 384 bytes
+//!
+//!     let sealed = theirs.lock[rsa.SHA256](secret, "", alloc)   // OAEP: something short, such as a key
+//!     let secret = key.unlock[rsa.SHA256](sealed, "", alloc) catch { ... }    // `Forged`
+//!
+//! **Signatures are of two kinds**, and one is never right as the other. `pkcs1` is PKCS#1 v1.5, that of most certificates and of `RS256`; `pss` is the newer, `PS256`, here with as much
+//! salt as the sum is long, which nearly all do. PKCS#1 v1.5 for sending keys is not here: whoever can ask whether something was well made
+//! reads what others were sent.
+//!
+//! **Keys** are 2,048 to 4,096 bits. Files are read as PEM or DER in both forms, PKCS#8 with `PUBLIC KEY`, and `RSA PRIVATE KEY` with `RSA PUBLIC KEY`, and written in the
+//! first. They are not read under a password.
+//!
+//! The reckoning is Windows' (CNG), whose care it is that time tells nothing of a key. A key is held by Windows until `free`.
+//!
+//! i5-9600K, 2,048 bits: signed in 480 us and looked at in 15, as OpenSSL. Reading a key is 1.1 ms: read it once and keep it.
+
+use std.mem
+use std.sha2
+use kit.crypto.raw.cng
+use kit.crypto.raw.der
+use kit.crypto.raw.wipe
+
+up type KeyErr = der.KeyErr
+
+up type OpenErr =
+    | Forged
+
+/// What a message is summed by, by how many bytes the sum has. `SHA1` is for `lock` and `unlock` alone, where many programs still take it and it does no harm.
+up let SHA256: i64 = 32
+
+up let SHA384: i64 = 48
+
+up let SHA512: i64 = 64
+
+up let SHA1: i64 = 20
+
+let PUBLIC: [24]u16 = cng.name("RSAPUBLICBLOB")
+
+let PRIVATE: [24]u16 = cng.name("RSAPRIVATEBLOB")
+
+let FULL: [24]u16 = cng.name("RSAFULLPRIVATEBLOB")
+
+let NAME_256: [24]u16 = cng.name("SHA256")
+
+let NAME_384: [24]u16 = cng.name("SHA384")
+
+let NAME_512: [24]u16 = cng.name("SHA512")
+
+let NAME_1: [24]u16 = cng.name("SHA1")
+
+// 1.2.840.113549.1.1.1, and the nothing that stands behind it.
+let ANY: [9]u8 = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01]
+
+let NOTHING: u8 = 5
+
+// 4,096 bits.
+let MOST: i64 = 512
+
+// What is before the numbers, as Windows has a key.
+type Head = {
+    kind: u32,
+    bits: u32,
+    e: u32,
+    n: u32,
+    p: u32 = 0,
+    q: u32 = 0,
+}
+
+let ALGORITHM: i64 = 0xe1
+
+// Whether `p` times `q` is `n`, for Windows does not look, and what is signed with such a key can give its primes away.
+fn is_product(n: []u8, p: []u8, q: []u8) -> bool {
+    if p.len + q.len > 2 * MOST {
+        return false
+    }
+    var sums: [2 * 512]u32 = [0; 2 * 512]
+    loop i in 0..p.len {
+        let x = p[p.len - 1 - i] as u32
+        loop j in 0..q.len {
+            sums[i + j] += x *% q[q.len - 1 - j] as u32
+        }
+    }
+    var carry: u32 = 0
+    var other: u32 = 0
+    loop i in 0..sums.len {
+        carry += sums[i]
+        other |= (carry & 255) ^ (if i < n.len { n[n.len - 1 - i] as u32 } else { 0 })
+        carry >>= 8
+    }
+    wipe.bytes((^sums[0] as ^u8)[0..4 * sums.len])
+    return other == 0
+}
+
+// Has Windows hold a key; without `p` and `q` the public half. Null where they are none.
+fn hold(n: []u8, e: []u8, p: []u8, q: []u8) -> cng.Handle ! KeyErr {
+    if n.len < 256 || n.len > MOST || e.len > 8 {
+        return err(KeyErr.Unsupported)
+    }
+    var bits = 8 * n.len
+    var top = n[0]
+    loop top < 128 {
+        if top == 0 {
+            return err(KeyErr.Unreadable)
+        }
+        top <<= 1
+        bits -= 1
+    }
+    if bits < 2048 {
+        return err(KeyErr.Unsupported)
+    }
+    // With 1 a signature would be the message itself, and an even one is none.
+    if e.len == 0 || (e[e.len - 1] & 1) == 0 || (e.len == 1 && e[0] == 1) || (n[n.len - 1] & 1) == 0 {
+        return err(KeyErr.Unreadable)
+    }
+    if p.len > 0 && !is_product(n, p, q) {
+        return err(KeyErr.Unreadable)
+    }
+    var b: [24 + 8 + 2 * 512]u8 = [0; 24 + 8 + 2 * 512]
+    var at = 24
+    loop part in [e, n, p, q][..] {
+        if part.len > b.len - at {
+            return err(KeyErr.Unsupported)
+        }
+        mem.copy_bytes(^b[at], part.ptr, part.len)
+        at += part.len
+    }
+    let secret = p.len > 0
+    (^b[0] as *Head).* = Head {
+        kind: if secret { 0x32415352 } else { 0x31415352 },
+        bits: bits as u32,
+        e: e.len as u32,
+        n: n.len as u32,
+        p: p.len as u32,
+        q: q.len as u32,
+    }
+    var h: cng.Handle = null
+    let r = cng.BCryptImportKeyPair(
+        ALGORITHM as cng.Handle,
+        null,
+        if secret { ^PRIVATE[0] } else { ^PUBLIC[0] },
+        &h,
+        ^b[0],
+        at as u32,
+        0,
+    )
+    wipe.bytes(b[..])
+    return if r == 0 { ok(h) } else { err(KeyErr.Unreadable) }
+}
+
+// How Windows is told of the summing: for PKCS#1 v1.5 the first alone, for PSS the salt too.
+type How = {
+    hash: ^u16,
+    salt: u32 = 0,
+}
+
+type HowLock = {
+    hash: ^u16,
+    label: ^u8,
+    len: u32,
+}
+
+let AS_PKCS1: u32 = 2
+
+let AS_OAEP: u32 = 4
+
+let AS_PSS: u32 = 8
+
+fn name_of(hash: i64) -> ^u16 {
+    return if hash == SHA256 { ^NAME_256[0] } else if hash == SHA384 { ^NAME_384[0] } else if hash == SHA512 { ^NAME_512[0] } else if hash == SHA1 { ^NAME_1[0] } else { panic("rsa: a sum is SHA256, SHA384, SHA512 or SHA1") }
+}
+
+// By `H` and not by a number given to it, so that a program with one kind of sum has no other.
+fn sum_of[H: i64](message: []u8) -> [H]u8 {
+    var s: [H]u8 = [0; H]
+    if H == SHA256 {
+        let d = sha2.sha256(message)
+        mem.copy_bytes(^s[0], ^d[0], H)
+    } else if H == SHA384 {
+        let d = sha2.sha384(message)
+        mem.copy_bytes(^s[0], ^d[0], H)
+    } else if H == SHA512 {
+        let d = sha2.sha512(message)
+        mem.copy_bytes(^s[0], ^d[0], H)
+    } else {
+        panic("rsa: signed is by way of SHA256, SHA384 or SHA512; of SHA1 two messages can have one sum")
+    }
+    return s
+}
+
+fn is_rsa(r: *der.Reader) -> ?KeyErr {
+    var names = der.Reader { left: r.part(der.LIST) }
+    let any = names.part(der.NAME)
+    return if names.bad { KeyErr.Unreadable } else if any as str != ANY[..] as str { KeyErr.Unsupported } else { null }
+}
+
+fn write_name(w: *der.Writer) {
+    let before = w.len()
+    w.part(NOTHING, "")
+    w.part(der.NAME, ANY[..])
+    w.close(der.LIST, before)
+}
+
+/// The half that everybody may have.
+up type Public = {
+    handle: cng.Handle,
+    /// How many bytes a signature has, and what was locked.
+    size: i64,
+}
+
+/// From its two numbers, the highest byte first, as tokens' keys have them.
+up fn Public.of(n: []u8, e: []u8) -> Public ! KeyErr {
+    var from = 0
+    loop from < n.len && n[from] == 0 {
+        from += 1
+    }
+    var from_e = 0
+    loop from_e < e.len && e[from_e] == 0 {
+        from_e += 1
+    }
+    return ok(Public { handle: try hold(n[from..], e[from_e..], "", ""), size: n.len - from })
+}
+
+/// From a file's text or bytes: `PUBLIC KEY` or `RSA PUBLIC KEY`.
+up fn Public.read(text: []u8) -> Public ! KeyErr {
+    var room: [1200]u8 = [0; 1200]
+    var all = der.Reader { left: der.bytes_of(text, room[..]) }
+    var r = der.Reader { left: all.part(der.LIST) }
+    if r.is_next(der.LIST) {
+        let e = is_rsa(&r)
+        if e != null {
+            return err(e)
+        }
+        let b = r.part(der.BITS)
+        if r.bad || b.len == 0 || b[0] != 0 {
+            return err(KeyErr.Unreadable)
+        }
+        all = der.Reader { left: b[1..] }
+        r = der.Reader { left: all.part(der.LIST) }
+    }
+    let n = r.number()
+    let e = r.number()
+    if r.bad || r.left.len > 0 || all.left.len > 0 {
+        return err(KeyErr.Unreadable)
+    }
+    return Public.of(n, e)
+}
+
+/// As a file has it, `PUBLIC KEY`, in memory of `alloc`.
+up fn Public.pem(p: *Public, alloc: mem.Allocator) -> str {
+    var b: [24 + 8 + 512]u8 = [0; 24 + 8 + 512]
+    var got: u32 = 0
+    if cng.BCryptExportKey(p.handle, null, ^PUBLIC[0], ^b[0], b.len as u32, &got, 0) != 0 {
+        panic("rsa: Windows did not tell a key")
+    }
+    let h = (^b[0] as *Head).*
+    let from = 24 + h.e as i64
+    var w = der.Writer {}
+    w.number(b[24..from])
+    w.number(b[from..from + h.n as i64])
+    w.close(der.LIST, 0)
+    w.put([0 as u8][..])
+    w.close(der.BITS, 0)
+    write_name(&w)
+    w.close(der.LIST, 0)
+    return der.pem(w.all(), "PUBLIC KEY", alloc)
+}
+
+fn Public.is_right(p: *Public, sum: []u8, signature: []u8, kind: u32) -> bool {
+    var how = How { hash: name_of(sum.len), salt: sum.len as u32 }
+    return signature.len == p.size && cng.BCryptVerifySignature(
+        p.handle,
+        &how as *u8,
+        sum.ptr,
+        sum.len as u32,
+        signature.ptr,
+        signature.len as u32,
+        kind,
+    ) == 0
+}
+
+/// Whether the other half signed `message` with `sign_pkcs1`.
+up fn Public.right_pkcs1[H: i64](p: *Public, message: []u8, signature: []u8) -> bool {
+    let s = sum_of[H](message)
+    return p.is_right(s[..], signature, AS_PKCS1)
+}
+
+/// Whether the other half signed `message` with `sign_pss`.
+up fn Public.right_pss[H: i64](p: *Public, message: []u8, signature: []u8) -> bool {
+    let s = sum_of[H](message)
+    return p.is_right(s[..], signature, AS_PSS)
+}
+
+/// Locks something short, so that only the other half opens it: of 2,048 bits 190 bytes at the most with `SHA256`, two sums and two bytes less than the key. `label` has to be the same on the other
+/// side, and is mostly empty. In memory of `alloc`, as long as the key.
+up fn Public.lock[H: i64](p: *Public, text: []u8, label: []u8, alloc: mem.Allocator) -> []u8 {
+    if text.len == 0 {
+        panic("rsa: nothing at all is not locked, for Windows does not tell it from what is wrong")
+    }
+    if text.len > p.size - 2 * H - 2 {
+        panic("rsa: too long to be locked; lock a key, and seal the text with that")
+    }
+    let out = mem.alloc_bytes(alloc, p.size)
+    var how = HowLock { hash: name_of(H), label: label.ptr, len: label.len as u32 }
+    var n: u32 = 0
+    if cng.BCryptEncrypt(
+        p.handle,
+        text.ptr,
+        text.len as u32,
+        &how as *u8,
+        null,
+        0,
+        out,
+        p.size as u32,
+        &n,
+        AS_OAEP,
+    ) != 0 || n as i64 != p.size {
+        panic("rsa: Windows did not lock")
+    }
+    return out[0..p.size]
+}
+
+up fn Public.free(p: *Public) {
+    if p.handle != null {
+        let _ = cng.BCryptDestroyKey(p.handle)
+    }
+    p.handle = null
+}
+
+/// The half that signs and opens.
+up type Key = {
+    handle: cng.Handle,
+    /// How many bytes a signature has, and what was locked.
+    size: i64,
+}
+
+/// A new one, which nobody can guess, of 2,048, 3,072 or 4,096 bits: a tenth of a second or several, by chance.
+up fn Key.new(bits: i64) -> Key {
+    if bits != 2048 && bits != 3072 && bits != 4096 {
+        panic("rsa: a key is 2048, 3072 or 4096 bits")
+    }
+    var h: cng.Handle = null
+    if cng.BCryptGenerateKeyPair(ALGORITHM as cng.Handle, &h, bits as u32, 0) != 0 || cng.BCryptFinalizeKeyPair(h, 0) != 0 {
+        panic("rsa: Windows made no key")
+    }
+    return Key { handle: h, size: bits / 8 }
+}
+
+fn read_secret(b: []u8) -> Key ! KeyErr {
+    var all = der.Reader { left: b }
+    var r = der.Reader { left: all.part(der.LIST) }
+    let version = r.number()
+    if r.bad {
+        return err(KeyErr.Unreadable)
+    }
+    if r.is_next(der.LIST) {
+        let e = is_rsa(&r)
+        if e != null {
+            return err(e)
+        }
+        all = der.Reader { left: r.part(der.BYTES) }
+        r = der.Reader { left: all.part(der.LIST) }
+        let _ = r.number()
+    } else if version.len > 0 {
+        // 1 says that there are more than two primes, and is that of a curve's key, too.
+        return err(KeyErr.Unsupported)
+    }
+    let n = r.number()
+    let e = r.number()
+    let _ = r.number()
+    let p = r.number()
+    let q = r.number()
+    if r.bad || p.len == 0 || q.len == 0 {
+        return err(KeyErr.Unreadable)
+    }
+    return ok(Key { handle: try hold(n, e, p, q), size: n.len })
+}
+
+/// From a file's text or bytes: `PRIVATE KEY` or `RSA PRIVATE KEY`, not under a password.
+up fn Key.read(text: []u8) -> Key ! KeyErr {
+    var room: [2600]u8 = [0; 2600]
+    defer wipe.bytes(room[..])
+    return read_secret(der.bytes_of(text, room[..]))
+}
+
+/// As a file has it, `PRIVATE KEY`, in memory of `alloc`, which whoever sees has the key.
+up fn Key.pem(k: *Key, alloc: mem.Allocator) -> str {
+    var b: [24 + 8 + 9 * 256]u8 = [0; 24 + 8 + 9 * 256]
+    var got: u32 = 0
+    if cng.BCryptExportKey(k.handle, null, ^FULL[0], ^b[0], b.len as u32, &got, 0) != 0 {
+        panic("rsa: Windows did not tell a key")
+    }
+    let h = (^b[0] as *Head).*
+    let (e, n, p, q) = (h.e as i64, h.n as i64, h.p as i64, h.q as i64)
+    // Windows has e, n, p, q, d mod p - 1, d mod q - 1, 1 / q mod p and d; a file n, e, d, p, q and then the three.
+    let lens = [e, n, p, q, p, q, p, n]
+    var from: [8]i64 = [24; 8]
+    loop i in 1..8 {
+        from[i] = from[i - 1] + lens[i - 1]
+    }
+    var w = der.Writer {}
+    loop i in [6, 5, 4, 3, 2, 7, 0, 1][..] {
+        w.number(b[from[i]..from[i] + lens[i]])
+    }
+    w.number("")
+    w.close(der.LIST, 0)
+    w.close(der.BYTES, 0)
+    write_name(&w)
+    w.number("")
+    w.close(der.LIST, 0)
+    let out = der.pem(w.all(), "PRIVATE KEY", alloc)
+    w.wipe()
+    wipe.bytes(b[..])
+    return out
+}
+
+up fn Key.public(k: *Key) -> Public {
+    var b: [24 + 8 + 512]u8 = [0; 24 + 8 + 512]
+    var got: u32 = 0
+    var h: cng.Handle = null
+    if cng.BCryptExportKey(k.handle, null, ^PUBLIC[0], ^b[0], b.len as u32, &got, 0) != 0 || cng.BCryptImportKeyPair(
+        ALGORITHM as cng.Handle,
+        null,
+        ^PUBLIC[0],
+        &h,
+        ^b[0],
+        got,
+        0,
+    ) != 0 {
+        panic("rsa: Windows did not tell a key")
+    }
+    return Public { handle: h, size: k.size }
+}
+
+fn Key.signed(k: *Key, sum: []u8, kind: u32, alloc: mem.Allocator) -> []u8 {
+    var how = How { hash: name_of(sum.len), salt: sum.len as u32 }
+    let out = mem.alloc_bytes(alloc, k.size)
+    var n: u32 = 0
+    if cng.BCryptSignHash(
+        k.handle,
+        &how as *u8,
+        sum.ptr,
+        sum.len as u32,
+        out,
+        k.size as u32,
+        &n,
+        kind,
+    ) != 0 || n as i64 != k.size {
+        panic("rsa: Windows did not sign")
+    }
+    return out[0..k.size]
+}
+
+/// PKCS#1 v1.5, `RS256` and its like: as long as the key, in memory of `alloc`. The same message gives the same.
+up fn Key.sign_pkcs1[H: i64](k: *Key, message: []u8, alloc: mem.Allocator) -> []u8 {
+    let s = sum_of[H](message)
+    return k.signed(s[..], AS_PKCS1, alloc)
+}
+
+/// PSS, `PS256` and its like: as long as the key, in memory of `alloc`. Another each time.
+up fn Key.sign_pss[H: i64](k: *Key, message: []u8, alloc: mem.Allocator) -> []u8 {
+    let s = sum_of[H](message)
+    return k.signed(s[..], AS_PSS, alloc)
+}
+
+/// What `lock` was given, in memory of `alloc`; `Forged`, whatever is wrong with it, and where another program locked nothing at all.
+up fn Key.unlock[H: i64](k: *Key, sealed: []u8, label: []u8, alloc: mem.Allocator) -> []u8 ! OpenErr {
+    if sealed.len != k.size {
+        return err(OpenErr.Forged)
+    }
+    var room: [512]u8 = [0; 512]
+    var how = HowLock { hash: name_of(H), label: label.ptr, len: label.len as u32 }
+    var n: u32 = 0
+    if cng.BCryptDecrypt(
+        k.handle,
+        sealed.ptr,
+        sealed.len as u32,
+        &how as *u8,
+        null,
+        0,
+        ^room[0],
+        512,
+        &n,
+        AS_OAEP,
+    ) != 0 || n == 0 {
+        // (Of a text whose filling has no end, which is wrong, Windows says that it is empty.)
+        return err(OpenErr.Forged)
+    }
+    let out = mem.alloc_bytes(alloc, n as i64)
+    mem.copy_bytes(out, ^room[0], n as i64)
+    wipe.bytes(room[..])
+    return ok(out[0..n as i64])
+}
+
+up fn Key.free(k: *Key) {
+    if k.handle != null {
+        let _ = cng.BCryptDestroyKey(k.handle)
+    }
+    k.handle = null
+}
+
+test use kit.crypto.steady
+test use std.hex
+test use std.str
+
+// OpenSSL's, made for this test alone: one key and its public half in both forms, `a message` signed, and `a key` locked.
+test let PKCS1: str = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAvcLSfE4DInltWu3hwk9lX2P7NOySfRVutx0q6M1P14+Fl4Wh\nqwjalca1MJdMHs73ekXVU8H2Km/Fl0gH7yQr5caYSEu3XaXPMc+qb5hH6ZTli3na\nlaS0mjRjf3xDQP7u6tAoR7a4u22W0taAVk+J0SX9tgNWNcxA7kFfv0q3wMoawnv6\nnymgSmiX6F1qoY3JI3o0h4qKYuNiRMDAV+w27vrfLOdITUg2A7AEVMtBP8NjAwWz\ng0rFOnW38+9J5oBGC5gpZRJO3TgWdCJ0yD43AopsbVJ3ano//PsbZqMwi2jZp2an\n5by6L86oyeKvFoSMpojdnKZsGIfjxTsPda3AmwIDAQABAoIBADVGfrC+eDvUCoMm\nWSUkBEpxOARGTORIQaKwUi01Ay76UN/W+SobHL9DH/iJ6amWor1V4MwYnwOQCNHt\nu6iEp7xlcriNZWgp1o9eBbQ59SqbjoyHg/pSWRAYGD0hBoK3cB1FnqFvp9KbNGZy\nKWrR/tfUyjOxISGOfEZH3VlH4WoC9sdzW5LEUiXP4jyWQNRUBqx220R0gUeteave\nqFlrvfTrWlNVqzmCniqsoXFPoqcq2iVCfUYnsrtjdwe0303Sq5UDVzaH3PfGYN2s\n7UrCc8v7eTwsvyKkAqzOxJsuXkXNBi4oUZKaEiyJOtYOLbZIgncckCvQwAfNG/8i\nOaRBsD0CgYEA/wEC8WlNLCY6AJx5z6K60ZWyiAdQ0yjspBEJQcmV30Dao3RTQ2Dd\nfFMEl5I8Yvb8Wlm8Gz00Df9mwytpt0XBqddxtNPPJC+4YRLIR+JsR8RzSYqiHVY0\nH7mSwI3UtIv0Bh4e/Pbras6TbHnFHecOzWmrPVal8gZfN6LJG/JaV+cCgYEAvoCS\nXXKNjw4UgK46spr4L3VFZGzONBU6lkB09tt41ehOuoEj53A/roVBcA7ruhrs/Dwr\naogJ6r5yc8MBpwsLINvSakX2PUq+WEOSza+DN/R6R8EGjhwpKvVTiN3ClsrzLmqL\nk28o9C7L7EzDHLzPbfJoXB0ABtwxl/3SaL2jqy0CgYAjuiKNbDFxxBFQUJwIaUY/\nYvfWcx/x1cQB4JkpbHLhCpcXW47m28VsS71S9xwayXvltLjUICkQ5P2izoxLLyzI\n/PRjX2GgMkdk4lrJJ4IANBfq789yyMcYwsk6zSRF/227BbFVw8qL9lFVW2IwpFTA\nltN1DpTFafshMl922OerdQKBgDsyXskVCLIUcQCPo4POriKpMVgEi4sZsavw+aeg\nCYuG9bf020BW3CMSG4SDznJ1XYD//YnMHjDI323jggbzYpDiXh9SADOJn150GRE7\nYe4oVTso2y2byJslwsB8ELSk+i5JQ3gcCcDfLdUPAW5Tqa2DrzQ4esKm9+5AHHsZ\nuts9AoGBAM2EowPcBlBIN3CRuZ7qmY4fTo5jBg813rSrlmPIZU/RtBEU+zyGPZc0\nzrZOpt0xWOreQUPTNFLvmp45pUzFcCTSovrf17ETECpC6IbpCv4vanJYwxIMbeR9\nqk8rE8PgRUYOhhTYEikVHXw7rNmr93obdXdOpXixnGa4o5bdSwGK\n-----END RSA PRIVATE KEY-----"
+
+test let PKCS8: str = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC9wtJ8TgMieW1a\n7eHCT2VfY/s07JJ9FW63HSrozU/Xj4WXhaGrCNqVxrUwl0wezvd6RdVTwfYqb8WX\nSAfvJCvlxphIS7ddpc8xz6pvmEfplOWLedqVpLSaNGN/fENA/u7q0ChHtri7bZbS\n1oBWT4nRJf22A1Y1zEDuQV+/SrfAyhrCe/qfKaBKaJfoXWqhjckjejSHiopi42JE\nwMBX7Dbu+t8s50hNSDYDsARUy0E/w2MDBbODSsU6dbfz70nmgEYLmCllEk7dOBZ0\nInTIPjcCimxtUndqej/8+xtmozCLaNmnZqflvLovzqjJ4q8WhIymiN2cpmwYh+PF\nOw91rcCbAgMBAAECggEANUZ+sL54O9QKgyZZJSQESnE4BEZM5EhBorBSLTUDLvpQ\n39b5Khscv0Mf+InpqZaivVXgzBifA5AI0e27qISnvGVyuI1laCnWj14FtDn1KpuO\njIeD+lJZEBgYPSEGgrdwHUWeoW+n0ps0ZnIpatH+19TKM7EhIY58RkfdWUfhagL2\nx3NbksRSJc/iPJZA1FQGrHbbRHSBR615q96oWWu99OtaU1WrOYKeKqyhcU+ipyra\nJUJ9Rieyu2N3B7TfTdKrlQNXNofc98Zg3aztSsJzy/t5PCy/IqQCrM7Emy5eRc0G\nLihRkpoSLIk61g4ttkiCdxyQK9DAB80b/yI5pEGwPQKBgQD/AQLxaU0sJjoAnHnP\norrRlbKIB1DTKOykEQlByZXfQNqjdFNDYN18UwSXkjxi9vxaWbwbPTQN/2bDK2m3\nRcGp13G0088kL7hhEshH4mxHxHNJiqIdVjQfuZLAjdS0i/QGHh789utqzpNsecUd\n5w7Naas9VqXyBl83oskb8lpX5wKBgQC+gJJdco2PDhSArjqymvgvdUVkbM40FTqW\nQHT223jV6E66gSPncD+uhUFwDuu6Guz8PCtqiAnqvnJzwwGnCwsg29JqRfY9Sr5Y\nQ5LNr4M39HpHwQaOHCkq9VOI3cKWyvMuaouTbyj0LsvsTMMcvM9t8mhcHQAG3DGX\n/dJovaOrLQKBgCO6Io1sMXHEEVBQnAhpRj9i99ZzH/HVxAHgmSlscuEKlxdbjubb\nxWxLvVL3HBrJe+W0uNQgKRDk/aLOjEsvLMj89GNfYaAyR2TiWsknggA0F+rvz3LI\nxxjCyTrNJEX/bbsFsVXDyov2UVVbYjCkVMCW03UOlMVp+yEyX3bY56t1AoGAOzJe\nyRUIshRxAI+jg86uIqkxWASLixmxq/D5p6AJi4b1t/TbQFbcIxIbhIPOcnVdgP/9\nicweMMjfbeOCBvNikOJeH1IAM4mfXnQZETth7ihVOyjbLZvImyXCwHwQtKT6LklD\neBwJwN8t1Q8BblOprYOvNDh6wqb37kAcexm62z0CgYEAzYSjA9wGUEg3cJG5nuqZ\njh9OjmMGDzXetKuWY8hlT9G0ERT7PIY9lzTOtk6m3TFY6t5BQ9M0Uu+anjmlTMVw\nJNKi+t/XsRMQKkLohukK/i9qcljDEgxt5H2qTysTw+BFRg6GFNgSKRUdfDus2av3\neht1d06leLGcZrijlt1LAYo=\n-----END PRIVATE KEY-----"
+
+test let THEIR_PUBLIC: str = "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAvcLSfE4DInltWu3hwk9l\nX2P7NOySfRVutx0q6M1P14+Fl4Whqwjalca1MJdMHs73ekXVU8H2Km/Fl0gH7yQr\n5caYSEu3XaXPMc+qb5hH6ZTli3nalaS0mjRjf3xDQP7u6tAoR7a4u22W0taAVk+J\n0SX9tgNWNcxA7kFfv0q3wMoawnv6nymgSmiX6F1qoY3JI3o0h4qKYuNiRMDAV+w2\n7vrfLOdITUg2A7AEVMtBP8NjAwWzg0rFOnW38+9J5oBGC5gpZRJO3TgWdCJ0yD43\nAopsbVJ3ano//PsbZqMwi2jZp2an5by6L86oyeKvFoSMpojdnKZsGIfjxTsPda3A\nmwIDAQAB\n-----END PUBLIC KEY-----"
+
+test let THEIR_PUBLIC_1: str = "-----BEGIN RSA PUBLIC KEY-----\nMIIBCgKCAQEAvcLSfE4DInltWu3hwk9lX2P7NOySfRVutx0q6M1P14+Fl4Whqwja\nlca1MJdMHs73ekXVU8H2Km/Fl0gH7yQr5caYSEu3XaXPMc+qb5hH6ZTli3nalaS0\nmjRjf3xDQP7u6tAoR7a4u22W0taAVk+J0SX9tgNWNcxA7kFfv0q3wMoawnv6nymg\nSmiX6F1qoY3JI3o0h4qKYuNiRMDAV+w27vrfLOdITUg2A7AEVMtBP8NjAwWzg0rF\nOnW38+9J5oBGC5gpZRJO3TgWdCJ0yD43AopsbVJ3ano//PsbZqMwi2jZp2an5by6\nL86oyeKvFoSMpojdnKZsGIfjxTsPda3AmwIDAQAB\n-----END RSA PUBLIC KEY-----"
+
+test let SMALL: str = "-----BEGIN PRIVATE KEY-----\nMIICdwIBADANBgkqhkiG9w0BAQEFAASCAmEwggJdAgEAAoGBAMCw6ZJaHHaQXmtk\nMnb+pf5qlpJHPx6oq1SpWQNjT9HlNZGTH3yOb+f+kIvX/Zq5v2IKu5SSBItYozJ8\nNnpQqG6+nrRrodWW6Gf0ykVoitlePJ2XaNjVp9x7TnkPqWikLyimqLE00+pzn0xr\nk+sDoI6mJd5tZXtjm5GZA83yUvm9AgMBAAECgYBnQ+hJCIXMfJ49S1tILjxjVlgP\nWKNZGOeI3aDYkfaK9B17QK9VHziVyfVJHJ3Kt9T7A+l3O7G3w+7h9XN0pZk9oehr\nrnFgVdYMuH9EED5ELZkljQsncmHOKCCKcWf5PMflbHBv+vl+bE2dlovQK9kmOGvh\nbHI0rNrKKCFYmBIbgQJBAOv1M+Bl36OI1Uff5QK8fGKTBMggJRWET9tQxZA/Zx4H\nNqZiTZKDut4vgyTcVsC8ihZC8pT9gl1bZ6FY5tIbjS0CQQDRDuS3R86JxO2UD4CE\nHGFbfKypyOyuGNhmkGwRLI5W9aaLTdXa5LGiJe+kyq9zhux7lDAcT+HSz0QzYbeb\nSpjRAkEA2YjiHstM9vO7zdu4wmELO8XW7rnT9pZZGRTKT0ZkxuZXl+WhJqaTrSuY\neG86+83WcNef1YQyn+cZD0Nq6eHEsQJAcTuY5DDPjM2ORRjUajoY/X2c4+WBVJb+\ndycYcYDpo+4wA9nn0ET4dbQIhgCGYZOd+R19pYga75z1+sKduU4BUQJBALI/3+IC\nq45epies113cC2hVubYS/yh8b9HU/lS0RT5yLFvfqAKr6Dz6ou+75A7y8Rxpghll\nWCeFMKmOiavKqNw=\n-----END PRIVATE KEY-----"
+
+test let BY_PKCS1: [3]str = [
+    "82ef6f8d462bfc6d3ba6015567d5b0d3ffa5fb6d0b68c2bcdc855a7f2bdc18129b52f9d342840ac53a76370bab8c3d910478d47bf121ee630ac5af0d109929c3d5b5e5d4ab21840c591c023306d02139a0298e0a3e176b41538d93c1f904e26646852932dc597d7a7fe34e8109e9915e3b78252f4d02793d7115b31b3839269b8f4f1afd3de877b678316126f76ae7ba76ce20ce73112e5f510f1c475628361868f62dea16c8dece9ee4b6882d00ae8b70af836d945111b00779f39b951898e9a196e0cb764b072b2e9844887b738b8dea55b4fec869cca1b4482ffaac7641d9d1df4d98db842d4256c20317084cac176cd9b1693fccf0f14f822c703abcda79",
+    "bd4166381200a4873d9cca6489f3ea43a36d5526e9419ab71b5ba01d21513a30755ad8d0d3b4250623468a7d16ed273d1de8be3267c5145938261dfd6b21b3e45858f8d9bb1650d9f707ff47ff213e7222c92cb8b6fb0b4ae60961d7c0d212bf68ca60a0ceeddb23638e8627778d6f7267b320b49ec399e1bd6a7a71080dc8e31d9535b520c24ea832ea9309e659b15471e297b050c06f8f4e47c3bc40f7b297ed5474a807d484c2e3328d5838c46ac4a7be1e6086ea57033c9ae2ec655153ddfdb2ca847a5324fa45eaf6ec11208e6d597a756d4661294f305f9a1d219c3309771b47612833342513e0cd3caa7c8ab0aa7c697d63a9d9a3d99250ff5ced4c1a",
+    "3788b81cd74c4763ad337b6b3124e4b0a3e3693f7bf191cc5ce584ccc021e9a94dae74546fad3678848b18d2726e159adb11bca9b0b96f888bd559425ec9201735418b606bb24e9dc740fd825f442792ac1a0cc613087bb30bf9aa3636d2d74ef49905ef3c58a8a479335518920be3cbd7ea94ab8a943bb78514e5c615c1b020a5ec710ff59eee3b240696ac900a581b9717edaebbce1c19219b25f0cbd596cb92d77a70baa8900d64e0b6b0c0490d76d043e0d964a3f6c6335f4891cc0d26a2a6e56dbc020915b51bc30dc22e4f64bd7a8deaf9f1a7e3ad6450328f7cf02c599fb6467f6e7643243a2cec21c47c767cf4031f836621172214fa8b2cd684d048",
+]
+
+test let BY_PSS: [3]str = [
+    "0a25d3e3226a6d7c76b518eb8ebd8e07d19b9b4c7eb4ba9de76dd691b729992e035c204632b6323f7293264c9f8ae017dfaf8748288b8093721561e43de4e92d992e944ebef87d66ecb18743b0fc500565d65d4ddccb6a3b8500aa28fda600dcedfa5f2107ea654eb58e8ca77940d976619e62dbabde2568c0cca6131ed93d82532e16aeceaa89e0092297d793ed39bc60f4774bd6296f2a85c4eb0a2fcb5ff6a960863bbe57761082afc5f8dc07c8433701075d04bf23380ed27dddceaa0c0901422cea75937fad1fe81fa437f16dd17e83b43ed68124049512b859270a4ff7ec75d1961b14a08657417f95f56f4cac23df5074171fb0efa71aff1ee5cd4746",
+    "886db3ca64579cb5c6256b483dac2467a3eba93f859be7eb48524751fdbb6c146d95f4ae841b9e00e49980ee7bc6e03684036c185aa8d047c4151769e6cad9bd18cdfcf425b4d17532b7fa28fb4ebf821181aebfbac452aaa2a704b2b069132303bc91d33bf5bd89ac732639fa3fd9d0967d13c2e826e2f2908adc4e52b2bb362a14b26836356c427f7b516d47e3c525eac945ea3f670ca0459c0a7fd04b53e7c0f09758ee1283f55a839d3c49dd5e3ddccbd6748d2290965e86bbf212a089db4cec8bb49fb2abc519aca5646697d55d97242bddc8367d539f660e90e16f5f080f98e2111233a72ab14de770cbb015828124cd9a3b78cdc2193c2a650e63b2e2",
+    "2d5d554e11fa5f09c22af95bf5720b9cd4d0b2b9af8888651c2118386cdba01d056627a84f432c618f9948041312096572ad72edfa0b7292bc429a795be619ce103cf5d9d8f373833f8e884441b8c6b7965dd337166843c22432b98824d72345c7f2c85b38d21711d954b6be4c22ec4877115ebcc1badf1cbdd3fa9c7083a0ba9f9bcaf00a29814dfc425a35b11f6466a73a2b54a2815984292ba925b0be9b116bfc927091eda0df22bab6903db2f498d4228d5e6e6604992c2e920d8ab964056d288d273d81a92ab5b9ee0d1d9d67ed0f7715bb01026918c14b5805b254239484b0fadbfb527369d31fcd958c6621b844c8aa12dd3c0fd055b349318a090c52",
+]
+
+test let BY_OAEP: str = "0d9a193cf4d3c90c3452c81e594a2ea2ecec751e560acfa2a75cb9698b1b29cd8b4fa27b9903368c1201fdf8f1494c4471d3911674df74a0b7f7dba6a80d23c76f5377f9fb2c2d5b1260a2e805fd2ced38ad0270c4dc2692656a54ecc38848a2a46608d2e8d2c596f11111ccb4a3ada1c2cee9e5fb33c05206705a0289ee7dd60029f194826c124fa9a0474f17b87f94a7c4ea6cf811c1d105f26597f66ba9f9fb70decaf840bf2b809f765b51ac11b32819b4317c4b4234093beededbba85cedb796ca0cdfe96629c5189bf1f2b028ed3cae1509a5d486e73432a39590bce23eeb5170c6726a03338faebeb16c71eee54c28d66c949dd38dbcc92fa7e20244e"
+
+test let BY_OAEP_SHA1: str = "4028e064ff6691ce6cfc7d21f04d5e296aede57b653b82266fd4ff84d7d4a458f57ec2ab0361391dcca48157284d5995e3df290e3758ef0b4c71877afedd61cb449302860ffbc39e8b5616fcda053a9e65ae218c44827f5317371b4770bf5467f680122b56a687b65cdb3943a01ae995b2f04d0f9ca2ab34a3367b9b74dff8d583e13f5d8eafa5dafe93d240eb96ead5cc2825af528b772a4d09850d195d29f9173e8bfc99b16e0f56b28dda6ef8f863ef6be5eed3cd53bb14049d0d60729b739f9305483d63aecbdd3a16ebbf10e52b7fd39a42fb05f5600f0615296f16ac4bed6ea147f36a585c3253a7d44cd860971741bb239a2d0794e55ba39af68b9bcf"
+
+test "OpenSSL's signatures of both kinds and three sums, and none as another" {
+    var arena = mem.Arena.pages(65536)
+    defer arena.destroy()
+    loop text in [THEIR_PUBLIC, THEIR_PUBLIC_1][..] {
+        var p = try Public.read(^text[..])
+        defer p.free()
+        assert(p.size == 256 && str.trim(p.pem(&arena)) == THEIR_PUBLIC)
+        loop i in 0..3 {
+            let a = try hex.decode(BY_PKCS1[i], &arena)
+            let b = try hex.decode(BY_PSS[i], &arena)
+            assert(p.right_pkcs1[SHA256]("a message", a) == (i == 0) && p.right_pss[SHA256]("a message", b) == (i == 0))
+            assert(p.right_pkcs1[SHA384]("a message", a) == (i == 1) && p.right_pss[SHA384]("a message", b) == (i == 1))
+            assert(p.right_pkcs1[SHA512]("a message", a) == (i == 2) && p.right_pss[SHA512]("a message", b) == (i == 2))
+        }
+        let a = try hex.decode(BY_PKCS1[0], &arena)
+        let b = try hex.decode(BY_PSS[0], &arena)
+        assert(!p.right_pss[SHA256]("a message", a) && !p.right_pkcs1[SHA256]("a message", b))
+        assert(!p.right_pkcs1[SHA256]("a messagf", a) && !p.right_pss[SHA256]("a messagf", b))
+        assert(!p.right_pkcs1[SHA256]("a message", a[1..]) && !p.right_pkcs1[SHA256]("a message", ""))
+        a[100] ^= 1
+        b[100] ^= 1
+        assert(!p.right_pkcs1[SHA256]("a message", a) && !p.right_pss[SHA256]("a message", b))
+    }
+}
+
+test fn is_forged[H: i64](k: *Key, sealed: []u8, label: []u8) -> bool {
+    var arena = mem.Arena.pages(4096)
+    defer arena.destroy()
+    let _ = k.unlock[H](sealed, label, &arena) catch |e| {
+        return e == OpenErr.Forged
+    }
+    return false
+}
+
+// `abc` filled up right, and one whose filling has no end, both by hand.
+test let FILLED: str = "0b5668964c6bda032e3bcd814e144d7facc5f3cf61aa94aaa0c4a84230e6d5c53238a58ead52395419e241a5655f5860fbf9e8f1a38c593d302b77a645147506cbeb6913afbdee7b8a729533ae8fe2da053877aaf07942ae329a064a363952605a7b5b1fbda2023d621db582ff45a982e6864daac278b0214edbc48e79a5e8cfa6d8d1a12eddc2a5e0739a1d78c3ba410d82b3455334563736774440bf433fa9c9961acfb2e7ee29ab3d32e5e6e9ab93d9f87aacca943987dbbea575bb09125ad6036ea600c4edfd5ef488a8262d996c35ee779cfb406a625b22fbc43c58130f38f30c9913f2cb21f4ff0898454e4ae33541ec11ed24a124b41ef0b0403fdb0c"
+
+test let ENDLESS: str = "087703a0dad6b0a8f69db7bbd63449e7461bbda9f8e3576de968a7473b86cbf32b16412d906dadb66a62f95b50169a5f312ec1608ad43834941aceaea34a7e15fd386522440d7f286ed4b53129971c15f7d56821e93d0a79492cb60ec9a2a59daac9bec577ed4a87c14b2f318965f8812aed327ca8bb9c460d88d13ffe32b581a63cee93cf3f71479d38d36a439b2521fc373f56b193c03ceba3d9bf2cc7db6165d05813085a31df9bf8b40a80dd34905d20e9fbe97578e30560c7f3840e233f6c440e9264c3d30171107a10d83608156cdc07a0d4d7c25379bcc2109ea369e89d38e7a261cdd5fdb4396e4e841e4e8913685d0022ea051745e539d2731b78fb"
+
+test "a text whose filling has no end, which Windows takes for an empty one" {
+    var arena = mem.Arena.pages(65536)
+    defer arena.destroy()
+    var k = try Key.read(^PKCS8[..])
+    defer k.free()
+    assert((try k.unlock[SHA256](try hex.decode(FILLED, &arena), "", &arena)) as str == "abc")
+    assert(is_forged[SHA256](&k, try hex.decode(ENDLESS, &arena), ""))
+}
+
+test "nothing at all is not locked" expects panic("nothing at all") {
+    var arena = mem.Arena.pages(65536)
+    var p = try Public.read(^THEIR_PUBLIC[..])
+    let _ = p.lock[SHA256]("", "", &arena)
+}
+
+test "OpenSSL's key in both forms signs as it does, and opens what it locked" {
+    var arena = mem.Arena.pages(65536)
+    defer arena.destroy()
+    loop text in [PKCS1, PKCS8][..] {
+        var k = try Key.read(^text[..])
+        defer k.free()
+        // Not OpenSSL's letter for letter, whose private exponent is another that is right, too.
+        let file = k.pem(&arena)
+        var again = try Key.read(^file[..])
+        defer again.free()
+        assert(again.pem(&arena) == file)
+        assert(hex.encode(again.sign_pkcs1[SHA256]("a message", &arena), &arena) == BY_PKCS1[0])
+        var p = k.public()
+        defer p.free()
+        assert(str.trim(p.pem(&arena)) == THEIR_PUBLIC)
+        assert(hex.encode(k.sign_pkcs1[SHA384]("a message", &arena), &arena) == BY_PKCS1[1])
+        assert(p.right_pss[SHA512]("mine", k.sign_pss[SHA512]("mine", &arena)))
+        let a = try k.unlock[SHA256](try hex.decode(BY_OAEP, &arena), "", &arena)
+        let b = try k.unlock[SHA1](try hex.decode(BY_OAEP_SHA1, &arena), "", &arena)
+        assert(a as str == "a key" && b as str == "a key")
+        let most = [7 as u8; 190]
+        let sealed = p.lock[SHA256](most[..], "for", &arena)
+        let back = try k.unlock[SHA256](sealed, "for", &arena)
+        assert(back as str == most[..] as str)
+        assert(is_forged[SHA256](&k, sealed, "far") && is_forged[SHA1](&k, sealed, "for") && is_forged[SHA256](&k, sealed[1..], "for"))
+        sealed[255] ^= 1
+        assert(is_forged[SHA256](&k, sealed, "for"))
+    }
+}
+
+test "a key of our own, from its two numbers" {
+    var arena = mem.Arena.pages(65536)
+    defer arena.destroy()
+    var k = Key.new(2048)
+    defer k.free()
+    var room: [1200]u8 = [0; 1200]
+    var p = k.public()
+    defer p.free()
+    // Behind the names of the file: the two numbers.
+    let b = der.bytes_of(^p.pem(&arena)[..], room[..])
+    var again = try Public.of(b[b.len - 262..b.len - 5], [0 as u8, 1, 0, 1][..])
+    defer again.free()
+    assert(again.size == 256 && again.right_pkcs1[SHA256]("m", k.sign_pkcs1[SHA256]("m", &arena)))
+}
+
+// 1 for one that cannot be read, 2 for one of another kind.
+test fn why(text: str) -> i64 {
+    var k = Key.read(^text[..]) catch |e| {
+        return if e == KeyErr.Unreadable { 1 } else { 2 }
+    }
+    k.free()
+    return 0
+}
+
+test "what is no key, and what is another" {
+    var arena = mem.Arena.pages(65536)
+    defer arena.destroy()
+    assert(why(SMALL) == 2)
+    assert(why(THEIR_PUBLIC) == 1 && why("") == 1 && why(PKCS1[0..900]) == 1)
+    // Primes that do not make the number.
+    var room: [2600]u8 = [0; 2600]
+    let b = der.bytes_of(^PKCS1[..], room[..])
+    b[200] ^= 1
+    var k = Key.read(b) catch |e| {
+        assert(e == KeyErr.Unreadable)
+        Key { handle: null, size: 0 }
+    }
+    defer k.free()
+    assert(k.handle == null)
+    var n: [256]u8 = [255; 256]
+    loop e in ["", "\x01", "\x02"][..] {
+        var p = Public.of(n[..], ^e[..]) catch {
+            continue
+        }
+        p.free()
+        assert(false)
+    }
+}
+
+test "nothing is signed by SHA-1" expects panic("SHA1") {
+    var p = Public { handle: null, size: 256 }
+    let _ = p.right_pkcs1[SHA1]("m", "s")
+}
+
+test var seen: u8 = 0
+
+test fn looked_at(k: *[64]u8) {
+    let n: [64]u8 = [7; 64]
+    seen ^= is_product(n[..], k[0..32], k[32..64]) as u8
+}
+
+test "whether two primes make a modulus tells nothing of them by time" {
+    let keys = steady.some[64]()
+    assert(steady.same(looked_at, keys[..]))
+}

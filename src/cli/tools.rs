@@ -217,6 +217,8 @@ pub(super) fn doc(inv: &Invocation) -> Outcome {
 /// A folder's module list: printed, written to `-o`, or put between the folder's markers in the
 /// file `--into` names (`<!-- begin: strata doc NAME -->` and `<!-- end: strata doc NAME -->`).
 fn doc_index(inv: &Invocation, dir: &Path) -> Outcome {
+    // A folder with nothing to list is a slip, as it is for `lint`.
+    let files = sources(inv)?.0;
     let list = crate::docgen::module_index(dir).map_err(Failure::failed)?;
     if let Some(into) = inv.value("--into") {
         let name = dir
@@ -237,7 +239,7 @@ fn doc_index(inv: &Invocation, dir: &Path) -> Outcome {
     }
     match inv.value("-o") {
         Some(out) => {
-            keep_what_is_read(&[Path::new(out)], sources(inv)?.0.iter().map(PathBuf::as_path))?;
+            keep_what_is_read(&[Path::new(out)], files.iter().map(PathBuf::as_path))?;
             write_file(Path::new(out), list.as_bytes())?;
             inv.report.status("Wrote", format!("module list to {out}"));
         }

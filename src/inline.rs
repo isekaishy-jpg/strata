@@ -466,7 +466,9 @@ fn cost(f: &IrFn, stops: &Stops) -> Cost {
             _ => return Cost::Never,
         }
     }
-    if !returns || cold > COLD {
+    // In a `--debug` build a function with a check stays a call: a breakpoint in it is at one place.
+    let most_cold = if stops.trace_stop.is_some() { 0 } else { COLD };
+    if !returns || cold > most_cold {
         Cost::Never
     } else if f.instead.is_some_and(|i| i.written_in()) {
         Cost::At(0)
@@ -502,19 +504,7 @@ fn head(f: &IrFn, graph: &Graph) -> Option<IrFn> {
     let Terminator::Branch { cond, then_bb, else_bb } = first.term else { return None };
     let light = |b: &BasicBlock| {
         b.instrs.iter().map(instruction_cost).sum::<usize>() <= HEAD
-            && b.instrs.iter().all(|i| {
-                !matches!(
-                    i,
-                    Instr::Store { .. }
-                        | Instr::MemCopy { .. }
-                        | Instr::MemZero { .. }
-                        | Instr::Call { .. }
-                        | Instr::CallExtern { .. }
-                        | Instr::CallIndirect { .. }
-                        | Instr::Intrinsic { .. }
-                        | Instr::SlotAddr { .. }
-                )
-            })
+            && !b.instrs.iter().any(|i| crate::joined::writes_memory(i) || matches!(i, Instr::SlotAddr { .. }))
     };
     let at_once = |b: BlockId| light(&f.blocks[b]) && matches!(f.blocks[b].term, Terminator::Ret(_));
     if !light(first) || first.instrs.is_empty() || f.params.iter().any(|&(p, _)| writes(f, p)) {
@@ -552,10 +542,12 @@ fn head(f: &IrFn, graph: &Graph) -> Option<IrFn> {
         ],
         vreg_types: types,
         slots: Vec::new(),
+        scopes: Vec::new(),
         name: f.name.clone(),
         params: f.params.clone(),
         ..*f
     };
+    out.blocks.iter_mut().flat_map(|b| &mut b.instrs).for_each(|i| if let Instr::Pos { scope, .. } = i { *scope = 0 });
     compact(&mut out);
     Some(out)
 }
@@ -650,8 +642,8 @@ fn write_in_calls(f: &mut IrFn, inside: &Inside, most: usize) -> bool {
         }
         let mut now: Vec<Instr> = Vec::with_capacity(b.instrs.len());
         for ins in b.instrs {
-            if let Instr::Pos { file, line, col, called_from } = ins {
-                here = Some((file, line, col, called_from));
+            if let Instr::Pos { file, line, col, called_from, scope } = ins {
+                here = Some((file, line, col, called_from, scope));
             }
             let body = match &ins {
                 Instr::Call { fn_id, args, .. } => {
@@ -677,6 +669,12 @@ fn write_in_calls(f: &mut IrFn, inside: &Inside, most: usize) -> bool {
                 });
                 f.slots.push(StackSlot { id: f.slots.len(), local, ..s.clone() });
             }
+            // What can be named in it: its own, and what the caller can name where the call is.
+            let around = here.map_or(0, |h| h.4);
+            let mut scopes = vec![around];
+            for s in body.scopes.iter().skip(1) {
+                scopes.push(f.scope_in(scopes[s.up as usize], s.slot.map(|s| s + slot_base)));
+            }
             let mut map = vec![usize::MAX; body.vreg_types.len()];
             for ((p, _), (a, _)) in body.params.iter().zip(&args) {
                 map[*p] = *a;
@@ -695,14 +693,18 @@ fn write_in_calls(f: &mut IrFn, inside: &Inside, most: usize) -> bool {
             let after = base + body.blocks.len();
             if whole {
                 out.push(BasicBlock { id: 0, instrs: std::mem::take(&mut now), term: Terminator::Jump(base) });
+                // It begins with what it is given, which is the call's: where nothing is left of the block
+                // before, that goes, and the call's place with it (BUG 882).
+                now.extend(here.map(|(file, line, col, called_from, scope)| Instr::Pos { file, line, col, called_from, scope }));
             }
             for b in &body.blocks {
                 for i in &b.instrs {
                     let mut i = i.clone();
                     remap_uses(&mut i, &map);
                     remap_def_and_slot(&mut i, &map, slot_base);
-                    if let Instr::Pos { called_from, .. } = &mut i {
-                        *called_from = here.map(|(file, line, _, from)| from.unwrap_or((file, line)));
+                    if let Instr::Pos { called_from, scope, .. } = &mut i {
+                        *called_from = here.map(|(file, line, _, from, _)| from.unwrap_or((file, line)));
+                        *scope = scopes[*scope as usize];
                     }
                     now.push(i);
                 }
@@ -725,8 +727,8 @@ fn write_in_calls(f: &mut IrFn, inside: &Inside, most: usize) -> bool {
                 }
             }
             // What follows is the caller's again.
-            if let Some((file, line, col, called_from)) = here {
-                now.push(Instr::Pos { file, line, col, called_from });
+            if let Some((file, line, col, called_from, scope)) = here {
+                now.push(Instr::Pos { file, line, col, called_from, scope });
             }
         }
         let old = |t: BlockId| OLD + t;
@@ -811,6 +813,7 @@ fn compact(f: &mut IrFn) {
     }
     f.vreg_types = types;
     f.slots = kept;
+    f.scopes.iter_mut().for_each(|s| s.slot = s.slot.map(|s| slots[s]).filter(|&s| s != NONE));
 }
 
 /// What memory a function touches, where it is only its own, data nothing writes, and what some of its
@@ -887,11 +890,11 @@ fn touches(f: &IrFn, known: Seen, read_only: &HashMap<GlobalId, &IrGlobal>) -> T
     for b in &f.blocks {
         for ins in &b.instrs {
             let fine = match ins {
-                Instr::Load { addr, .. } => touched(*addr, false),
+                Instr::Load { addr, .. } | Instr::WideLoad { addr, .. } | Instr::LoadWhere { addr, .. } => touched(*addr, false),
                 // Its own address given away could be written through later.
                 Instr::Store { addr, val, .. } => touched(*addr, true) && !own(*val),
                 Instr::MemCopy { dst, src, .. } => touched(*dst, true) && touched(*src, false),
-                Instr::MemZero { dst, .. } => touched(*dst, true),
+                Instr::MemZero { dst: addr, .. } | Instr::WideStore { addr, .. } | Instr::StoreWhere { addr, .. } => touched(*addr, true),
                 Instr::Call { fn_id, args, .. } => known
                     .finished(*fn_id)
                     .and_then(|g| g.touched.as_ref())

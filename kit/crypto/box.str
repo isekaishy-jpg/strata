@@ -1,0 +1,468 @@
+//! Sending something that only one other can read, of whom nothing is needed but the public half of their key: one text in one call, or many in order.
+//! Where both sides have the same key already, `kit.crypto.seal` is the one.
+//!
+//!     var mine = box.X25519.new()                                    // keep `mine.secret`; `mine.public`, 32 bytes, is for everybody
+//!     defer mine.wipe()
+//!
+//!     let sealed = box.seal(&theirs, text, "letter", "", alloc) catch { ... }          // who sends: `theirs` is their public half
+//!     let text = box.open(&mine, sealed, "letter", "", alloc) catch { ... }            // who receives: `Forged` if it is anything else
+//!
+//!     var to = box.Sender.new(&theirs, "backup") catch { ... }       // many: send `to.start` first, then each as it comes
+//!     let one = to.seal(part, "", alloc)
+//!     var from = box.Receiver.new(&mine, &start, "backup") catch { ... }
+//!     let part = from.open(one, "", alloc) catch { ... }
+//!
+//! **What is promised.** Only who has the secret half learns more than the length. What was altered, or sealed for something else, is `Forged`, and so is one of many that comes out of its turn,
+//! twice, or after one that is missing. Time and places tell nothing of the key or the text. **What is not:** who sent it, for anybody can, with a public half:
+//! let them sign it with `kit.crypto.sign`, their own public half and the receiver's with it. Nor that `box.seal`'s text is new, nor that `Sender`'s last was the last: say in the text or its header which that is.
+//! And whoever gets the secret half one day reads all that was sent before, as would a quantum computer, should there be one: X25519 does not stand against that.
+//!
+//! `info` is what this is for, and both sides name the same. `header` is what goes with one text and is not hidden: whoever opens has to know it. Either may be empty.
+//!
+//! It is HPKE (RFC 9180) in its base mode, with X25519, HKDF-SHA256 and ChaCha20-Poly1305: suite 0x0020, 0x0001, 0x0003. What `seal` gives is the 32 bytes of `start`, as others call `enc`, the text
+//! as long as it is, and a tag of 16 bytes. It asks nothing of the processor.
+//!
+//! i5-9600K: a short text sealed in 166 us and opened in 89, which is two exchanges and one; for long ones 1 us more for each KB. Of many, only `new` costs that.
+
+use std.hmac
+use std.math
+use std.mem
+use std.rand
+use kit.crypto.raw.chacha
+use kit.crypto.raw.wipe
+use kit.crypto.raw.x25519
+
+up type BoxErr =
+    /// Not what was sealed, for this key, this `info`, this header, and in this place.
+    | Forged
+    /// A public half that nobody honest has: whatever secret is used with it, what comes out is known.
+    | BadKey
+
+let START: i64 = 32
+
+let TAG: i64 = 16
+
+/// How many bytes `seal` adds to a text; `Sender.seal` adds 16.
+up let MORE: i64 = START + TAG
+
+/// Somebody's key, both halves.
+up type X25519 = {
+    secret: [32]u8,
+    public: [32]u8,
+}
+
+/// Of a secret half that was kept.
+up fn X25519.of(secret: *[32]u8) -> X25519 {
+    return X25519 { secret: secret.*, public: x25519.public(secret) }
+}
+
+/// A new one, which nobody can guess.
+up fn X25519.new() -> X25519 {
+    var secret: [32]u8 = [0; 32]
+    rand.fill_secure(secret[..])
+    let k = X25519.of(&secret)
+    wipe.bytes(secret[..])
+    return k
+}
+
+/// Puts zeros where the secret half was.
+up fn X25519.wipe(k: *X25519) {
+    wipe.bytes(k.secret[..])
+}
+
+// ---------------------------------------------------------------------------------
+// The keys of HPKE, sections 4 and 5
+// ---------------------------------------------------------------------------------
+
+let KEM: str = "KEM\x00\x20"
+
+let ALL: str = "HPKE\x00\x20\x00\x01\x00\x03"
+
+fn extract(suite: str, salt: []u8, label: str, secret: []u8) -> [32]u8 {
+    var m = hmac.HmacSha256.new(salt)
+    m.update("HPKE-v1")
+    m.update(^suite[..])
+    m.update(^label[..])
+    m.update(secret)
+    return m.finish()
+}
+
+fn expand(suite: str, key: *[32]u8, label: str, info: []u8, out: []u8) {
+    let keyed = hmac.HmacSha256.new(key[..])
+    let long: [2]u8 = [(out.len >> 8) as u8, out.len as u8]
+    var part: [32]u8 = [0; 32]
+    var number: [1]u8 = [1]
+    var at = 0
+    loop at < out.len {
+        var m = keyed
+        if at > 0 {
+            m.update(part[..])
+        }
+        m.update(long[..])
+        m.update("HPKE-v1")
+        m.update(^suite[..])
+        m.update(^label[..])
+        m.update(info)
+        m.update(number[..])
+        part = m.finish()
+        let n = math.min(out.len - at, 32)
+        mem.copy_bytes(^out[at], ^part[0], n)
+        at += n
+        number[0] +%= 1
+    }
+    wipe.bytes(part[..])
+}
+
+// What both sides hold: the key of the texts, what their nonces are made of, how many there were, and of what other keys come.
+type Shared = {
+    key: [32]u8,
+    nonce: [12]u8,
+    more: [32]u8,
+    count: u64 = 0,
+}
+
+// Of what the exchange gave, both public halves, and what it is for.
+fn Shared.of(both: *[32]u8, start: *[32]u8, theirs: *[32]u8, info: []u8) -> Shared {
+    var halves: [64]u8 = [0; 64]
+    (^halves[0] as *[32]u8).* = start.*
+    (^halves[32] as *[32]u8).* = theirs.*
+    var k = extract(KEM, ^""[..], "eae_prk", both[..])
+    var first: [32]u8 = [0; 32]
+    expand(KEM, &k, "shared_secret", halves[..], first[..])
+    // Mode 0, and no key that both had before.
+    var context: [65]u8 = [0; 65]
+    (^context[1] as *[32]u8).* = extract(ALL, ^""[..], "psk_id_hash", ^""[..])
+    (^context[33] as *[32]u8).* = extract(ALL, ^""[..], "info_hash", info)
+    k = extract(ALL, first[..], "secret", ^""[..])
+    var s = Shared { key: [0; 32], nonce: [0; 12], more: [0; 32] }
+    expand(ALL, &k, "key", context[..], s.key[..])
+    expand(ALL, &k, "base_nonce", context[..], s.nonce[..])
+    expand(ALL, &k, "exp", context[..], s.more[..])
+    wipe.bytes(k[..])
+    wipe.bytes(first[..])
+    return s
+}
+
+// The nonce of the text whose turn it is: its number, the highest byte first, in the last eight.
+fn Shared.turn(s: *Shared) -> [12]u8 {
+    var n = s.nonce
+    loop i in 0..8 {
+        n[4 + i] ^= (s.count >> (56 - 8 * i) as u64) as u8
+    }
+    return n
+}
+
+fn Shared.secret(s: *Shared, name: []u8, out: []u8) {
+    if out.len > 8160 {
+        panic("box: 8,160 bytes at the most come of one name")
+    }
+    expand(ALL, &s.more, "sec", name, out)
+}
+
+fn Shared.wipe(s: *Shared) {
+    wipe.bytes((s as ^u8)[0..sizeof(Shared)])
+}
+
+// ---------------------------------------------------------------------------------
+// Who sends
+// ---------------------------------------------------------------------------------
+
+up type Sender = {
+    /// What the other needs before the first text, 32 bytes. It is no secret.
+    start: [32]u8,
+    shared: Shared,
+}
+
+// With a key for this once that is given, as the examples of the standard want it.
+fn Sender.by(once: *[32]u8, theirs: *[32]u8, info: []u8) -> Sender ! BoxErr {
+    var both = match x25519.shared(once, theirs) {
+        null => return err(BoxErr.BadKey)
+        b => b
+    }
+    var start = x25519.public(once)
+    let s = Sender { start, shared: Shared.of(&both, &start, theirs, info) }
+    wipe.bytes(both[..])
+    return ok(s)
+}
+
+/// To whoever has the other half of `theirs`. `BadKey` if that is no good.
+up fn Sender.new(theirs: *[32]u8, info: []u8) -> Sender ! BoxErr {
+    var once: [32]u8 = [0; 32]
+    rand.fill_secure(once[..])
+    let s = Sender.by(&once, theirs, info)
+    wipe.bytes(once[..])
+    return s
+}
+
+/// The next text sealed, 16 bytes longer than it is, at the front of `to`, which has room for it and is where `text` lies or apart from it: those bytes.
+up fn Sender.seal_into(s: *Sender, text: []u8, header: []u8, to: []u8) -> []u8 {
+    let n = text.len
+    if to.len < n + TAG {
+        panic("box: `to` has no room for the tag")
+    }
+    let nonce = s.shared.turn()
+    (^to[n] as *[16]u8).* = chacha.seal(&s.shared.key, &nonce, header, text, to[0..n])
+    s.shared.count += 1
+    return to[0..n + TAG]
+}
+
+/// The next text sealed, 16 bytes longer than it is, in bytes of `alloc`.
+up fn Sender.seal(s: *Sender, text: []u8, header: []u8, alloc: mem.Allocator) -> []u8 {
+    let n = text.len + TAG
+    return s.seal_into(text, header, mem.alloc_bytes(alloc, n)[0..n])
+}
+
+/// Fills `out`, 8,160 bytes at the most, with a key for something else that the other side comes to as well, by the same name.
+up fn Sender.secret(s: *Sender, name: []u8, out: []u8) {
+    s.shared.secret(name, out)
+}
+
+up fn Sender.wipe(s: *Sender) {
+    s.shared.wipe()
+}
+
+// ---------------------------------------------------------------------------------
+// Who receives
+// ---------------------------------------------------------------------------------
+
+up type Receiver = {
+    shared: Shared,
+}
+
+/// Of the other's `start` and the same `info`. That it is another's shows only at the first text.
+up fn Receiver.new(mine: *X25519, start: *[32]u8, info: []u8) -> Receiver ! BoxErr {
+    var both = match x25519.shared(&mine.secret, start) {
+        null => return err(BoxErr.BadKey)
+        b => b
+    }
+    let r = Receiver { shared: Shared.of(&both, start, &mine.public, info) }
+    wipe.bytes(both[..])
+    return ok(r)
+}
+
+/// The text of the next, 16 bytes shorter, at the front of `to`, which has room for it and is where `sealed` lies or apart from it. After `Forged`, `to` is as it was,
+/// and the same turn is still to come.
+up fn Receiver.open_into(r: *Receiver, sealed: []u8, header: []u8, to: []u8) -> []u8 ! BoxErr {
+    let n = sealed.len - TAG
+    if n < 0 {
+        return err(BoxErr.Forged)
+    }
+    let nonce = r.shared.turn()
+    if !chacha.open(&r.shared.key, &nonce, header, sealed[0..n], sealed[n..], to) {
+        return err(BoxErr.Forged)
+    }
+    r.shared.count += 1
+    return ok(to[0..n])
+}
+
+/// The text of the next, in bytes of `alloc`, which gets them back if it is `Forged`.
+up fn Receiver.open(r: *Receiver, sealed: []u8, header: []u8, alloc: mem.Allocator) -> []u8 ! BoxErr {
+    let n = sealed.len - TAG
+    if n < 0 {
+        return err(BoxErr.Forged)
+    }
+    let to = mem.alloc_bytes(alloc, n)[0..n]
+    let text = r.open_into(sealed, header, to) catch |e| {
+        mem.free_array(alloc, to.ptr, n)
+        return err(e)
+    }
+    return ok(text)
+}
+
+/// As `Sender.secret`.
+up fn Receiver.secret(r: *Receiver, name: []u8, out: []u8) {
+    r.shared.secret(name, out)
+}
+
+up fn Receiver.wipe(r: *Receiver) {
+    r.shared.wipe()
+}
+
+// ---------------------------------------------------------------------------------
+// One text
+// ---------------------------------------------------------------------------------
+
+/// `text` sealed for whoever has the other half of `theirs`, `MORE` bytes longer than it is, in bytes of `alloc`.
+up fn seal(theirs: *[32]u8, text: []u8, info: []u8, header: []u8, alloc: mem.Allocator) -> []u8 ! BoxErr {
+    var s = try Sender.new(theirs, info)
+    let n = text.len + MORE
+    let to = mem.alloc_bytes(alloc, n)[0..n]
+    (^to[0] as *[32]u8).* = s.start
+    let _ = s.seal_into(text, header, to[START..])
+    s.wipe()
+    return ok(to)
+}
+
+/// The text of what `seal` gave, in bytes of `alloc`.
+up fn open(mine: *X25519, sealed: []u8, info: []u8, header: []u8, alloc: mem.Allocator) -> []u8 ! BoxErr {
+    if sealed.len < MORE {
+        return err(BoxErr.Forged)
+    }
+    var r = try Receiver.new(mine, ^sealed[0] as *[32]u8, info)
+    let text = r.open(sealed[START..], header, alloc)
+    r.wipe()
+    return text
+}
+
+test use std.hex
+test use std.testing
+test use kit.crypto.steady
+
+test fn is(b: []u8, h: str) -> bool {
+    var room: [256]u8 = [0; 256]
+    hex.encode_into(b, room[..])
+    return room[0..2 * b.len] as str == h
+}
+
+test fn told[N: i64](s: str) -> [N]u8 {
+    var b: [N]u8 = [0; N]
+    let _ = hex.decode_into(s, b[..]) catch {
+        return b
+    }
+    return b
+}
+
+test "what RFC 9180 shows in A.2.1" {
+    let info = ^"Ode on a Grecian Urn"[..]
+    let text = ^"Beauty is truth, truth beauty"[..]
+    var mine = X25519.of(&told[32](
+        "8057991eef8f1f1af18f4a9491d16a1ce333f695d4db8e38da75975c4478e0fb",
+    ))
+    assert(is(mine.public[..], "4310ee97d88cc1f088a5576c77ab0cf5c3ac797f3d95139c6c84b5429c59662a"))
+    var once = told[32]("f4ec9b33b792c372c1d2c2063507b684ef925b8c75a42dbcbf57d63ccd381600")
+    var s = try Sender.by(&once, &mine.public, info)
+    assert(is(s.start[..], "1afa08d3dec047a643885163f1180476fa7ddb54c6a8029ea33f95796bf2ac4a"))
+    assert(is(s.shared.key[..], "ad2744de8e17f4ebba575b3f5f5a8fa1f69c2a07f6e7500bc60ca6e3e3ec1c91"))
+    assert(is(s.shared.nonce[..], "5c4d98150661b848853b547f"))
+    assert(is(s.shared.more[..], "a3b010d4994890e2c6968a36f64470d3c824c8f5029942feb11e7a74b2921922"))
+    var r = try Receiver.new(&mine, &s.start, info)
+    var out: [64]u8 = [0; 64]
+    let want = [
+        (0, "Count-0", "1c5250d8034ec2b784ba2cfd69dbdb8af406cfe3ff938e131f0def8c8b60b4db21993c62ce81883d2dd1b51a28"),
+        (1, "Count-1", "6b53c051e4199c518de79594e1c4ab18b96f081549d45ce015be002090bb119e85285337cc95ba5f59992dc98c"),
+        (2, "Count-2", "71146bd6795ccc9c49ce25dda112a48f202ad220559502cef1f34271e0cb4b02b4f10ecac6f48c32f878fae86b"),
+        (4, "Count-4", "63357a2aa291f5a4e5f27db6baa2af8cf77427c7c1a909e0b37214dd47db122bb153495ff0b02e9e54a50dbe16"),
+        (255, "Count-255", "18ab939d63ddec9f6ac2b60d61d36a7375d2070c9b683861110757062c52b8880a5f6b3936da9cd6c23ef2a95c"),
+        (256, "Count-256", "7a4a13e9ef23978e2c520fd4d2e757514ae160cd0cd05e556ef692370ca53076214c0c40d4c728d6ed9e727a5b"),
+    ]
+    loop one in want[..] {
+        let (number, header, sealed) = one
+        s.shared.count = number as u64
+        r.shared.count = number as u64
+        let made = s.seal_into(text, ^header[..], out[..])
+        assert(is(made, sealed))
+        // And where it lies.
+        assert(try r.open_into(made, ^header[..], out[..]) as str == text as str)
+    }
+    var k: [32]u8 = [0; 32]
+    s.secret([], k[..])
+    assert(is(k[..], "4bbd6243b8bb54cec311fac9df81841b6fd61f56538a775e7c80a9f40160606e"))
+    s.secret(^"\x00"[..], k[..])
+    assert(is(k[..], "8c1df14732580e5501b00f82b10a1647b40713191b7c1240ac80e2b68808ba69"))
+    r.secret(^"TestContext"[..], k[..])
+    assert(is(k[..], "5acb09211139c43b3090489a9da433e8a30ee7188ba8b0a9a1ccf0c229283e53"))
+}
+
+test fn forged(r: []u8 ! BoxErr) -> bool {
+    let _ = r catch |e| {
+        return e == BoxErr.Forged
+    }
+    return false
+}
+
+test "one text there and back, and altered in any place" {
+    let a = &testing.alloc
+    var mine = X25519.new()
+    var other = X25519.new()
+    let info = ^"letter"[..]
+    let head = ^"12"[..]
+    loop n in [0, 1, 100, 1000][..] {
+        let text = mem.alloc_bytes(a, n)[0..n]
+        loop i in 0..n {
+            text[i] = (i * 7) as u8
+        }
+        let sealed = try seal(&mine.public, text, info, head, a)
+        assert(sealed.len == n + MORE)
+        let back = try open(&mine, sealed, info, head, a)
+        assert(back as str == text as str)
+        mem.free_array(a, back.ptr, n)
+        loop i in 0..sealed.len {
+            // The top bit of `start` says nothing to X25519, but it goes into the key, too.
+            sealed[i] ^= 0x80
+            assert(forged(open(&mine, sealed, info, head, a)))
+            sealed[i] ^= 0x80
+        }
+        assert(forged(open(&other, sealed, info, head, a)) && forged(open(&mine, sealed, head, head, a)) && forged(open(&mine, sealed, info, info, a)))
+        assert(forged(open(&mine, sealed[0..sealed.len - 1], info, head, a)) && forged(open(
+            &mine,
+            sealed[0..47],
+            info,
+            head,
+            a,
+        )) && forged(open(&mine, [], info, head, a)))
+        mem.free_array(a, sealed.ptr, sealed.len)
+        mem.free_array(a, text.ptr, n)
+    }
+}
+
+test "many go in their order, and one that does not is sent back" {
+    var arena = mem.Arena.new(&testing.alloc)
+    defer arena.destroy()
+    let a = &arena
+    var mine = X25519.new()
+    var s = try Sender.new(&mine.public, [])
+    var r = try Receiver.new(&mine, &s.start, [])
+    let one = s.seal(^"one"[..], [], a)
+    let two = s.seal(^"two"[..], [], a)
+    let three = s.seal(^"three"[..], [], a)
+    assert(forged(r.open(two, [], a)))
+    assert(try r.open(one, [], a) as str == "one")
+    assert(forged(r.open(one, [], a)) && forged(r.open(three, [], a)))
+    assert(try r.open(two, [], a) as str == "two")
+    assert(try r.open(three, [], a) as str == "three")
+    var (k, l) = ([0 as u8; 100], [0 as u8; 100])
+    s.secret(^"answers"[..], k[..])
+    r.secret(^"answers"[..], l[..])
+    assert(k == l && k != [0; 100])
+    s.wipe()
+    r.wipe()
+    mine.wipe()
+    assert(s.shared.key == [0; 32] && r.shared.more == [0; 32] && mine.secret == [0; 32])
+}
+
+test "a public half that nobody honest has" {
+    // Of order 1, 2 and 8.
+    let bad = [
+        told[32]("00"),
+        told[32]("01"),
+        told[32]("e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800"),
+    ]
+    var mine = X25519.new()
+    loop b in bad[..] {
+        var theirs = b
+        let _ = Sender.new(&theirs, []) catch |e| {
+            assert(e == BoxErr.BadKey)
+            let _ = Receiver.new(&mine, &theirs, []) catch |f| {
+                assert(f == BoxErr.BadKey)
+                continue
+            }
+            assert(false)
+            return
+        }
+        assert(false)
+    }
+}
+
+// The exchange is watched in `raw.x25519`, and the cipher in `raw.chacha`: here what lies between.
+test fn keys(b: *[32]u8) {
+    let start: [32]u8 = [9; 32]
+    var s = Shared.of(b, &start, &start, ^"what for"[..])
+    var out: [50]u8 = [0; 50]
+    s.secret(^"more"[..], out[..])
+    s.wipe()
+}
+
+test "nothing is told of the keys" {
+    let secrets = steady.some[32]()
+    assert(steady.same(keys, secrets[..]))
+}
