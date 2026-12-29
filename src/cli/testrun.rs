@@ -17,6 +17,9 @@ use crate::job::{Job, LEFT_OPEN};
 /// How long one test may run before it has failed, unless `--timeout` says.
 pub(super) const DEFAULT_LIMIT: Duration = Duration::from_secs(120);
 
+/// The variables the runner sets for a test program.
+const SET_BY_THE_RUNNER: [&str; 5] = ["STRATA_TEST_RUNNER", "STRATA_TEST_TEMP", "STRATA_TEST_MUTANT", "STRATA_BENCH", crate::project::files::TOLD];
+
 /// How long a test runs before it is reported as slow, while it still runs.
 pub(super) const SLOW: Duration = Duration::from_secs(10);
 
@@ -44,6 +47,8 @@ pub(super) struct TestResult {
     pub time: Duration,
     /// The fixtures it read (`testing.fixture`), as named.
     pub fixtures: Vec<String>,
+    /// The files and folders it made itself, before it read any that was there.
+    pub made: Vec<String>,
     /// The points of the program's code it reached, when the program records them
     /// (`std.testrun.reached`); `None` when it does not.
     pub reached: Option<Vec<u64>>,
@@ -112,6 +117,7 @@ fn run_batch(exe: &Path, indices: &[usize], watch: &mut Watch, results: &mut Vec
                 ended: Ended::NotBegun,
                 time: Duration::ZERO,
                 fixtures: Vec::new(),
+                made: Vec::new(),
                 reached: None,
                 times: None,
                 failure: Some(format!("the program stopped before the test began ({})", run.status)),
@@ -138,7 +144,8 @@ struct ProcessRun {
 /// `\x02T.\n` at the end, and `\x02R<p>,<p>...\n` with the points of the code the test reached when
 /// the program records them; `\x02F<path>\n`, written for each file a test reads (by `std.fs`,
 /// `std.mmap` and `testing.fixture`); `\x02L<path>\n` where it asks whether something is there or how
-/// large it is, `\x02D<path>\n` where it lists a folder and `\x02C<path>\n` where it goes to another
+/// large it is, `\x02D<path>\n` where it lists a folder, `\x02W<path>\n` where it has made a file, `\x02N<path>\n`
+/// where it has made one, or a folder, with nothing there before, and `\x02C<path>\n` where it goes to another
 /// folder, which later paths are taken from; `\x02V<name>\n` for each environment variable it reads;
 /// `\x02S<why>\n` when the test skips itself; `\x02B<fastest> <quarter> <middle> <three quarters>
 /// <rounds>\n`, what a timed bench's runs took, in nanoseconds for all their rounds; and `\x02T!\n` when an error has reached it.
@@ -149,6 +156,8 @@ enum Mark {
     Fixture(String),
     LookedAt(String),
     Listed(String),
+    Made(String),
+    MadeNew(String),
     Moved(String),
     Variable(String),
     Reached(Vec<u64>),
@@ -173,8 +182,8 @@ fn from(folder: &Path, path: String) -> String {
 type OfText = (u8, fn(String) -> Mark);
 
 fn mark(line: &[u8]) -> Option<Mark> {
-    let texts: [OfText; 6] =
-        [(b'F', Mark::Fixture), (b'L', Mark::LookedAt), (b'D', Mark::Listed), (b'C', Mark::Moved), (b'V', Mark::Variable), (b'S', Mark::Skip)];
+    let texts: [OfText; 8] =
+        [(b'F', Mark::Fixture), (b'L', Mark::LookedAt), (b'D', Mark::Listed), (b'W', Mark::Made), (b'N', Mark::MadeNew), (b'C', Mark::Moved), (b'V', Mark::Variable), (b'S', Mark::Skip)];
     for (kind, made) in texts {
         if let Some(text) = line.strip_prefix(&[2, kind]) {
             return Some(made(String::from_utf8_lossy(text).into_owned()));
@@ -259,6 +268,7 @@ fn one_process(exe: &Path, indices: &[usize], watch: &mut Watch, deliver: &mut d
     let mut current: Option<(usize, Vec<u8>, Instant)> = None;
     // The fixtures the test running now has read, and the points it reached.
     let mut fixtures: Vec<String> = Vec::new();
+    let mut made: Vec<String> = Vec::new();
     // The folder the program has gone to, from the one it was started in; none until it does.
     let mut folder = PathBuf::new();
     let mut reached: Option<Vec<u64>> = None;
@@ -366,6 +376,7 @@ fn one_process(exe: &Path, indices: &[usize], watch: &mut Watch, deliver: &mut d
                     told_slow = false;
                     errored = false;
                     fixtures.clear();
+                    made.clear();
                     reached = None;
                     times = None;
                 }
@@ -374,12 +385,20 @@ fn one_process(exe: &Path, indices: &[usize], watch: &mut Watch, deliver: &mut d
                 Some(Mark::Fixture(path)) => note(&mut fixtures, from(&folder, path)),
                 Some(Mark::LookedAt(path)) => note(&mut fixtures, format!("{}{}", super::testcache::LOOKED_AT, from(&folder, path))),
                 Some(Mark::Listed(path)) => note(&mut fixtures, format!("{}{}", super::testcache::LISTED, from(&folder, path))),
+                Some(Mark::Made(path)) => {
+                    let path = from(&folder, path);
+                    // What it read before may have been there before it.
+                    if !["", super::testcache::LOOKED_AT, super::testcache::LISTED].iter().any(|how| fixtures.contains(&format!("{how}{path}"))) {
+                        note(&mut made, path);
+                    }
+                }
+                Some(Mark::MadeNew(path)) => note(&mut made, from(&folder, path)),
                 // The program's, so for the tests after this one too.
                 Some(Mark::Moved(path)) => folder = folder.join(path),
                 // Kept with the files, under a name no file has. The runner's own variables,
                 // which it sets anew for each run, are not what a test depends on.
                 Some(Mark::Variable(name)) => {
-                    if !name.starts_with("STRATA_") {
+                    if !SET_BY_THE_RUNNER.iter().any(|own| own.eq_ignore_ascii_case(&name)) {
                         note(&mut fixtures, format!("{}{name}", super::testcache::VARIABLE));
                     }
                 }
@@ -387,9 +406,9 @@ fn one_process(exe: &Path, indices: &[usize], watch: &mut Watch, deliver: &mut d
                     if let Some((_, out, started)) = current.take() {
                         let time = now.saturating_duration_since(started);
                         began += 1;
-                        let fixtures = std::mem::take(&mut fixtures);
+                        let (fixtures, made) = (std::mem::take(&mut fixtures), std::mem::take(&mut made));
                         let reached = reached.take();
-                        deliver(TestResult { index, output: String::from_utf8_lossy(&out).into_owned(), ended: Ended::Passed, time, fixtures, reached, times: times.take(), failure: None, skipped: None });
+                        deliver(TestResult { index, output: String::from_utf8_lossy(&out).into_owned(), ended: Ended::Passed, time, fixtures, made, reached, times: times.take(), failure: None, skipped: None });
                     }
                 }
                 // The program ends with the test it skips, and is started again for the next.
@@ -402,6 +421,7 @@ fn one_process(exe: &Path, indices: &[usize], watch: &mut Watch, deliver: &mut d
                             ended: Ended::Skipped,
                             time: now.saturating_duration_since(started),
                             fixtures: std::mem::take(&mut fixtures),
+                            made: Vec::new(),
                             reached: reached.take(),
                             times: None,
                             failure: None,
@@ -448,13 +468,13 @@ fn one_process(exe: &Path, indices: &[usize], watch: &mut Watch, deliver: &mut d
         };
         let time = started.elapsed();
         began += 1;
-        deliver(TestResult { index, output: String::from_utf8_lossy(&out).into_owned(), ended, time, fixtures, reached, times: None, failure: Some(status.clone()), skipped: None });
+        deliver(TestResult { index, output: String::from_utf8_lossy(&out).into_owned(), ended, time, fixtures, made, reached, times: None, failure: Some(status.clone()), skipped: None });
     }
     Ok(ProcessRun { began, before: String::from_utf8_lossy(&before).into_owned(), status })
 }
 
 /// How a program ended, from its exit code: a crash is named.
-pub(super) fn describe(code: Option<i32>) -> String {
+pub(crate) fn describe(code: Option<i32>) -> String {
     let Some(code) = code else { return "the program was stopped".to_string() };
     let raw = code as u32;
     match crash_label(raw) {

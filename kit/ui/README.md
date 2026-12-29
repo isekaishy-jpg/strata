@@ -28,8 +28,13 @@ Two sets of modules live here. Desktop programs draw with GDI on `kit.window`; [
 ## A frame
 
 ```strata
-use kit.text.{atlas, label}
-use kit.ui.{draw, input, layout, runtime, template}
+use kit.text.atlas
+use kit.text.label
+use kit.ui.draw
+use kit.ui.input
+use kit.ui.layout
+use kit.ui.runtime
+use kit.ui.template
 
 // The host owns the text context, the glyph atlas, its images and the draw list.
 var lctx = label.Context.new(alloc); defer lctx.free(); lctx.init()

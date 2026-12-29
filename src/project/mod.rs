@@ -566,6 +566,11 @@ impl Project {
 
     /// Every source file under `src`, sorted. None when there is no `src` folder.
     pub fn modules(&self) -> Result<Vec<PathBuf>, String> {
+        Self::files_under(&self.src_dir())
+    }
+
+    /// Every source file under `folder`, sorted. None when it is not there.
+    fn files_under(folder: &Path) -> Result<Vec<PathBuf>, String> {
         fn collect(dir: &Path, way: &Way, out: &mut Vec<PathBuf>) -> Result<(), String> {
             let entries = fs::read_dir(dir).map_err(|e| format!("failed to read {}: {e}", locate::display(dir)))?;
             for entry in entries.flatten() {
@@ -578,17 +583,17 @@ impl Project {
             }
             Ok(())
         }
-        let mut modules = Vec::new();
-        if self.src_dir().is_dir() {
-            collect(&self.src_dir(), &Way::from(&self.src_dir()), &mut modules)?;
+        let mut files = Vec::new();
+        if folder.is_dir() {
+            collect(folder, &Way::from(folder), &mut files)?;
         }
-        modules.sort();
-        Ok(modules)
+        files.sort();
+        Ok(files)
     }
 
     /// Check the project and its tests without making anything. A program is checked from its entry
     /// file, with every other file that has tests. A kit has no single starting point, so every module
-    /// under `src` is checked as one.
+    /// under `src` is checked as one, and with them the files of `tests`.
     pub fn check(&self, base: Option<Libraries>) -> Result<Checked, ProjectError> {
         let (request, modules) = self.check_request(self.libraries(base)?, true)?;
         Ok(self.run_check(&request, modules)?.0)
@@ -602,7 +607,7 @@ impl Project {
     /// The request that checks the project, with its `tests` or without, and how many files it starts
     /// from.
     fn check_request(&self, libraries: Option<Libraries>, tests: bool) -> Result<(BuildRequest, usize), ProjectError> {
-        let starts = match self.entry() {
+        let mut starts = match self.entry() {
             Some(entry) if tests => {
                 let others = self.test_files()?.into_iter().filter(|file| !same_file(file, &entry));
                 std::iter::once(entry.clone()).chain(others).collect()
@@ -616,6 +621,10 @@ impl Project {
                 modules
             }
         };
+        let count = starts.len();
+        if tests && self.entry().is_none() {
+            starts.extend(self.test_files()?.into_iter().filter(|file| !starts.contains(file)).collect::<Vec<_>>());
+        }
         let needs_main = self.package.kind.needs_main();
         // A kit's modules are loaded and checked together, each read and checked once however
         // many of the others import it: one check for each module, each loading what it
@@ -626,7 +635,7 @@ impl Project {
             also: starts[1..].to_vec(),
             ..BuildRequest::new(&starts[0], Product::Check { needs_main, tests })
         };
-        Ok((request, starts.len()))
+        Ok((request, count))
     }
 
     /// Check with `request`: what was found, and what was read to find it.
@@ -645,8 +654,8 @@ impl Project {
         Ok((Checked { modules, warnings, up_to_date: false }, result.inputs))
     }
 
-    /// The source files that hold tests: those under `src`, and the program's entry file
-    /// wherever it is. Each is built and run as its own test program. A file that does not
+    /// The source files that hold tests: those under `src` and in `tests`, and the program's entry
+    /// file wherever it is. Each is built and run as its own test program. A file that does not
     /// parse is included, so that running the tests reports it.
     pub fn test_files(&self) -> Result<Vec<PathBuf>, String> {
         Ok(self.counted_files(false)?.into_iter().map(|(file, _)| file).collect())
@@ -662,9 +671,13 @@ impl Project {
         Ok(counted.filter(|(_, count)| *count != Some(0)).collect())
     }
 
-    /// Every source file: the modules, and the program's entry file wherever it is.
+    /// Every source file: the modules, the suites in `tests`, and the program's entry file wherever it is.
     pub fn sources(&self) -> Result<Vec<PathBuf>, String> {
         let mut sources = self.modules()?;
+        // The shipped kits' `tests` is among their modules.
+        if !self.shipped {
+            sources.extend(Self::files_under(&self.root.join("tests"))?);
+        }
         // A manifest may put the entry file outside `src`; it is a source file all the same.
         if let Some(entry) = self.entry().filter(|entry| entry.is_file())
             && !sources.iter().any(|source| same_file(source, &entry))

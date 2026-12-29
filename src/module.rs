@@ -114,6 +114,9 @@ pub struct Inputs {
     /// Every place an import was looked for and not found, sorted. A file appearing at one of
     /// these would change what an import means without changing any file in `files`.
     pub missed: Vec<PathBuf>,
+    /// Each folder a package lists in `files`, and the DLLs, in small letters, that are named in an
+    /// `extern` and lie nowhere in it. One put there, in a new folder too, would be the program's own.
+    pub absent: Vec<(PathBuf, Vec<String>)>,
 }
 
 /// A hash of a file's contents (64-bit FNV-1a). It tells an unchanged file from a changed one;
@@ -154,6 +157,7 @@ pub struct ModuleLoader<'a> {
     /// Each embedded file read: its contents, and their hash.
     embedded: HashMap<PathBuf, (Arc<String>, u64)>,
     missed: Vec<PathBuf>,
+    absent: Vec<(PathBuf, Vec<String>)>,
     /// The entry file's tests are loaded too, in a module of their own, which is the entry.
     tests: bool,
     /// The tests of the entry file and of those loaded with it are loaded too, each file's in a module
@@ -252,6 +256,7 @@ impl<'a> ModuleLoader<'a> {
             read: Vec::new(),
             embedded: HashMap::default(),
             missed: Vec::new(),
+            absent: Vec::new(),
             tests: false,
             all_tests: false,
             test_runner: false,
@@ -385,6 +390,7 @@ impl<'a> ModuleLoader<'a> {
             inputs: Inputs {
                 files: std::mem::take(&mut self.read),
                 missed,
+                absent: std::mem::take(&mut self.absent),
             },
             debug_build: false,
             used_only: false,
@@ -454,6 +460,7 @@ impl<'a> ModuleLoader<'a> {
         }
         self.read.append(&mut finder.read);
         self.missed.append(&mut finder.missed);
+        self.absent.append(&mut finder.absent());
         Ok((finder.dlls, finder.objects, named))
     }
 

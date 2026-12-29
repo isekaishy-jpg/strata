@@ -2468,6 +2468,24 @@ impl<'lint> Sema<'lint> {
         }
     }
 
+    /// A call of the language's function `name`, where a function of the module, or a variable that holds one,
+    /// has that name too: `(name)(x)` calls that.
+    fn refuse_a_call_of_two(&self, mod_id: ModuleId, span: Span, name: &str, scopes: &[HashMap<String, LocalVar>]) -> Result<(), Diagnostic> {
+        let calls = |ty: &Ty| matches!(ty.base(), Ty::Fn { .. });
+        let own = match Self::lookup_var(scopes, name) {
+            Some(held) => calls(&held.ty),
+            None => match self.mod_envs[mod_id].symbols.get(name) {
+                Some(Symbol::Global(_, ty)) => calls(ty),
+                Some(Symbol::Type(_) | Symbol::GenericType { .. }) | None => false,
+                Some(_) => true,
+            },
+        };
+        if own {
+            return Err(self.err(mod_id, span, format!("`{name}` here is the language's, and not the `{name}` this module has: give that one another name")));
+        }
+        Ok(())
+    }
+
     /// `_` names nothing, so it may stand any number of times.
     fn refuse_repeated<'a>(&self, mod_id: ModuleId, of: &str, what: &str, names: impl Iterator<Item = (&'a String, Span)>) -> Result<(), Diagnostic> {
         let mut seen: HashSet<&str> = HashSet::default();
@@ -4963,6 +4981,10 @@ impl<'lint> Sema<'lint> {
                 i += 1;
             }
         }
+        // For an editor: the name after `in` is the iterator, and not what the steps made from it are.
+        if let Some(lint) = self.snode_lint {
+            lint.typed(mod_id, sp, ty);
+        }
         res
     }
 
@@ -5931,6 +5953,7 @@ impl<'lint> Sema<'lint> {
                 Ok(TypedStmt::Block(tb))
             }
             StmtKind::Panic { msg } => {
+                self.refuse_a_call_of_two(mod_id, stmt.span, if msg.is_some() { "panic" } else { "unreachable" }, scopes)?;
                 let file = &self.mod_envs[mod_id].file_name;
                 let file = file.rsplit(['/', '\\']).next().unwrap_or(file).to_string();
                 let line = stmt.span.line();
@@ -5956,6 +5979,7 @@ impl<'lint> Sema<'lint> {
                 Ok(TypedStmt::Panic { msg: typed, text })
             }
             StmtKind::Assert { cond, message, written } => {
+                self.refuse_a_call_of_two(mod_id, stmt.span, "assert", scopes)?;
                 let written = written.as_deref().map(|(text, start)| (text.as_str(), *start));
                 self.check_assert(mod_id, stmt.span, (cond, message, written), scopes, ret_ty, type_subst)
             }
@@ -8948,6 +8972,9 @@ impl<'lint> Sema<'lint> {
         use crate::builtins::{Args, Builtin, Param, Ret};
         let def = crate::builtins::def_of(op);
         let name = def.name;
+        if def.module.is_none() {
+            self.refuse_a_call_of_two(mod_id, span, name, scopes)?;
+        }
         // A number the compiler works out obeys the rule for one written out: it must fit
         // the type it is given.
         if let Some(t) = ty {

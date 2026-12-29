@@ -17,6 +17,7 @@ use std::time::{Duration, SystemTime};
 
 use super::Failure;
 use crate::driver::{self, BuildRequest, TestInfo};
+use crate::locate::plain;
 use crate::module::content_hash;
 use crate::project::fresh::{self, DAY, KEPT_FOR};
 use crate::project::files;
@@ -177,10 +178,10 @@ pub(super) fn test_program(input: &Path, request: &BuildRequest, cache: bool) ->
     Ok(TestProgram { exe, tests: result.tests, program, cached: true, files, _held: Some(held) })
 }
 
-/// Text with a tab, a line end or a backslash written as `\t`, `\n` or `\\`, so that it fits
-/// in one field of one line.
+/// Text with a tab, a backslash or a character of a line's end written as `\t`, `\\`, `\n` or `\r`, so
+/// that it fits in one field of one line.
 fn escape(text: &str) -> String {
-    text.replace('\\', "\\\\").replace('\t', "\\t").replace('\n', "\\n")
+    text.replace('\\', "\\\\").replace('\t', "\\t").replace('\n', "\\n").replace('\r', "\\r")
 }
 
 fn unescape(text: &str) -> String {
@@ -194,6 +195,7 @@ fn unescape(text: &str) -> String {
         match chars.next() {
             Some('t') => out.push('\t'),
             Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
             Some(other) => out.push(other),
             None => {}
         }
@@ -398,12 +400,19 @@ pub fn now_for_a_file() -> SystemTime {
 }
 
 /// Whether what a test read (see `state_of`) has changed since `when`, or in the same tick of the clock: what is there now is then not what it read, or
-/// may not be, for a later test of the run may have written it, or whoever is at the keyboard.
-fn changed_since(read: &str, dir: &Path, when: SystemTime) -> bool {
+/// may not be, for a later test of the run may have written it, or whoever is at the keyboard. Nor is it, perhaps, where nothing is there now and the
+/// folder it would be in has changed: it may have been taken away. Not so with what the test made itself, or is in
+/// what it made: `own`, named from `dir`.
+fn changed_since(read: &str, dir: &Path, own: &[PathBuf], when: SystemTime) -> bool {
     // A folder's time is of its entries, and nothing is said of those but by its list.
     let new = |found: &fs::Metadata| if found.is_dir() { found.created() } else { found.modified() }.is_ok_and(|t| t >= when);
     if read.starts_with(VARIABLE) {
         false
+    } else if let Some(gone) = Some(dir.join(read.strip_prefix(LOOKED_AT).or(read.strip_prefix(LISTED)).unwrap_or(read))).filter(|p| fs::symlink_metadata(p).is_err()) {
+        // `fs.rmdir_all` names what it goes through as Windows wants a long path.
+        let gone = plain(&gone);
+        // The nearest folder that is there: with a file, its folder may have been taken away.
+        !own.iter().any(|made| gone.starts_with(plain(made))) && gone.ancestors().skip(1).find_map(|p| fs::metadata(p).ok()).and_then(|m| m.modified().ok()).is_some_and(|t| t >= when)
     } else if let Some(path) = read.strip_prefix(LISTED) {
         let folder = dir.join(path);
         fs::metadata(&folder).and_then(|m| m.modified()).is_ok_and(|t| t >= when)
@@ -451,11 +460,11 @@ impl Passes {
     }
 
     /// Record that `name` (see `holds`) passed in a run that began at `began` (`now_for_a_file`), having read `fixtures`: files, named from
-    /// `dir`, and environment variables. It is not kept where one of them has changed since.
-    pub fn passed(&mut self, name: &str, nth: usize, fixtures: &[String], dir: &Path, began: SystemTime) {
+    /// `dir`, and environment variables. It is not kept where one of them has changed since (see `changed_since`). `made` is what it made itself.
+    pub fn passed(&mut self, name: &str, nth: usize, fixtures: &[String], made: &[PathBuf], dir: &Path, began: SystemTime) {
         let read: Vec<(String, u64)> = fixtures.iter().map(|f| (f.clone(), state_of(f, dir))).collect();
         // Asked after the states are taken: the tests after this one are running already.
-        if fixtures.iter().any(|f| changed_since(f, dir, began)) {
+        if fixtures.iter().any(|f| changed_since(f, dir, made, began)) {
             return self.failed(name, nth);
         }
         self.tests.insert((name.to_string(), nth), read);

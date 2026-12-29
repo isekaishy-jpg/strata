@@ -1156,7 +1156,14 @@ pub(super) fn assign_registers(f: &IrFn, made: &[Made], lost: &Lost) -> Assignme
         for &v in &order {
             let is_float = is_float(v);
             let mut taken = barred[v] | held_back | if in_frame[0] { barred_framed[v] } else { 0 };
-            conflicts.for_each(v, |u| taken |= choice[u]);
+            // Where a value lives that has yet to be given a register, and would stay where it arrives.
+            let mut wanted = 0;
+            conflicts.for_each(v, |u| {
+                taken |= choice[u];
+                if choice[u] == 0 {
+                    wanted |= arrives[u].unwrap_or(0);
+                }
+            });
             let free = |r: &RegSet| taken & r == 0;
             let (volatile, preserved) = if is_float { if f.outside { (&OFFERED_XMMS[..6], &OFFERED_XMMS[6..]) } else { (&OFFERED_XMMS[..12], &OFFERED_XMMS[12..]) } } else { (&OFFERED_REGS[..7], &OFFERED_REGS[7..]) };
             let pick = arrives[v]
@@ -1164,7 +1171,8 @@ pub(super) fn assign_registers(f: &IrFn, made: &[Made], lost: &Lost) -> Assignme
                 .or_else(|| leaves[v].filter(free))
                 .or_else(|| partners[v].iter().filter(|&&p| f.vreg_types[p].in_xmm() == is_float).map(|&p| choice[p]).find(|c| *c != 0 && free(c)))
                 .or_else(|| passed_back[v].filter(free))
-                // A volatile register costs nothing to use.
+                // A volatile register costs nothing to use, least of all one that nothing has to leave for it.
+                .or_else(|| volatile.iter().copied().find(|r| free(r) && wanted & r == 0))
                 .or_else(|| volatile.iter().copied().find(free))
                 // Then a preserved one this function already saves.
                 .or_else(|| preserved.iter().copied().find(|r| saved & r != 0 && free(r)))

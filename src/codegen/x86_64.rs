@@ -233,6 +233,9 @@ pub struct Asm {
     pub low_half: Option<Reg>,
     /// What the next instruction asks is in the flags already.
     pub answered: bool,
+    /// Where the addition to this register that was written last ends. Nothing being written since, the
+    /// flags say whether the register is 0.
+    pub stepped: Option<(usize, Reg)>,
     /// A register an `and`, `or` or `xor` has just written, and where the code was then: the flags say
     /// of it what `test` would, so a `test` of it there is not written. Cleared where a block begins.
     pub said: Option<(Reg, usize)>,

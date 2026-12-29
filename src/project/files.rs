@@ -130,6 +130,12 @@ pub fn listed_files(root: &Path, listed: &[PathBuf]) -> Result<Vec<PathBuf>, Str
     Ok(out)
 }
 
+/// Whether one of the DLLs `names`, in small letters, lies in `folder` or in a folder there. One that
+/// cannot be gone through may have it.
+pub fn holds_dll(folder: &Path, names: &[String]) -> bool {
+    listed_files(folder, &[PathBuf::new()]).map_or(true, |files| files.iter().filter_map(|file| file.file_name()).any(|name| names.contains(&name.to_string_lossy().to_lowercase())))
+}
+
 /// That each file of `objects` is there, in the package at `root`.
 pub fn objects_there(root: &Path, objects: &[PathBuf]) -> Result<(), String> {
     for within in objects {

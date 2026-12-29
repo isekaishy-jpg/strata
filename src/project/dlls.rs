@@ -3,7 +3,7 @@
 //! loads them before `main`, by where `std.env.file` finds them, and any other DLL is left for Windows
 //! to find. And the object files its packages list in `objects`, for an `extern "obj"` (*Object files*).
 
-use crate::quick::HashMap;
+use crate::quick::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -29,9 +29,10 @@ struct Package {
     /// What `std.env.file` wants before the paths of its files.
     under: PathBuf,
     root: PathBuf,
-    /// Its files, and the folders they lie in.
+    /// Its files, the folders it lists, and the DLLs looked for among them in vain.
     files: Vec<PathBuf>,
     folders: Vec<PathBuf>,
+    absent: BTreeSet<String>,
     /// Its object files, and whether they are in the pool.
     objects: Vec<PathBuf>,
     pooled: bool,
@@ -61,11 +62,11 @@ impl Finder {
     /// where the module's package does not list it.
     pub fn find(&mut self, module: &Path, name: &str) -> Result<Option<usize>, String> {
         let Some(package) = self.package_of(module)? else { return Ok(None) };
-        let package = &self.packages[package];
+        let package = &mut self.packages[package];
         // Windows looks for `name.dll` where an import names no more than `name`.
         let wanted = if Path::new(name).extension().is_some() { name.to_lowercase() } else { format!("{}.dll", name.to_lowercase()) };
         let Some(within) = package.files.iter().find(|file| file.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase() == wanted)) else {
-            self.missed.extend(package.folders.iter().map(|folder| folder.join(&wanted)));
+            package.absent.insert(wanted);
             return Ok(None);
         };
         let path = package.root.join(within);
@@ -79,12 +80,39 @@ impl Finder {
             return Err(format!("{shown} is not a DLL for 64-bit Windows on x86, so a program cannot call it"));
         };
         self.read.push((path.clone(), content_hash(&bytes)));
+        let file = package.under.join(within).to_string_lossy().replace('\\', "/");
+        self.read_needed(&path, report.imports);
         self.dlls.push(OwnDll {
-            file: package.under.join(within).to_string_lossy().replace('\\', "/"),
+            file,
             path,
             names: report.exports.into_iter().map(|(name, _)| name).collect(),
         });
         Ok(Some(self.dlls.len() - 1))
+    }
+
+    /// Note the DLLs that the one at `path` needs, by its `imports`, and those need in turn: Windows looks
+    /// for each in that folder first, and the program runs with what is there.
+    fn read_needed(&mut self, path: &Path, imports: Vec<(String, Vec<String>)>) {
+        let folder = path.parent().unwrap_or(Path::new(""));
+        let mut todo: Vec<PathBuf> = imports.into_iter().map(|(name, _)| folder.join(name.to_lowercase())).collect();
+        while let Some(at) = todo.pop() {
+            if self.missed.contains(&at) || self.read.iter().any(|(read, _)| *read == at) {
+                continue;
+            }
+            let Ok(bytes) = fs::read(&at) else {
+                self.missed.push(at);
+                continue;
+            };
+            let needs = crate::inspect::inspect_pe64(&bytes).map(|r| r.imports).unwrap_or_default();
+            todo.extend(needs.into_iter().map(|(name, _)| folder.join(name.to_lowercase())));
+            self.read.push((at, content_hash(&bytes)));
+        }
+    }
+
+    /// The folders looked in for a DLL, with those that are not there ([`crate::module::Inputs`]): asked last.
+    pub fn absent(&mut self) -> Vec<(PathBuf, Vec<String>)> {
+        let looked = std::mem::take(&mut self.packages).into_iter().filter(|p| !p.absent.is_empty());
+        looked.flat_map(|p| p.folders.into_iter().map(move |at| (at, p.absent.iter().cloned().collect()))).collect()
     }
 
     /// Add the object files of the package that the file `module` is of to `objects`, and say whether it
@@ -129,14 +157,10 @@ impl Finder {
                 objects = joined;
                 files = listed_files(&root, &listed)?;
                 folders.extend(listed.iter().map(|within| root.join(within)).filter(|at| at.is_dir()));
-                folders.extend(files.iter().filter_map(|within| Some(root.join(within.parent()?))));
-                folders.retain(|at| *at != root);
-                folders.sort();
-                folders.dedup();
             }
             Err(_) => self.missed.push(manifest),
         }
-        Ok(Package { under, root, files, folders, objects, pooled: false })
+        Ok(Package { under, root, files, folders, absent: BTreeSet::new(), objects, pooled: false })
     }
 }
 

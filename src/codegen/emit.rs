@@ -85,6 +85,7 @@ pub struct LocalSym {
 pub struct LineMark {
     pub offset: u32,
     pub file: u32,
+    /// 0 for code the compiler made, which has no line.
     pub line: u32,
     pub col: u32,
     /// For inlined code, the file and line of the call it was inlined at (`Instr::Pos`).
@@ -1303,6 +1304,8 @@ fn set_flags(asm: &mut Asm, op: BinaryOp, l: VReg, r: VReg, ty: IrTy, signed: bo
         match made[l] {
             // `test` has set them.
             Made::Tested => {}
+            // Nor is it asked again whether what has just been added to is 0.
+            _ if matches!(op, BinaryOp::Eq | BinaryOp::Ne) && matches!((locs[l], locs[r]), (Loc::Reg(at), Loc::Imm(0)) if asm.stepped == Some((asm.pos(), at))) => {}
             _ if matches!(locs[l], Loc::Loaded) && asm.loaded_byte => {
                 let m = take_loaded(asm);
                 let Made::Small(n) = made[r] else { unreachable!("a byte is compared with a small constant") };
@@ -2785,6 +2788,8 @@ fn emit_body(
         }
 
         asm.flags = None;
+        // (A block may be come to from elsewhere.)
+        asm.stepped = None;
         asm.said = None;
         // The low half of a product, written with its high one.
         let mut written: Option<usize> = None;
@@ -4777,6 +4782,9 @@ fn emit_instr(
                 }
             }
             finish(asm, vreg_locs[*dst], Reg::Rax);
+            if matches!((vreg_locs[*src], vreg_locs[*dst]), (Loc::Reg(from), Loc::Reg(to)) if from == to && *imm != 0) {
+                asm.stepped = Some((asm.pos(), target_r));
+            }
         }
         Instr::MulImm { dst, src, imm } => {
             let src_r = in_reg(asm, vreg_locs[*src], Reg::Rax);

@@ -2,13 +2,14 @@
 //!
 //! `loop i in 0..n { sum += a[i].x }` multiplies `i` by the size of a record every turn, where that is
 //! not one the processor multiplies by in an address. Here the address is stepped from one record to
-//! the next, and the loop ends where it comes to the end of the last: the count is gone, and the start
-//! of each array and the number of turns are not needed inside.
+//! the next, and what is left of the turns is counted down: the count is gone, and the start of each
+//! array is not needed inside.
 //!
 //! The question whether there is a turn at all is asked before the loop as it was written. From there
-//! on the number of turns is a number without a sign, and an address that is stepped that many times
-//! is at the end then and not before: to be there sooner it would have to go round all numbers of 64 bits
-//! (`ROUND`).
+//! on the number of turns is a number without a sign, and is 0 after that many and not before. (The
+//! address is not asked whether it is at the end: what looks like one may be a number that nothing is
+//! read by, and `i << 8` is the same again after 2^56 turns, so it can be what it is at the end long
+//! before that: BUG 903, 925.)
 
 use crate::quick::{HashMap, HashSet};
 
@@ -20,11 +21,6 @@ use crate::opt::{DomTree, count_defs, instr_def_any, reachable_preds_and_doms};
 
 /// The most addresses stepped in one loop.
 const MOST: usize = 4;
-
-/// The most times 2 goes into a size. Steps of 2^k come back to where they began after 2^(64-k), and what
-/// looks like an address may be a number that nothing is read by: `i << 30` is the same again after 2^34
-/// turns, which are some seconds (BUG 903). 2^56 turns are half a year.
-const ROUND: u32 = 8;
 
 /// A loop that counts for nothing else.
 struct Counted {
@@ -131,8 +127,8 @@ fn counted(f: &IrFn, h: BlockId, inside: &[BlockId], preds: &[Few], doms: &DomTr
     let mut multiples: HashSet<VReg> = HashSet::default();
     for i in within() {
         let (dst, by) = match *i {
-            Instr::MulImm { dst, src, imm } if src == count && imm > 0 && imm.trailing_zeros() <= ROUND => (dst, imm as i64),
-            Instr::ShlImm { dst, src, shift } if src == count && (4..=ROUND).contains(&(shift as u32)) => (dst, 1 << shift),
+            Instr::MulImm { dst, src, imm } if src == count && imm > 0 => (dst, imm as i64),
+            Instr::ShlImm { dst, src, shift } if src == count && (4..=30).contains(&shift) => (dst, 1 << shift),
             _ => continue,
         };
         if defs[dst] != 1 || matches!(by, 1 | 2 | 4 | 8) || size.is_some_and(|s| s != by) {
@@ -197,11 +193,15 @@ fn step(f: &mut IrFn, h: BlockId, c: Counted) {
         f.vreg_types.len() - 1
     };
     let size = i32::try_from(c.size).expect("a size of less than 2^31");
-    // Before the loop: whether there is a turn, the first address of each kind, and the end.
+    // Before the loop: whether there is a turn, the first address of each kind, and the number of turns.
     let turn = fresh();
     let mut asks = c.test.clone();
-    let (first, all) = (fresh(), fresh());
-    let mut into = vec![Instr::MulImm { dst: all, src: c.limit, imm: size }];
+    let (first, left, less, none) = (fresh(), fresh(), fresh(), fresh());
+    let mut into = vec![match known {
+        Some(0) => Instr::Copy { dst: left, src: c.limit },
+        _ => Instr::BinOp { dst: left, op: BinaryOp::Sub, lhs: c.limit, rhs: c.count, ty: IrTy::I64, signed: false },
+    }];
+    into.push(Instr::ConstInt { dst: none, val: 0 });
     // Most counts begin at a number that is known, and most of those at 0.
     let begins = known.filter(|k| k.checked_mul(c.size).is_some());
     match begins {
@@ -221,8 +221,7 @@ fn step(f: &mut IrFn, h: BlockId, c: Counted) {
     let add = |dst, lhs, rhs| Instr::BinOp { dst, op: BinaryOp::Add, lhs, rhs, ty: IrTy::I64, signed: false };
     let mut steps = Vec::new();
     let mut instead: HashMap<VReg, VReg> = HashMap::default();
-    let end = fresh();
-    for (k, (start, addresses)) in c.starts.iter().enumerate() {
+    for (start, addresses) in &c.starts {
         let (made, at, next) = (fresh(), fresh(), fresh());
         into.push(match begins {
             Some(0) => Instr::Copy { dst: made, src: *start },
@@ -230,21 +229,17 @@ fn step(f: &mut IrFn, h: BlockId, c: Counted) {
             None => add(made, *start, first),
         });
         into.push(Instr::Copy { dst: at, src: made });
-        if k == 0 {
-            into.push(add(end, *start, all));
-        }
         steps.push(Instr::AddImm { dst: next, src: at, imm: c.size });
         steps.push(Instr::Copy { dst: at, src: next });
         instead.extend(addresses.iter().map(|&a| (a, at)));
-        if k == 0 {
-            // `at` of the first is the one asked about.
-            instead.insert(usize::MAX, at);
-        }
     }
     into.push(asks);
-    let asked = instead.remove(&usize::MAX).expect("there is a first");
+    // Right before the question, which the step then answers by itself (`Asm::stepped`). It is asked of
+    // `left`: were `less` read after the copy, the two would need a register each.
     let more = fresh();
-    steps.push(Instr::BinOp { dst: more, op: BinaryOp::Ne, lhs: asked, rhs: end, ty: IrTy::I64, signed: false });
+    steps.push(Instr::AddImm { dst: less, src: left, imm: -1 });
+    steps.push(Instr::Copy { dst: left, src: less });
+    steps.push(Instr::BinOp { dst: more, op: BinaryOp::Ne, lhs: left, rhs: none, ty: IrTy::I64, signed: false });
 
     let dropped = |i: &Instr| instr_def_any(i).is_some_and(|d| c.gone.contains(&d) || instead.contains_key(&d));
     let (before, _) = reachable_preds_and_doms(f);

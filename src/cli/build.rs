@@ -869,7 +869,8 @@ fn run_test_file(
             passes.failed(name, nth[r.index]);
         } else if failure.is_none() {
             run.passed += 1;
-            passes.passed(name, nth[r.index], &r.fixtures, &from, began);
+            let made: Vec<PathBuf> = r.made.iter().map(|p| from.join(p)).collect();
+            passes.passed(name, nth[r.index], &r.fixtures, &made, &from, began);
         } else {
             passes.failed(name, nth[r.index]);
         }

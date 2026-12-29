@@ -71,6 +71,9 @@ pub fn disassemble_object(obj: &CompiledObject, text_rva: u32) -> String {
         while pos < end {
             let start = pos;
             while let Some(m) = marks.next_if(|m| sym.offset + m.offset as usize <= start) {
+                if m.line == 0 {
+                    continue;
+                }
                 let file = obj.files.get(m.file as usize).map_or("?", String::as_str);
                 let short = file.rsplit(['/', '\\']).next().unwrap_or(file);
                 out.push_str(&format!("  ; {short}:{}:{}", m.line, m.col));

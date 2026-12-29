@@ -116,7 +116,7 @@ Factual inventory of what is available in Strata `v1.11.0` (native Windows x86_6
 
   | Matches | Pattern |
   |---|---|
-  | anything | `_`, or a name in lower case, which binds a copy that is not assigned to |
+  | anything | `_`, which here and everywhere is no name and cannot be read, or a name in lower case, which binds a copy that is not assigned to |
   | a number, a character, a `bool`, a text | `3`, `'a'`, `true`, `"abc"` |
   | a number or a character in a span, both ends included | `1..=5`, `'a'..='z'` |
   | a constant | its name, `SPACE`, `keys.SPACE` |
@@ -446,7 +446,7 @@ A `--debug` build checks integer results, division, shifts, indexes, iterators o
 | Running alone | A test that expects a stop, or that reaches a module-level `var` of the program (or of the file tested, even in `std`) through direct calls, runs in a process of its own. |
 | Time | A test running past 10 seconds is reported while it runs; one running past `--timeout` (120 seconds unless given) has failed. |
 | Output | `test name ... ok`, or `bench name ... ok` (or `ok (cached)`, `FAILED`, `skipped: why`) as each test ends, with what it printed; the failures again at the end; then `N test(s) passed.` or `N passed, M failed.` (exit status 1), with `K filtered out` and `(N cached, N skipped)` when there are any. |
-| Choosing | `strata test` runs every file of the project here, in parallel, reporting in their order; `strata test file.str` one file; a second argument (or a lone one not ending `.str`) runs the tests whose name contains it. |
+| Choosing | `strata test` runs every file of the project here, those of `src` and of `tests`, in parallel, reporting in their order; `strata test file.str` one file; a second argument (or a lone one not ending `.str`) runs the tests whose name contains it. |
 | Profiles | `--profile quick` runs the tests of `[test.quick]` in the `strata.toml` here, or in the one nearest the file given: `only = ["tests/audio_*", "audio"]`, files and folders from the manifest's own, `*` standing for any part of a name; `under = "100ms"`, those that took less when they last ran in that build, or have not run yet; `build`, `"release"`, `"debug"` or `"both"`; `timeout = "30s"`. Each may be left out. An option on the command line wins over the profile's, and a file or a name narrows the group further. The run ends with how many tests the profile left out, in every build run. A profile that does not exist is an error, and so is an entry of `only` that matches no source file. `strata bench` takes the same option, and always times the release build. |
 | Builds | Release by default; `--debug`; `--both` runs release then `--debug`, naming the build beside each test. |
 | `--list` | Lists the tests instead of running them. |
@@ -456,7 +456,7 @@ A `--debug` build checks integer results, division, shifts, indexes, iterators o
 ### Caches
 
 - Each file's test program is kept in the system's temporary folder (`strata-test-cache`), one for each file and build, and built again only when the compiler, the build or a file it is made from, source or embedded, has changed. Source from standard input counts as one file.
-- A test that passed is not run again while its program and what it read are unchanged; it is reported `ok (cached)`, before the tests that run. Only passes are kept. What it read is its fixtures, each file it read through `std.fs` or `mmap.open`, what it asked of a file (`fs.exists`, `fs.is_dir`, `fs.file_size`), the folders it listed, each program it started and DLL it opened (`proc`, `dynlib.open`), and each environment variable it asked `env.get` for, or all of them after `env.all`. A pass is not kept when one of those files changed during the run, by a later test or an editor: what is there then may not be what the test read. The clock, a file's time, the network and what a program it starts reads are not followed.
+- A test that passed is not run again while its program and what it read are unchanged; it is reported `ok (cached)`, before the tests that run. Only passes are kept. What it read is its fixtures, each file it read through `std.fs` or `mmap.open`, what it asked of a file (`fs.exists`, `fs.is_dir`, `fs.file_size`), the folders it listed, each program it started and DLL it opened (`proc`, `dynlib.open`), the program's own DLLs with those they need from beside them, and each environment variable it asked `env.get` for, or all of them after `env.all`. A pass is not kept when one of those files changed or went away during the run, by a later test or an editor (a file the test made itself may go): what is there then may not be what the test read. The clock, a file's time, the network, what a program it starts reads and what a DLL it opens needs are not followed.
 - A program no run has used for fourteen days is removed from the cache, looked for once a day.
 - A kit builds to no file, so that it was checked is recorded beside the test cache (`strata-check-cache`): `strata build` with nothing changed says a kit is up to date and does not check it again.
 - Builds of one project in one mode take turns: a `strata build` or `strata run` started during another waits for it, and then finds the project up to date.

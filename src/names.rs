@@ -42,6 +42,8 @@ struct Waiting {
     token: usize,
     nest: i32,
     depth: usize,
+    /// The `=` of a `let`, before which no statement ends.
+    eq: usize,
 }
 
 /// The identifier a token holds, with or without backticks, and where in the token it begins.
@@ -128,6 +130,41 @@ fn ends_value(tokens: &[Token], k: usize) -> bool {
     }
 }
 
+/// Whether a statement begins with token `k`, on the line of the one before it.
+fn begins_statement(tokens: &[Token], k: usize) -> bool {
+    use TokenKind as T;
+    let word = matches!(tokens[k].kind, T::Ident(_) | T::Label(_) | T::Let | T::Var | T::Loop | T::If | T::Match | T::Return | T::Break | T::Continue | T::Defer | T::ErrDefer | T::Try);
+    if !word || k == 0 || !ends_value(tokens, k - 1) {
+        return false;
+    }
+    // `x as [4]u8`: the brackets are a type's, and it goes on.
+    let mut last = k - 1;
+    while matches!(tokens[last].kind, T::RBracket) {
+        let mut nest = 0;
+        let open = (0..=last).rev().find(|&at| {
+            nest += i32::from(matches!(tokens[at].kind, T::RBracket)) - i32::from(matches!(tokens[at].kind, T::LBracket));
+            nest == 0
+        });
+        let Some(before) = open.and_then(|at| at.checked_sub(1)) else { break };
+        if matches!(tokens[before].kind, T::As | T::Arrow | T::Question | T::Star | T::Caret) {
+            return false;
+        }
+        last = before;
+    }
+    true
+}
+
+/// The names of the `let`s that end before token `at`, `nest` brackets deep in the block open now, are in scope from it.
+fn in_scope_from(at: usize, for_later: &mut Vec<Waiting>, scopes: &mut [Scope], nest: i32) {
+    let depth = scopes.len();
+    let ended = for_later.extract_if(.., |w| w.nest == nest && w.depth == depth && w.eq <= at);
+    let names = ended.map(|w| (w.name, w.token));
+    match scopes.last_mut() {
+        Some(scope) => scope.names.extend(names),
+        None => names.for_each(drop),
+    }
+}
+
 /// Where the pattern of the arm whose `=>` is at `arrow` begins.
 fn arm_start(tokens: &[Token], arrow: usize) -> usize {
     use TokenKind as T;
@@ -171,7 +208,7 @@ pub fn resolve(tokens: &[Token]) -> Vec<Option<Name>> {
 /// The same, and the tokens that name a field and are a name of that spelling as well: one a pattern binds,
 /// `let P { x } = p`, or one a record is made with, `P { x }`.
 pub fn resolve_with_short(tokens: &[Token]) -> (Vec<Option<Name>>, Vec<usize>) {
-    let (names, short, _) = walk(tokens);
+    let (names, short, ..) = walk(tokens);
     (names, short)
 }
 
@@ -210,8 +247,14 @@ fn type_parameters(tokens: &[Token], at: usize) -> Vec<(String, usize)> {
     out
 }
 
-/// What `resolve_with_short` gives, and the scopes still open at the end.
-fn walk(tokens: &[Token]) -> (Vec<Option<Name>>, Vec<usize>, Vec<Scope>) {
+/// The tokens that a pattern binds a name with: where the module has a constant of that name, an error.
+pub fn bound_by_patterns(tokens: &[Token]) -> Vec<usize> {
+    walk(tokens).3
+}
+
+/// What `resolve_with_short` gives, the scopes still open at the end, and what `bound_by_patterns` does.
+fn walk(tokens: &[Token]) -> (Vec<Option<Name>>, Vec<usize>, Vec<Scope>, Vec<usize>) {
+    let mut by_pattern: Vec<usize> = Vec::new();
     let mut short: Vec<usize> = Vec::new();
     let mut out: Vec<Option<Name>> = vec![None; tokens.len()];
     let mut scopes: Vec<Scope> = Vec::new();
@@ -255,6 +298,10 @@ fn walk(tokens: &[Token]) -> (Vec<Option<Name>>, Vec<usize>, Vec<Scope>) {
                 scopes.push(Scope { names, body: false, arm: None, record: None, item: true });
             }
         }
+        // `let t = 0  t += x`: a statement ends too where another begins, on its own line.
+        if !for_later.is_empty() && begins_statement(tokens, i) {
+            in_scope_from(i, &mut for_later, &mut scopes, nest);
+        }
         match &tokens[i].kind {
             TokenKind::LParen | TokenKind::LBracket => {
                 nest += 1;
@@ -276,6 +323,13 @@ fn walk(tokens: &[Token]) -> (Vec<Option<Name>>, Vec<usize>, Vec<Scope>) {
             TokenKind::Fn => {
                 awaiting_params = true;
                 body_at.push(nest);
+            }
+            // `let g: fn(i64) -> i64 = `: a function's type, and no function with a body.
+            TokenKind::Eq => {
+                let depth = scopes.len();
+                for_block.retain(|w| !(w.nest == nest && w.depth == depth));
+                body_at.retain(|&at| at != nest);
+                awaiting_params = false;
             }
             TokenKind::LBrace => {
                 // What an interface asks for is a method, and its name no name of the module.
@@ -321,17 +375,7 @@ fn walk(tokens: &[Token]) -> (Vec<Option<Name>>, Vec<usize>, Vec<Scope>) {
                 }
                 if ends_statement {
                     let depth = scopes.len();
-                    let mut k = 0;
-                    while k < for_later.len() {
-                        if for_later[k].nest == nest && for_later[k].depth == depth {
-                            let w = for_later.remove(k);
-                            if let Some(scope) = scopes.last_mut() {
-                                scope.names.push((w.name, w.token));
-                            }
-                        } else {
-                            k += 1;
-                        }
-                    }
+                    in_scope_from(i, &mut for_later, &mut scopes, nest);
                     // A declaration with no block after it (a foreign function, a function's
                     // type) has no body for its names.
                     let mut next = i + 1;
@@ -355,7 +399,8 @@ fn walk(tokens: &[Token]) -> (Vec<Option<Name>>, Vec<usize>, Vec<Scope>) {
                     && matches!(kind(i + 2), Some(TokenKind::Eq | TokenKind::Colon))
                 {
                     out[i + 1] = Some(Name::Local(i + 1));
-                    for_later.push(Waiting { name: name.to_string(), token: i + 1, nest, depth });
+                    let eq = (i + 2..tokens.len()).find(|&k| matches!(tokens[k].kind, TokenKind::Eq | TokenKind::Newline)).unwrap_or(tokens.len());
+                    for_later.push(Waiting { name: name.to_string(), token: i + 1, nest, depth, eq });
                 } else {
                     // `let (a, b) = pair`, `let P { x, .. } = p`: a pattern, up to its `=`.
                     let mut inner = 0;
@@ -374,8 +419,9 @@ fn walk(tokens: &[Token]) -> (Vec<Option<Name>>, Vec<usize>, Vec<Scope>) {
                     }
                     let mut bound = Bound { tokens, names: Vec::new(), short: &mut short };
                     bound.read(i + 1, end, &mut out);
+                    by_pattern.extend(bound.names.iter().map(|(_, token)| token));
                     for (name, token) in bound.names {
-                        for_later.push(Waiting { name, token, nest, depth });
+                        for_later.push(Waiting { name, token, nest, depth, eq: end });
                     }
                 }
             }
@@ -404,7 +450,7 @@ fn walk(tokens: &[Token]) -> (Vec<Option<Name>>, Vec<usize>, Vec<Scope>) {
                 if matches!(kind(k), Some(TokenKind::In)) {
                     for (name, token) in found {
                         out[token] = Some(Name::Local(token));
-                        for_block.push(Waiting { name, token, nest, depth });
+                        for_block.push(Waiting { name, token, nest, depth, eq: 0 });
                     }
                 }
             }
@@ -415,7 +461,7 @@ fn walk(tokens: &[Token]) -> (Vec<Option<Name>>, Vec<usize>, Vec<Scope>) {
                     && matches!(kind(i + 3), Some(TokenKind::Pipe))
                 {
                     out[i + 2] = Some(Name::Local(i + 2));
-                    for_block.push(Waiting { name: name.to_string(), token: i + 2, nest, depth: scopes.len() });
+                    for_block.push(Waiting { name: name.to_string(), token: i + 2, nest, depth: scopes.len(), eq: 0 });
                 }
             }
             TokenKind::FatArrow => {
@@ -426,6 +472,7 @@ fn walk(tokens: &[Token]) -> (Vec<Option<Name>>, Vec<usize>, Vec<Scope>) {
                 let mut read = Bound { tokens, names: Vec::new(), short: &mut short };
                 read.read(start, end, &mut out);
                 let bound = read.names;
+                by_pattern.extend(bound.iter().map(|(_, token)| token));
                 // The guard reads the arm's own bindings.
                 for k in end..i {
                     if let TokenKind::Ident(name) = &tokens[k].kind
@@ -443,7 +490,7 @@ fn walk(tokens: &[Token]) -> (Vec<Option<Name>>, Vec<usize>, Vec<Scope>) {
                     if matches!(kind(body), Some(TokenKind::LBrace)) {
                         let depth = scopes.len();
                         for (name, token) in bound {
-                            for_block.push(Waiting { name, token, nest, depth });
+                            for_block.push(Waiting { name, token, nest, depth, eq: 0 });
                         }
                     } else {
                         scopes.push(Scope { names: bound, body: false, arm: Some(nest), record: None, item: false });
@@ -459,7 +506,7 @@ fn walk(tokens: &[Token]) -> (Vec<Option<Name>>, Vec<usize>, Vec<Scope>) {
                 }
                 if params_at.last() == Some(&nest) && before_colon && !after_dot {
                     out[i] = Some(Name::Local(i));
-                    for_block.push(Waiting { name: name.clone(), token: i, nest: nest - 1, depth: scopes.len() });
+                    for_block.push(Waiting { name: name.clone(), token: i, nest: nest - 1, depth: scopes.len(), eq: 0 });
                 } else if after_dot || before_colon {
                     out[i] = Some(Name::Member);
                 } else {
@@ -492,7 +539,7 @@ fn walk(tokens: &[Token]) -> (Vec<Option<Name>>, Vec<usize>, Vec<Scope>) {
         }
         i += 1;
     }
-    (out, short, scopes)
+    (out, short, scopes, by_pattern)
 }
 
 #[cfg(test)]
@@ -538,6 +585,13 @@ mod tests {
     }
 
     #[test]
+    fn a_let_is_in_scope_for_what_follows_it_on_its_line() {
+        // BUG 912.
+        let src = "fn f(a: i64) -> i64 { var t: i64 = 0  loop x in b { t += x }  let t = t + 1  if t > 2 { return t }  let (c, d) = g(t)  c.* = d  let e: [2]u8 = e as [2]u8  return e }\n";
+        assert_eq!(named(src), "f a@1 i64 i64 t@4 i64 x@6 b t@4 x@6 t@10 t@4 t@10 t@10 c@14 d@15 g t@10 c@14 d@15 e@20 u8 e u8 e@20");
+    }
+
+    #[test]
     fn arms_on_one_line_each_bind_their_own() {
         let src = "fn f(o: ?i64, k: i64) -> i64 {\n    let a = match o { v => v null => k }\n    let b = match k { n if n > 0 => g(n) m => m + k }\n    return match k { x => if x > 0 { x } else { k } y => y }\n}\n";
         assert_eq!(named(src), "f o@1 i64 k@3 i64 i64 a@6 o@1 v@8 v@8 k@3 b@11 k@3 n@13 n@13 g n@13 m@17 m@17 k@3 k@3 x@21 x@21 x@21 k@3 y@25 y@25");
@@ -560,7 +614,7 @@ mod tests {
 
     #[test]
     fn a_field_named_alone_in_a_record_made_is_told_from_a_block() {
-        // BUG 634: each name that stands for a field as well is written with a `!`.
+        // BUG 634, and 908 after a function's type: each name that stands for a field as well is written with a `!`.
         let marked = |src: &str| {
             let tokens = Lexer::new(src, 0, "t.str").tokenize().unwrap();
             let mut out = src.to_string();
@@ -576,6 +630,7 @@ mod tests {
             "fn f(a: i64) -> P {\n    return m.P[i64] {\n        b: a +\n            a\n        a!\n        c: (a, a)\n    }\n}\n",
             "fn f(a: i64, b: i64) -> i64 {\n    let c = if a { b } else { a }\n    loop a { b }\n    loop x in b { a }\n    return if (P { a! }).a == b { a } else { b }\n}\n",
             "fn f(o: O, a: i64) -> P {\n    return match o {\n        n if n > a => P { a!, b: if a { n } else { a } }\n        _ => P { b: g(a, a), a! }\n    }\n}\n",
+            "fn f(n: i64) -> i64 {\n    let g: fn(i64) -> i64 = P { n! }.go\n    var h: ?fn(k: i64) -> P = null\n    let q = P { n! }\n    return g(n)\n}\n",
             "fn f(a: i64) -> i64 {\n    match a { 1 => g(P { a! }), _ => g(a) }\n    let P { x!, y: z } = P { x: a, y: a }\n    return x\n}\n",
         ] {
             assert_eq!(marked(&src.replace('!', "")), src);

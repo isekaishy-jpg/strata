@@ -2,7 +2,7 @@
 //!
 //! Beside each output sits a small record of what it was made from: the key of the build
 //! request and compiler, the contents of every source file read, every place an import was
-//! looked for and not found, and the contents of the output itself. The output is up to date
+//! looked for and not found, each DLL that a package's `files` do not have, and the contents of the output itself. The output is up to date
 //! when all of that still holds. Files are compared by content, never by time, so copying a
 //! project or restoring a file does not cause a rebuild and an edit is never missed.
 
@@ -12,6 +12,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use super::files::holds_dll;
 use crate::module::{Inputs, content_hash};
 
 const HEADER: &str = "strata-built 1";
@@ -108,6 +109,11 @@ pub fn write(output: &Path, key: u64, bytes: &[u8], inputs: &Inputs) -> io::Resu
     for path in &inputs.missed {
         text.push_str(&format!("missed {}\n", path.display()));
     }
+    // Names with `|` between them, which no file's name holds.
+    for (folder, names) in &inputs.absent {
+        let names: Vec<&str> = names.iter().map(String::as_str).filter(|name| !name.contains(['|', '\n', '\r'])).collect();
+        text.push_str(&format!("absent {}||{}\n", names.join("|"), folder.display()));
+    }
     for path in placed(output) {
         text.push_str(&format!("placed {}\n", path.display()));
     }
@@ -144,6 +150,7 @@ pub fn is_fresh(output: &Path, key: u64) -> bool {
                 None => false,
             },
             "missed" => !Path::new(rest).exists(),
+            "absent" => rest.split_once("||").is_some_and(|(names, folder)| !holds_dll(Path::new(folder), &names.split('|').map(str::to_string).collect::<Vec<_>>())),
             // A file put beside the output (`files`), which is looked at on its own.
             "placed" => true,
             _ => false,
@@ -204,9 +211,11 @@ mod tests {
         fs::write(&source, "one").unwrap();
         fs::write(&other, "two").unwrap();
         fs::write(&output, b"program").unwrap();
+        fs::create_dir_all(dir.join("libs/one")).unwrap();
         let inputs = Inputs {
             files: vec![(source.clone(), content_hash(b"one")), (other.clone(), content_hash(b"two"))],
             missed: vec![absent.clone()],
+            absent: vec![(dir.join("libs"), vec!["a.dll".to_string(), "b.dll".to_string()])],
         };
         assert!(!is_fresh(&output, 7), "no record yet");
         write(&output, 7, b"program", &inputs).unwrap();
@@ -224,6 +233,14 @@ mod tests {
         fs::write(&absent, "").unwrap();
         assert!(!is_fresh(&output, 7));
         fs::remove_file(&absent).unwrap();
+        assert!(is_fresh(&output, 7));
+        // A DLL put where one was looked for, in a folder that was not there (BUG 907).
+        let dll = dir.join("libs/two/x64/B.dll");
+        fs::create_dir_all(dll.parent().unwrap()).unwrap();
+        assert!(is_fresh(&output, 7));
+        fs::write(&dll, "").unwrap();
+        assert!(!is_fresh(&output, 7));
+        fs::remove_file(&dll).unwrap();
         assert!(is_fresh(&output, 7));
         // The output replaced by something else, or gone.
         fs::write(&output, b"not the program").unwrap();

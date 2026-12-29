@@ -180,6 +180,21 @@ impl Parser {
         Diagnostic::new(self.peek().span, &self.file_name, format!("nothing between the brackets: {instead}"))
     }
 
+    /// The name something is declared by, to be asked for by it: not `_`.
+    fn expect_name(&mut self, msg: &str) -> Result<(String, Span), Diagnostic> {
+        let (name, span) = self.expect_ident(msg)?;
+        self.no_discard(&name, span, "give it a name to ask for it by")?;
+        Ok((name, span))
+    }
+
+    /// `_` is where a name could stand and what comes there is not wanted, so nothing is called by it.
+    fn no_discard(&self, name: &str, span: Span, instead: &str) -> Result<(), Diagnostic> {
+        if name != "_" {
+            return Ok(());
+        }
+        Err(Diagnostic::new(span, &self.file_name, format!("`_` is not a name: it stands for what is not wanted; {instead}")))
+    }
+
     fn expect_ident(&mut self, msg: &str) -> Result<(String, Span), Diagnostic> {
         let tok = self.peek().clone();
         if let TokenKind::Ident(name) = tok.kind {
@@ -342,7 +357,7 @@ impl Parser {
             ));
         }
         self.advance(); // contextual keyword at the start of a declaration
-        let (name, name_span) = self.expect_ident("snode name")?;
+        let (name, name_span) = self.expect_name("snode name")?;
         if snodes.iter().any(|s| s.name == name) {
             return Err(Diagnostic::new(
                 name_span,
@@ -519,7 +534,8 @@ impl Parser {
                 ));
             }
         };
-        let end = self.tokens[self.pos.saturating_sub(1)].span;
+        // A choice looks past the end of its line for one more variant.
+        let end = self.tokens[..self.pos].iter().rev().find(|t| !matches!(t.kind, TokenKind::Newline)).map_or(start, |t| t.span);
         Ok(Item {
             vis,
             kind,
@@ -539,7 +555,7 @@ impl Parser {
             path.push(seg);
         }
         let alias = if self.eat(&TokenKind::As) {
-            let (a, _) = self.expect_ident("alias name")?;
+            let (a, _) = self.expect_name("alias name")?;
             Some(a)
         } else {
             None
@@ -596,7 +612,7 @@ impl Parser {
     /// `var name: T` of imported data, after its library name.
     fn parse_extern_var_rest(&mut self, dll: String) -> Result<ItemKind, Diagnostic> {
         self.expect(&TokenKind::Var, "'var'")?;
-        let (name, _) = self.expect_ident("imported variable name")?;
+        let (name, _) = self.expect_name("imported variable name")?;
         self.expect(&TokenKind::Colon, "':' and the variable's type (imported data has no initializer)")?;
         let ty = self.parse_type()?;
         Ok(ItemKind::ExternVar { dll, name, ty })
@@ -605,7 +621,7 @@ impl Parser {
     /// `fn name(params) -> ret` of a foreign declaration, after its library and convention.
     fn parse_extern_fn_rest(&mut self, dll: String, conv: CallConv) -> Result<ItemKind, Diagnostic> {
         self.expect(&TokenKind::Fn, "'fn'")?;
-        let (name, _) = self.expect_ident("extern function name")?;
+        let (name, _) = self.expect_name("extern function name")?;
         let (params, variadic) = self.parse_extern_param_list()?;
         let ret = if self.eat(&TokenKind::Arrow) {
             Some(self.parse_type()?)
@@ -668,7 +684,7 @@ impl Parser {
             }
             loop {
                 self.skip_only_newlines();
-                let (name, span) = self.expect_ident("type parameter")?;
+                let (name, span) = self.expect_name("type parameter")?;
                 let mut bounds = Vec::new();
                 if self.eat(&TokenKind::Colon) {
                     self.skip_only_newlines();
@@ -699,7 +715,7 @@ impl Parser {
 
     fn parse_type_def(&mut self) -> Result<ItemKind, Diagnostic> {
         self.expect(&TokenKind::Type, "'type'")?;
-        let (name, _) = self.expect_ident("type name")?;
+        let (name, _) = self.expect_name("type name")?;
         let type_params = self.parse_type_params()?;
         // `type Kind: u32 = | A = 1`: the integer type a choice's values are held in.
         let mut tag = if self.eat(&TokenKind::Colon) { Some(self.parse_type()?) } else { None };
@@ -759,7 +775,7 @@ impl Parser {
             self.skip_newlines();
             while !matches!(self.kind(), TokenKind::RBrace | TokenKind::Eof) {
                 let fn_tok = self.expect(&TokenKind::Fn, "'fn'")?;
-                let (mname, _) = self.expect_ident("interface method name")?;
+                let (mname, _) = self.expect_name("interface method name")?;
                 self.expect(&TokenKind::LParen, "'('")?;
                 let mut params = Vec::new();
                 self.skip_only_newlines();
@@ -858,7 +874,7 @@ impl Parser {
             let mut variants = Vec::new();
             while self.eat(&TokenKind::Pipe) {
                 self.skip_only_newlines();
-                let (vname, vspan) = self.expect_ident("variant name")?;
+                let (vname, vspan) = self.expect_name("variant name")?;
                 let mut payload = Vec::new();
                 let mut end_span = vspan;
                 if self.eat(&TokenKind::LParen) {
@@ -974,9 +990,9 @@ impl Parser {
 
     fn parse_fn_def_with(&mut self, conv: CallConv) -> Result<ItemKind, Diagnostic> {
         self.expect(&TokenKind::Fn, "'fn'")?;
-        let (mut name, _) = self.expect_ident("function name")?;
+        let (mut name, _) = self.expect_name("function name")?;
         if self.eat(&TokenKind::Dot) {
-            let (method, _) = self.expect_ident("method name after '.'")?;
+            let (method, _) = self.expect_name("method name after '.'")?;
             name = format!("{name}.{method}");
         }
         let type_params = self.parse_type_params()?;
@@ -1000,7 +1016,7 @@ impl Parser {
 
     fn parse_global(&mut self, mutable: bool, thread_local: bool) -> Result<ItemKind, Diagnostic> {
         self.advance(); // let or var
-        let (name, _) = self.expect_ident("global variable name")?;
+        let (name, _) = self.expect_name("global variable name")?;
         let ty = if self.eat(&TokenKind::Colon) {
             Some(self.parse_type()?)
         } else {
@@ -1825,6 +1841,7 @@ impl Parser {
             )),
             TokenKind::Quoted(name) => {
                 let span = self.advance().span;
+                self.no_discard(&name, span, "give the value a name to compare with it")?;
                 Ok(Pattern::Equal(name, span))
             }
             TokenKind::Amp if !matches!((&self.peek_at(1).kind, &self.peek_at(2).kind), (TokenKind::Ident(m), TokenKind::Ident(_)) if m == "mut") => {
@@ -2491,6 +2508,7 @@ impl Parser {
             let (fname, at) = self.expect_ident("field name")?;
             // `P { x, y }`: a field by its name alone is given what that name has.
             let val = if matches!(self.kind(), TokenKind::Comma | TokenKind::RBrace | TokenKind::Newline) {
+                self.no_discard(&fname, at, "give the value a name to read it")?;
                 Expr { kind: ExprKind::Ident(fname.clone()), span: at }
             } else {
                 self.expect(&TokenKind::Colon, "':'")?;
@@ -2629,6 +2647,10 @@ impl Parser {
                     && def.op != crate::builtins::Builtin::Assert
                 {
                     return self.parse_builtin_args(def, tok.span);
+                }
+                // `_ = value` alone.
+                if !matches!(self.kind(), TokenKind::Eq) {
+                    self.no_discard(&name, tok.span, "give the value a name to read it")?;
                 }
                 Ok(Expr {
                     kind: ExprKind::Ident(name),

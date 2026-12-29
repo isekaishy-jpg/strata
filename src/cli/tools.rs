@@ -301,7 +301,9 @@ fn built(inv: &Invocation, as_dll: bool) -> Result<BuildResult, Failure> {
     } else {
         Product::Program
     };
-    compile(&BuildRequest { lines: inv.flag("--lines"), ..file_request(inv, &input, product)? })
+    // As `strata build` makes it: with the name of its `.pdb`, which takes room before the data.
+    let debug_info = input.with_extension("pdb").file_name().map(|name| name.to_string_lossy().into_owned());
+    compile(&BuildRequest { lines: inv.flag("--lines"), debug_info, ..file_request(inv, &input, product)? })
 }
 
 pub(super) fn ir(inv: &Invocation) -> Outcome {

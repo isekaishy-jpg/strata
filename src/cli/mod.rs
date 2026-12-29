@@ -13,7 +13,7 @@ mod bench;
 mod build;
 mod report;
 mod testcache;
-mod testrun;
+pub(crate) mod testrun;
 mod tools;
 
 use std::path::PathBuf;

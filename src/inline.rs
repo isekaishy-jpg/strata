@@ -726,8 +726,10 @@ fn write_in_calls(f: &mut IrFn, inside: &Inside, most: usize) -> bool {
                     out.push(BasicBlock { id: 0, instrs: std::mem::take(&mut now), term });
                 }
             }
-            // What follows is the caller's again.
-            if let Some((file, line, col, called_from, scope)) = here {
+            // What follows is the caller's again. One the compiler made, as what calls a program's tests, has no
+            // lines: what follows is of none, and not of the last line of what was written in (BUG 919).
+            let marked = || body.blocks.iter().flat_map(|b| &b.instrs).any(|i| matches!(i, Instr::Pos { .. }));
+            if let Some((file, line, col, called_from, scope)) = here.or_else(|| marked().then_some((0, 0, 0, None, 0))) {
                 now.push(Instr::Pos { file, line, col, called_from, scope });
             }
         }

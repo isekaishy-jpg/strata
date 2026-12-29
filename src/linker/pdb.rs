@@ -705,6 +705,8 @@ pub fn write_pdb(input: &PdbInput) -> Vec<u8> {
                 sub.u32(12 + 8 * ls.len() as u32);
                 for &(off, line) in ls {
                     sub.u32(off);
+                    // The number that tells a debugger of code that has no line, and to step over it.
+                    let line = if line == 0 { 0xFE_EFEE } else { line };
                     sub.u32(line | 0x8000_0000);
                 }
             }

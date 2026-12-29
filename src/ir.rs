@@ -273,7 +273,8 @@ pub enum Instr {
     /// Lane `i` of `dst` is lane `picks[i]` of `src`: a name of several letters (`v.zyx`).
     Shuffle { dst: VReg, src: VReg, picks: [u8; 4], ty: IrTy },
     /// The source position of the statement whose code follows: file `file` of
-    /// `IrProgram::files`, line and column from 1. Emits nothing; it marks where a
+    /// `IrProgram::files`, line and column from 1; line 0 for code the compiler made, after what was
+    /// written into it. Emits nothing; it marks where a
     /// statement's code starts, for the line table and compile-time errors. Present only when
     /// positions were asked for (`--debug`), and moved by no pass.
     /// `called_from`: for code inlined into another function, the file and line of the call

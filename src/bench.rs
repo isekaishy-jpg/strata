@@ -71,7 +71,7 @@ fn timed_runs(input: &Path, exe: &[u8], runs: usize, told: &dyn Fn(&Path) -> Res
         match output {
             Err(e) => outcome = Err(format!("failed to execute benchmark: {e}")),
             Ok(output) if !output.status.success() => {
-                outcome = Err(format!("benchmark exited with non-zero status: {:?}", output.status.code()));
+                outcome = Err(format!("{}, and is not timed", crate::cli::testrun::describe(output.status.code())));
             }
             Ok(_) if run > 0 => samples.push(elapsed),
             Ok(_) => {}

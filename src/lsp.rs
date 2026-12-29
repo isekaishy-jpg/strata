@@ -263,9 +263,15 @@ fn serve_messages<'s, R: BufRead, W: Write + Send>(
                 let uri = json_get_string(&body, "uri").unwrap_or_default();
                 let line = json_get_usize(&body, "line").unwrap_or(0);
                 let character = json_get_usize(&body, "character").unwrap_or(0);
+                // The places the name is used, without where it is declared, if the editor says so.
+                let asked = body.split_once("\"includeDeclaration\"").and_then(|(_, rest)| rest.trim_start().strip_prefix(':'));
+                let uses_only = asked.is_some_and(|value| value.trim_start().starts_with("false"));
                 let refs = docs
                     .get(&uri)
-                    .map(|src| build_references(&uri, src, line, character, &docs))
+                    .map(|src| {
+                        let declared = if uses_only { answer_at(&uri, src, line, character, &docs, shared.facts_of(&uri).as_deref()).and_then(|a| a.decl) } else { None };
+                        build_references(&uri, src, line, character, &docs, declared)
+                    })
                     .unwrap_or_else(|| "[]".to_string());
                 let resp = format!(
                     "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}",
@@ -479,6 +485,7 @@ fn still_holds(inputs: &crate::module::Inputs, texts: &HashMap<std::path::PathBu
     let (open, closed): (Vec<_>, Vec<_>) = inputs.files.iter().partition(|(file, _)| texts.contains_key(file));
     open.iter().all(|(file, was)| stamp(file, texts, known) == *was)
         && !inputs.missed.iter().any(|place| texts.contains_key(place) || place.is_file())
+        && !inputs.absent.iter().any(|(folder, names)| crate::project::files::holds_dll(folder, names))
         && closed.iter().all(|(file, was)| stamp(file, texts, known) == *was)
 }
 
@@ -563,7 +570,7 @@ fn check_job<W: Write>(
                 for (file, hash) in &files {
                     stamps.entry(file.clone()).or_insert(*hash);
                 }
-                read = Some(crate::module::Inputs { files, missed: found.facts.inputs.missed.clone() });
+                read = Some(crate::module::Inputs { files, missed: found.facts.inputs.missed.clone(), absent: found.facts.inputs.absent.clone() });
                 shared.facts.lock().unwrap_or_else(|e| e.into_inner()).insert(uri.clone(), Arc::new(found.facts));
                 for warning in &found.warnings {
                     if identity_or_self(std::path::Path::new(&warning.file_name)) == here {
@@ -1244,6 +1251,15 @@ fn kind_of<'f>(facts: &'f crate::lint::Facts, src: &str, start: usize, end: usiz
     found.map(|e| &facts.kinds[e.2])
 }
 
+/// The type of what the `let` or `var` whose name is token `decl` is given, `let x = ..`.
+fn given_to<'f>(facts: &'f crate::lint::Facts, tokens: &[crate::lexer::Token], decl: usize) -> Option<&'f crate::lint::Kind> {
+    use crate::lexer::TokenKind as K;
+    let declared = decl > 0 && matches!(tokens[decl - 1].kind, K::Let | K::Var) && matches!(tokens.get(decl + 1)?.kind, K::Eq);
+    let start = tokens.get(decl + 2).filter(|_| declared)?.span.start();
+    // The longest that starts there comes first.
+    facts.exprs.get(facts.exprs.partition_point(|e| e.0 < start)).filter(|e| e.0 == start).map(|e| &facts.kinds[e.2])
+}
+
 /// The same, of the text the facts are of.
 fn kind_at(facts: &crate::lint::Facts, start: usize, end: usize) -> Option<&crate::lint::Kind> {
     let found = facts.exprs[facts.exprs.partition_point(|e| e.0 < start)..].iter().take_while(|e| e.0 == start).find(|e| e.1 == end);
@@ -1346,12 +1362,14 @@ fn answer_at(uri: &str, src: &str, line: usize, character: usize, docs: &HashMap
             Some(Answer { decl: Some((uri.to_string(), place_of(&Lines::of(src), &tokens[decl], name.encode_utf16().count()))), hover })
         }
         Some(Name::Local(decl)) => {
-            // Its type where it is used; at its declaration, the type its uses have.
+            // Its type where it is used; at its declaration, the type its uses have, or what it is given where
+            // there are none.
             let kind = typed(start, end).or_else(|| {
                 (0..tokens.len()).filter(|&j| names[j] == Some(Name::Local(decl)) && j != decl).find_map(|j| typed(tokens[j].span.start(), tokens[j].span.end()))
             });
+            let kind = kind.or_else(|| given_to(facts.filter(|f| f.src == src)?, &tokens, decl));
             // A parameter nothing uses, or of a function that has no body: as it is written.
-            let written = || (decl > 0 && matches!(tokens[decl - 1].kind, K::LParen | K::Comma)).then(|| lookup::entry(src, &tokens, decl)).flatten().filter(|text| text.contains(':'));
+            let written = || matches!(lookup::before(&tokens, decl), Some(K::LParen | K::Comma)).then(|| lookup::entry(src, &tokens, decl)).flatten().filter(|text| text.contains(':'));
             let hover = kind.map(|k| format!("{name}: {}", k.text)).or_else(|| written().map(str::to_string));
             Some(Answer { decl: Some((uri.to_string(), place_of(&Lines::of(src), &tokens[decl], name.encode_utf16().count()))), hover })
         }
@@ -2169,13 +2187,19 @@ fn build_references(
     line: usize,
     character: usize,
     docs: &HashMap<String, String>,
+    left_out: Option<(String, Place)>,
 ) -> String {
     let Some(found) = find_name(uri, src, line, character, docs, true) else {
         return "[]".to_string();
     };
+    let file = |uri: &str| buffer_path(uri).map(|p| identity_or_self(&p));
     let mut locs = Vec::new();
     for (doc_uri, places) in &found.places {
-        for (l, s, e) in places {
+        let left_out = left_out.as_ref().filter(|(uri, _)| uri == doc_uri || (file(uri).is_some() && file(uri) == file(doc_uri)));
+        for place @ (l, s, e) in places {
+            if left_out.is_some_and(|(_, declared)| declared == place) {
+                continue;
+            }
             locs.push(format!(
                 "{{\"uri\":\"{}\",\"range\":{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}}}}",
                 escape_json(doc_uri),
@@ -2191,7 +2215,8 @@ fn build_references(
 
 /// Why `places` of `src`, where `found` is written, cannot take `new_name`: one of them would then be
 /// another name, or another name would be this one. The names are read again as they would be written.
-fn rename_clash(uri: &str, src: &str, places: &[Place], found: &Found, new_name: &str) -> Option<String> {
+/// `constant`: whether it is a module's `let`, by whose name no pattern may bind.
+fn rename_clash(uri: &str, src: &str, places: &[Place], found: &Found, new_name: &str, constant: bool) -> Option<String> {
     use crate::lexer::TokenKind as K;
     use crate::names::Name;
     let tokens = Lexer::new(src, 0, uri).tokenize().ok()?;
@@ -2236,9 +2261,13 @@ fn rename_clash(uri: &str, src: &str, places: &[Place], found: &Found, new_name:
                 renamed[j] && names[j] == Some(Name::Local(j)) && (one_list() || in_a_row())
             });
         taken || beside || then[at[i]] != was
-    })?;
+    });
+    let is_new = |k: usize| matches!(&after[k].kind, K::Ident(n) if n == new_name);
+    let a_constant = || constant && bare || (1..after.len()).any(|k| is_new(k) && matches!(after[k - 1].kind, K::Let) && then[k] == Some(Name::Global));
+    let bound = || crate::names::bound_by_patterns(&after).into_iter().find(|&k| is_new(k)).filter(|_| a_constant());
+    let line = clash.map(|i| tokens[i].span.line()).or_else(|| bound().map(|k| after[k].span.line()))?;
     let file = uri.rsplit('/').next().unwrap_or(uri);
-    Some(format!("with '{}' renamed to '{new_name}', the code at {file}:{} would mean something else", found.name, tokens[clash].span.line()))
+    Some(format!("with '{}' renamed to '{new_name}', the code at {file}:{} would mean something else", found.name, line))
 }
 
 /// The edit that renames the name at the cursor, or why it cannot be renamed here. A rename
@@ -2256,7 +2285,7 @@ fn build_rename(
         && !new_name.as_bytes()[0].is_ascii_digit()
         && new_name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
     let reserved = Lexer::new(new_name, 0, uri).tokenize().is_ok_and(|toks| !matches!(toks.first().map(|t| &t.kind), Some(crate::lexer::TokenKind::Ident(_))));
-    if !fits || reserved {
+    if !fits || reserved || new_name == "_" {
         return Err(format!("'{new_name}' cannot be a name"));
     }
     let Some(found) = find_name(uri, src, line, character, docs, true) else {
@@ -2267,6 +2296,7 @@ fn build_rename(
         None if doc_uri == uri => src.to_string(),
         None => buffer_path(doc_uri).and_then(|path| std::fs::read_to_string(path).ok()).unwrap_or_default(),
     };
+    let mut constant = false;
     match found.what {
         Name::Local(_) => {}
         Name::Member => {
@@ -2283,6 +2313,7 @@ fn build_rename(
             let declared_in = found.places.first().map_or(uri, |(declared_in, _)| declared_in);
             let ast = Lexer::new(&text_of(declared_in), 0, uri).tokenize().and_then(|tokens| Parser::new(tokens, uri).parse_module());
             let foreign = |item: &crate::ast::Item| matches!(&item.kind, ItemKind::ExternFn { name, .. } | ItemKind::ExternVar { name, .. } if *name == found.name);
+            constant = ast.as_ref().is_ok_and(|ast| ast.items.iter().any(|item| matches!(&item.kind, ItemKind::Global { mutable: false, name, .. } if *name == found.name)));
             let start = |item: &crate::ast::Item| found.name == "main" && matches!(&item.kind, ItemKind::FnDef { name, .. } if name == "main");
             if ast.as_ref().is_ok_and(|ast| ast.items.iter().any(start)) {
                 return Err("'main' is where a program starts, and is found by that name, so it cannot be renamed".to_string());
@@ -2302,7 +2333,7 @@ fn build_rename(
     }
     if new_name != found.name {
         for (doc_uri, places) in &found.places {
-            if let Some(why) = rename_clash(doc_uri, &text_of(doc_uri), places, &found, new_name) {
+            if let Some(why) = rename_clash(doc_uri, &text_of(doc_uri), places, &found, new_name, constant) {
                 return Err(why);
             }
         }
@@ -2494,6 +2525,12 @@ fn find_call_context(src: &str, line: usize, character: usize) -> Option<Call> {
     }
     let callee = &src[pos..end];
     if matches!(callee, "if" | "loop" | "match" | "fn" | "return") {
+        return None;
+    }
+    // The header of a function is no call of it.
+    let whole = bytes[..pos].iter().rposition(|b| !(b.is_ascii_alphanumeric() || b"_.".contains(b))).map_or(0, |k| k + 1);
+    let lead = bytes[..whole].trim_ascii_end();
+    if lead.len() < whole && lead.ends_with(b"fn") && !lead[..lead.len() - 2].last().is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_') {
         return None;
     }
     let receiver = (pos > 0 && bytes[pos - 1] == b'.').then(|| pos - 1);

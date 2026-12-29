@@ -183,11 +183,16 @@ pub(super) fn type_parameter(tokens: &[Token], index: usize, name: &str) -> Opti
                     return None;
                 }
             }
-            _ if nest == 1 && matches!(tokens[at - 1].kind, K::LBracket | K::Comma) && crate::names::word(&tokens[at]).is_some_and(|(n, _)| n == name) => return Some(at),
+            _ if nest == 1 && matches!(before(tokens, at), Some(K::LBracket | K::Comma)) && crate::names::word(&tokens[at]).is_some_and(|(n, _)| n == name) => return Some(at),
             _ => {}
         }
     }
     None
+}
+
+/// What comes before token `at`, on its line or one above it.
+pub(super) fn before(tokens: &[Token], at: usize) -> Option<&K> {
+    tokens[..at].iter().rev().map(|t| &t.kind).find(|kind| !matches!(kind, K::Newline))
 }
 
 /// What is written from token `at` to the end of its place in a list: `n: i64` in `(m: i64, n: i64)`.
@@ -200,6 +205,8 @@ pub(super) fn entry<'s>(src: &'s str, tokens: &[Token], at: usize) -> Option<&'s
             K::Comma if nest == 0 => break,
             K::RParen | K::RBracket | K::RBrace if nest == 0 => break,
             K::RParen | K::RBracket | K::RBrace => nest -= 1,
+            // A list may be written over several lines.
+            K::Newline => continue,
             _ => {}
         }
         end = t.span.end();
@@ -259,13 +266,14 @@ fn headers(uri: &str, src: &str) -> Vec<Header> {
         let from = start + (line.len() - line.trim_start().len());
         start += line.len();
         let text = &src[from..];
+        let bare = text.trim_start_matches("test ").trim_start_matches("up ");
         // An interface, to the end of its braces: no other stand in it.
-        if ["type ", "up type "].iter().any(|lead| text.starts_with(lead)) && line.contains("interface {") {
+        if bare.starts_with("type ") && line.contains("interface {") {
             let whole = text.split_inclusive('}').next().unwrap_or(text);
             out.extend(parse(&format!("{whole}\n")).iter().flat_map(|ast| &ast.items).flat_map(headers_of));
             continue;
         }
-        if !["fn ", "up fn ", "extern ", "up extern "].iter().any(|lead| text.starts_with(lead)) {
+        if !["fn ", "extern "].iter().any(|lead| bare.starts_with(lead)) {
             continue;
         }
         // Up to its body, or, for one that has none, its line's end.
