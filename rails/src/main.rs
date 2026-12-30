@@ -42,11 +42,20 @@ pub fn request_for(file: &Path, product: Product) -> Result<BuildRequest, String
     })
 }
 
+/// What `file` is checked as where nothing runs: its tests, a program, or, for a kit's module or a DLL,
+/// neither: they have no `main`.
+pub fn checked_as(file: &Path, tests: bool) -> Product {
+    match strata::project::entry_project_kind(file) {
+        _ if tests => Product::Tests,
+        Some(kind) if !kind.needs_main() => Product::Check { needs_main: false, tests: false },
+        _ => Product::Program,
+    }
+}
+
 /// The program, or with `--test` the file's tests, checked as the compiler checks it: what every
 /// check starts from.
 fn check(file: &Path, tests: bool) -> Result<(), String> {
-    let product = if tests { Product::Tests } else { Product::Program };
-    strata::driver::check_program(&request_for(file, product)?).map_err(|d| d.to_string())?;
+    strata::driver::check_program(&request_for(file, checked_as(file, tests))?).map_err(|d| d.to_string())?;
     Ok(())
 }
 
@@ -461,6 +470,22 @@ fn run_file(file: &Path, request: &Request, can: &[Check]) -> Result<(), ()> {
     Ok(())
 }
 
+/// The project `here` is in. A workspace's own folder is several, and rails checks one.
+fn one_project(here: &Path) -> Result<Option<strata::project::Project>, String> {
+    use strata::project::{Project, TargetKind};
+    if let Some(found) = Project::find_all(here)?
+        && found.workspace
+        && Project::of_file_in(here)?.is_none_or(|p| p.package.kind == TargetKind::Megakit)
+    {
+        let members: Vec<String> = found.projects.iter().map(|p| strata::locate::display(&p.root)).collect();
+        return Err(match members.is_empty() {
+            true => "this workspace has no members to check".to_string(),
+            false => format!("this is a workspace, and rails checks one project at a time: run it in the folder of one ({})", members.join(", ")),
+        });
+    }
+    Project::find(here)
+}
+
 fn run(request: Request) -> ExitCode {
     if request.is_empty() {
         print!("{}", command::choices());
@@ -468,8 +493,11 @@ fn run(request: Request) -> ExitCode {
     }
     // The project the file is in, or with no file the one here.
     let here = std::env::current_dir().unwrap_or_default();
-    let start = request.file.as_ref().and_then(|f| f.parent()).map(|p| here.join(p)).unwrap_or_else(|| here.clone());
-    let project = match strata::project::Project::find(&start) {
+    let found = match request.file.as_ref().and_then(|f| f.parent()) {
+        Some(folder) => strata::project::Project::of_file_in(&here.join(folder)),
+        None => one_project(&here),
+    };
+    let project = match found {
         Ok(p) => p,
         Err(message) => {
             // Of a file in a folder that is not there, it is the file that was asked for.
@@ -535,12 +563,26 @@ fn run(request: Request) -> ExitCode {
     for file in &files {
         let mut r = request.clone();
         r.file = Some(file.clone());
-        // A level runs its checks over the tests, where there are tests.
-        if r.level.is_some() && r.test.is_none() && levels::has_tests(file) {
+        // A level runs its checks over the tests, where there are tests; and of a project's files, only a
+        // program's entry is run as one.
+        let program = strata::project::entry_project_kind(file).is_some_and(|k| k.needs_main());
+        if (r.level.is_some() || request.file.is_none() && !program) && r.test.is_none() && levels::has_tests(file) {
             r.test = Some(None);
         }
+        let mut can = per_file.clone();
+        // A DLL with no tests has nothing to run.
+        if request.file.is_none() && !program && r.test.is_none() {
+            can.retain(|c| *c == Check::Static);
+            if can.len() < per_file.len() {
+                eprintln!("{} has no tests and is no program: only what needs nothing run is checked", strata::locate::display(file));
+            }
+            // Asked only for what must run something, rails could not.
+            if can.is_empty() && request.level.is_none() && checks == per_file {
+                return ExitCode::from(1);
+            }
+        }
         // The audit and a level's steps build what they need themselves.
-        if !per_file.is_empty() && run_file(file, &r, &per_file).is_err() {
+        if !can.is_empty() && run_file(file, &r, &can).is_err() {
             return ExitCode::from(1);
         }
     }

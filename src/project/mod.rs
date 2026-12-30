@@ -221,6 +221,15 @@ impl Project {
         }
     }
 
+    /// The project a file in `folder` is in. A workspace's own manifest, with no `[package]`, makes no
+    /// project of the file.
+    pub fn of_file_in(folder: &Path) -> Result<Option<Self>, String> {
+        match nearest_manifest(folder)? {
+            Some(manifest_path) if Manifest::load(&manifest_path)?.package.is_some() => Self::load(&manifest_path).map(Some),
+            _ => Ok(None),
+        }
+    }
+
     /// The projects a command run in `start` applies to. In a workspace's root folder that is
     /// every member; anywhere else it is the one project `start` is in.
     pub fn find_all(start: &Path) -> Result<Option<Found>, String> {
@@ -375,14 +384,19 @@ impl Project {
                 return Err(format!("dev dependency {name} of {by}: {} does not hold kit {name}", locate::display(&manifest_path)));
             }
             let src = folder.join("src");
-            if let Some((_, there)) = libraries.kits.iter().find(|(n, _)| *n == name) {
-                if *there == src {
-                    continue;
-                }
+            let there = libraries.kits.iter().find(|(n, _)| *n == name).map(|(_, there)| there);
+            let known = there.is_some_and(|there| same_file(there, &src));
+            if known && (name == *who || dev_kits.contains(&name)) {
+                continue;
+            }
+            // One known and not gone through is a member of this workspace: what it needs comes along.
+            if let Some(there) = there.filter(|_| !known) {
                 let what = if self.workspace_kits.iter().any(|(m, _)| *m == name) { "a member of this workspace".to_string() } else { format!("the kit in {}", locate::display(there)) };
                 return Err(format!("kit {name} is a dev dependency of {by} ({}) and also {what}; it can be only one", locate::display(&folder)));
             }
-            libraries.kits.push((name.clone(), src));
+            if !known {
+                libraries.kits.push((name.clone(), src));
+            }
             dev_kits.push(name.clone());
             for (n, v) in manifest.dependencies {
                 match wanted.iter().find(|(w, _)| *w == n) {
@@ -872,18 +886,15 @@ pub fn dev_listed(dev: &[(String, PathBuf)]) -> Option<String> {
 ///
 /// A manifest that cannot be read, or a project whose kits cannot be found, is this file's error
 /// as it is the project's (BUG 262): a file of the project sees what the project sees, or nothing
-/// is built. A workspace's own manifest, with no `[package]`, makes no project of the file.
+/// is built.
 pub fn libraries_for(file: &Path) -> Result<Option<Libraries>, String> {
     let Some(folder) = locate::identity(file).ok().and_then(|file| file.parent().map(Path::to_path_buf)) else {
         return Ok(Libraries::find());
     };
-    let Some(manifest_path) = nearest_manifest(&folder)? else {
-        return Ok(Libraries::find());
-    };
-    if Manifest::load(&manifest_path)?.package.is_none() {
-        return Ok(Libraries::find());
+    match Project::of_file_in(&folder)? {
+        Some(project) => project.libraries(None),
+        None => Ok(Libraries::find()),
     }
-    Project::load(&manifest_path)?.libraries(None)
 }
 
 /// The import root (see [`Project::import_root`]) for one source file, wherever it is: that of

@@ -420,7 +420,7 @@ pub fn run(file: &Path, against: Option<&str>) -> Result<Vec<Said>, String> {
     let here = std::env::current_dir().unwrap_or_default();
     let folder = file.parent().map(|p| here.join(p)).unwrap_or_else(|| here.clone());
     let folder = strata::locate::identity(&folder).unwrap_or(folder);
-    let project = Project::find(&folder)?;
+    let project = Project::of_file_in(&folder)?;
     let root = project.as_ref().map(|p| p.root.clone()).unwrap_or(folder);
     let mut said = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
@@ -483,18 +483,9 @@ pub fn run(file: &Path, against: Option<&str>) -> Result<Vec<Said>, String> {
         let b = strata::driver::build(request).map_err(|d| d.to_string())?;
         Ok((a.bytes().unwrap_or_default().to_vec(), b.bytes().unwrap_or_default().to_vec(), a.warnings.iter().map(|w| w.to_string()).collect()))
     };
-    let request = match &project {
-        Some(p) => match (p.entry(), p.package.kind) {
-            (Some(entry), TargetKind::Exe) => Some(p.request(&entry, Product::Program, Mode::Release, None)?),
-            (Some(entry), TargetKind::Gui) => Some(p.request(&entry, Product::Windowed, Mode::Release, None)?),
-            _ => match test_files.first() {
-                Some(t) => Some(p.request(t, Product::Tests, Mode::Release, None)?),
-                None => None,
-            },
-        },
-        None => Some(BuildRequest::new(test_files.first().map(PathBuf::as_path).unwrap_or(file), Product::Tests)),
-    };
-    if let Some(request) = request {
+    let alone = [file.to_path_buf()];
+    let files = if test_files.is_empty() && project.is_none() { &alone[..] } else { &test_files };
+    if let Some(request) = crate::levels::to_build_twice(files, project.as_ref())? {
         let (a, b, w) = twice(&request)?;
         warnings.extend(w);
         if a == b {

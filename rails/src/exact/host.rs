@@ -104,6 +104,8 @@ pub struct Contents {
     bytes: RefCell<Vec<u8>>,
     /// What each handle open to it may do: gone once the handle is closed.
     opened: RefCell<Vec<Weak<Opened>>>,
+    /// Taken away or replaced: it has no name any more.
+    gone: Cell<bool>,
 }
 
 /// What a handle may do with its file, and what it lets others do meanwhile.
@@ -114,6 +116,8 @@ pub struct Opened {
     /// Every write goes to the end (`FILE_APPEND_DATA` without `FILE_WRITE_DATA`).
     append: bool,
     delete: bool,
+    /// Nothing is run from an isolated file, but others must let it be read all the same.
+    execute: bool,
     share: u32,
 }
 
@@ -131,19 +135,26 @@ impl Opened {
             write,
             append: !write && access & 0x4 != 0,
             delete: access & (ALL | 0x1_0000) != 0,
+            execute: access & (0x2000_0000 | ALL | 0x20) != 0,
             share,
         }
     }
 
-    /// Whether what `other` does is what this one lets others do.
+    /// Whether what `other` does is what this one lets others do. One that only asks about the file has no say.
     fn lets(&self, other: &Opened) -> bool {
-        !(other.read && self.share & SHARE_READ == 0 || (other.write || other.append) && self.share & SHARE_WRITE == 0 || other.delete && self.share & SHARE_DELETE == 0)
+        let asks = !(self.read || self.execute || self.write || self.append || self.delete);
+        asks || !((other.read || other.execute) && self.share & SHARE_READ == 0 || (other.write || other.append) && self.share & SHARE_WRITE == 0 || other.delete && self.share & SHARE_DELETE == 0)
     }
 }
 
 impl Contents {
     fn holding(bytes: Vec<u8>) -> Rc<Contents> {
-        Rc::new(Contents { bytes: RefCell::new(bytes), opened: RefCell::default() })
+        Rc::new(Contents { bytes: RefCell::new(bytes), opened: RefCell::default(), gone: Cell::new(false) })
+    }
+
+    /// Whether any handle is open to it, if only to ask: nothing is put in its place then.
+    fn is_open(&self) -> bool {
+        self.opened.borrow().iter().any(|o| o.strong_count() > 0)
     }
 
     /// Whether the handles open to it now let it be opened as `new` too, and `new` lets them be.
@@ -207,9 +218,9 @@ impl Node {
 const ISOLATED_MOST: usize = 1 << 31;
 
 /// Taking a file's name away, or giving it another: what has it open must share that.
-const TAKING_AWAY: Opened = Opened { read: false, write: false, append: false, delete: true, share: SHARE_READ | SHARE_WRITE | SHARE_DELETE };
-/// Putting another file in its place: nothing may have it open.
-const REPLACING: Opened = Opened { share: 0, ..TAKING_AWAY };
+const TAKING_AWAY: Opened = Opened { read: false, write: false, append: false, delete: true, execute: false, share: SHARE_READ | SHARE_WRITE | SHARE_DELETE };
+/// Opening the folder a file is moved into, which may turn out to be no folder.
+const MOVING_INTO: Opened = Opened { write: true, delete: false, share: SHARE_READ | SHARE_WRITE, ..TAKING_AWAY };
 
 /// `FSCTL_GET_REPARSE_POINT`.
 pub const LEADS: u32 = 0x0009_00A8;
@@ -515,8 +526,15 @@ impl Host {
         let whole = self.resolve(path);
         let there = self.memory.get(&Self::key(&whole));
         let ended = path.ends_with(['\\', '/']) && there.map_or(new, |n| n.data.is_some());
-        let odd = |(i, c): (usize, char)| matches!(c, '<' | '>' | '"' | '|' | '?' | '*' | '\0'..='\x1F') || c == ':' && i != 1;
-        if ended || !whole.starts_with("\\\\") && whole.chars().enumerate().any(odd) { Err(err::INVALID_NAME) } else { Ok(()) }
+        let odd = |&(i, c): &(usize, char)| matches!(c, '<' | '>' | '"' | '|' | '?' | '*' | '\0'..='\x1F') || c == ':' && i != 1;
+        let at = whole.char_indices().find(odd).filter(|_| !whole.starts_with("\\\\"));
+        // The folders before such a name are looked for first.
+        if let Some((at, _)) = at
+            && self.memory.get(&Self::key(Self::parent(&whole[..at]))).is_none_or(|n| n.data.is_some())
+        {
+            return Err(err::PATH_NOT_FOUND);
+        }
+        if ended || at.is_some() { Err(err::INVALID_NAME) } else { Ok(()) }
     }
 
     /// Whether `path` is a drive's own folder, which is in no other.
@@ -609,8 +627,10 @@ impl Host {
                 (3 | 5, None) => return Err(err::FILE_NOT_FOUND),
                 (_, Some(n)) => {
                     let file = n.data.clone().ok_or(err::ACCESS_DENIED)?;
-                    file.may(&how)?;
-                    if matches!(disposition, 2 | 5) {
+                    // To empty it is to write to it, whatever is asked for besides.
+                    let empties = matches!(disposition, 2 | 5);
+                    file.may(&Opened { write: how.write || empties, ..*how })?;
+                    if empties {
                         file.bytes.borrow_mut().clear();
                     }
                     file
@@ -656,13 +676,15 @@ impl Host {
 
     pub fn write(&mut self, f: &mut OpenFile, bytes: &[u8]) -> Result<(), u32> {
         match f {
+            // Windows is asked even of nothing, which a file not opened to write refuses.
+            OpenFile::Real(file) if bytes.is_empty() => file.write(bytes).map(|_| ()).map_err(|e| io_error(&e)),
             OpenFile::Real(file) => file.write_all(bytes).map_err(|e| io_error(&e)),
             OpenFile::Memory { file, pos, how } => {
                 if !how.write && !how.append {
                     return Err(err::ACCESS_DENIED);
                 }
                 let mut data = file.bytes.borrow_mut();
-                let at = if how.append { data.len() } else { pos.get() as usize };
+                let at = if how.append && !bytes.is_empty() { data.len() } else { pos.get() as usize };
                 if at + bytes.len() > ISOLATED_MOST {
                     return Err(err::DISK_FULL);
                 }
@@ -679,7 +701,7 @@ impl Host {
     }
 
     /// As `read`, from `at` bytes after the start, as an `OVERLAPPED` asks it of a file opened to be waited for:
-    /// the file is then where that ended, and where it was if nothing was read.
+    /// the file is then where that ended, at `at` if that is past its end, and where it was if asked for nothing.
     pub fn read_at(&mut self, f: &mut OpenFile, n: usize, at: u64) -> Result<Vec<u8>, u32> {
         let got = if let OpenFile::Real(file) = f {
             let mut buf = vec![0; n];
@@ -690,7 +712,7 @@ impl Host {
             let was = self.seek(f, 0, 1)?;
             self.seek(f, at as i64, 0).map_err(|_| err::INVALID_PARAMETER)?;
             let got = self.read(f, n);
-            if got.as_ref().map_or(true, Vec::is_empty) {
+            if got.is_err() || n == 0 {
                 self.seek(f, was as i64, 0)?;
             }
             got?
@@ -801,7 +823,7 @@ impl Host {
                 let (now, size) = (self.filetime(steps), file.bytes.borrow().len() as u64);
                 let (low, high) = (now as u32, (now >> 32) as u32);
                 let which = Rc::as_ptr(file) as u64;
-                Ok([marks_of(false), low, high, low, high, low, high, 0, (size >> 32) as u32, size as u32, 1, (which >> 32) as u32, which as u32])
+                Ok([marks_of(false), low, high, low, high, low, high, 0, (size >> 32) as u32, size as u32, !file.gone.get() as u32, (which >> 32) as u32, which as u32])
             }
         }
     }
@@ -834,13 +856,20 @@ impl Host {
         did(unsafe { win::CreateSymbolicLinkW(self.real(at).as_ptr(), wide(to).as_ptr(), flags) } as i32)
     }
 
+    /// Take isolated file `key` away: a program that has it open keeps what is in it.
+    fn forget(&mut self, key: &str) {
+        if let Some(Node { data: Some(file), .. }) = self.memory.remove(key) {
+            file.gone.set(true);
+        }
+    }
+
     pub fn delete(&mut self, name: &str) -> Result<(), u32> {
         let path = self.resolve(name);
         if self.isolate {
             self.nameable(name, false)?;
             let key = Self::key(&path);
             self.memory.get(&key).ok_or_else(|| self.missing(&path))?.data.as_ref().ok_or(err::ACCESS_DENIED)?.may(&TAKING_AWAY)?;
-            self.memory.remove(&key);
+            self.forget(&key);
             return Ok(());
         }
         // SAFETY: the path ends with a NUL.
@@ -936,31 +965,34 @@ impl Host {
             if there.data.is_none() && Self::key(&self.cwd).starts_with(&inside) {
                 return Err(err::ACCESS_DENIED);
             }
-            self.nameable(new, false).or_else(|e| if self.memory.contains_key(&tk) { Ok(()) } else { Err(e) })?;
+            // The old name is opened before the new one is looked at.
+            self.not_here(&from)?;
             if let Some(file) = &there.data {
                 file.may(&TAKING_AWAY)?;
             }
             let above = Self::key(Self::parent(&to));
             let into = self.memory.get(&above).ok_or(err::PATH_NOT_FOUND)?;
-            // None goes into itself, and a folder with a file open in it stays where it is.
-            match &there.data {
-                _ if above == fk => return Err(err::SHARING_VIOLATION),
-                _ if tk.starts_with(&inside) => return Err(err::ACCESS_DENIED),
-                Some(_) => {}
-                None => {
-                    let open = |(k, n): (&String, &Node)| k.starts_with(&inside) && n.data.as_ref().is_some_and(|f| f.may(&REPLACING).is_err());
-                    if self.memory.iter().any(open) {
-                        return Err(err::ACCESS_DENIED);
-                    }
-                }
+            // None goes into itself.
+            if above == fk || tk.starts_with(&inside) {
+                return Err(if above == fk { err::SHARING_VIOLATION } else { err::ACCESS_DENIED });
+            }
+            if into.data.is_some() && new.ends_with(['\\', '/']) {
+                return Err(err::INVALID_NAME);
+            }
+            into.data.as_ref().map_or(Ok(()), |file| file.may(&MOVING_INTO))?;
+            // A folder with a file open in it stays where it is.
+            let open = |(k, n): (&String, &Node)| k.starts_with(&inside) && n.data.as_ref().is_some_and(|f| f.is_open());
+            if there.data.is_none() && self.memory.iter().any(open) {
+                return Err(err::ACCESS_DENIED);
             }
             if into.data.is_some() {
                 return Err(err::INVALID_PARAMETER);
             }
+            self.nameable(new, false).or_else(|e| if self.memory.contains_key(&tk) { Ok(()) } else { Err(e) })?;
             if fk != tk && let Some(there) = self.memory.get(&tk) {
                 match &there.data {
-                    Some(file) if replace => file.may(&REPLACING).map_err(|_| err::ACCESS_DENIED)?,
-                    None if replace => return Err(err::ACCESS_DENIED),
+                    Some(file) if replace && !file.is_open() => file.gone.set(true),
+                    _ if replace => return Err(err::ACCESS_DENIED),
                     _ => return Err(err::ALREADY_EXISTS),
                 }
             }
@@ -1081,5 +1113,41 @@ mod tests {
         h.wait(5);
         assert_eq!(h.millis(0), 3_600_005);
         assert_eq!(h.filetime(0), ISOLATED_START + 50_000);
+    }
+
+    // BUG 935: each as Windows answers it, found by random calls made of both.
+    #[test]
+    fn isolated_files_are_shared_moved_and_read_as_windows_has_it() {
+        const READ: u32 = 0x8000_0000;
+        const WRITE: u32 = 0x4000_0000;
+        let mut h = Host::new(true, "p.exe", &[]);
+        // One that only asks has no say in sharing, but nothing is put in its place.
+        let asks = h.open("a", 0, 0, 2, 0).ok().unwrap().0;
+        let mut f = h.open("a", READ | WRITE, 7, 3, 0).ok().unwrap().0;
+        h.write(&mut f, b"123456789").unwrap();
+        drop(f);
+        drop(h.open("b", WRITE, 0, 2, 0));
+        assert_eq!(h.rename("b", "a", 1), Err(err::ACCESS_DENIED));
+        // Taken away while it is open, it has no name left.
+        assert_eq!(h.info(&asks, 0).unwrap()[10], 1);
+        h.delete("a").unwrap();
+        assert_eq!(h.info(&asks, 0).unwrap()[10], 0);
+        // To empty a file is to write to it; to run it is to read it.
+        let held = h.open("b", WRITE, 1, 3, 0).ok().unwrap().0;
+        assert_eq!(h.open("b", 0, 7, 2, 0).err(), Some(err::SHARING_VIOLATION));
+        assert_eq!(h.open("b", 0x2000_0000, 1, 3, 0).err(), Some(err::SHARING_VIOLATION));
+        drop(held);
+        // A read past the end leaves the file there, one of nothing where it was.
+        let mut f = h.open("b", READ | WRITE, 7, 3, 0).ok().unwrap().0;
+        assert_eq!(h.read_at(&mut f, 3, 100), Err(err::HANDLE_EOF));
+        assert_eq!(h.seek(&mut f, 0, 1), Ok(100));
+        assert_eq!((h.read_at(&mut f, 0, 5), h.write_at(&mut f, b"", 7)), (Ok(Vec::new()), Ok(0)));
+        assert_eq!(h.seek(&mut f, 0, 1), Ok(100));
+        // Folders before the letters no name has; the old name before the new one; and a file is no folder.
+        assert_eq!((h.delete("x\\y*"), h.delete("y*")), (Err(err::PATH_NOT_FOUND), Err(err::INVALID_NAME)));
+        assert_eq!(h.rename(".", "b?", 0), Err(err::SHARING_VIOLATION));
+        h.make_dir("d").unwrap();
+        drop(f);
+        assert_eq!((h.rename("d", "b\\d", 0), h.rename("d", "b\\d\\", 0)), (Err(err::INVALID_PARAMETER), Err(err::INVALID_NAME)));
     }
 }

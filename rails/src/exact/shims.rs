@@ -70,6 +70,17 @@ mod win {
         pub fn GetDynamicTimeZoneInformation(zone: *mut u8) -> u32;
         pub fn GetTimeZoneInformationForYear(year: u16, zone: *const u8, out: *mut u8) -> i32;
     }
+    /// A `UNICODE_STRING`: its lengths in bytes.
+    #[repr(C)]
+    pub struct Text {
+        pub len: u16,
+        pub room: u16,
+        pub at: *const u16,
+    }
+    #[link(name = "ntdll", kind = "raw-dylib")]
+    unsafe extern "system" {
+        pub fn RtlIsNameInExpression(pattern: *const Text, name: *const Text, either_case: u8, capitals: *const u16) -> u8;
+    }
     #[link(name = "advapi32")]
     unsafe extern "system" {
         pub fn EnumDynamicTimeZoneInformation(index: u32, zone: *mut u8) -> u32;
@@ -848,10 +859,10 @@ impl Machine<'_> {
                 if bare.len() < pattern.len() && !bare.is_empty() && !bare.ends_with(':') {
                     return Ok(Some(self.fail(err::INVALID_PARAMETER, INVALID)));
                 }
-                // `C:*` is what is in the folder the program is in on that drive.
-                let on_drive = pattern.split_at_checked(2).filter(|(d, _)| d.ends_with(':') && !pattern.contains(['\\', '/']));
-                let here = on_drive.map_or(".".to_string(), |(d, _)| format!("{d}."));
-                let (dir, glob) = pattern.rsplit_once(['\\', '/']).unwrap_or((&here, on_drive.map_or(pattern.as_str(), |(_, g)| g)));
+                // Whole, as any path is made: `d\..\*`, and `C:*`, which is in the folder the program is in.
+                let whole = self.host.resolve(&pattern);
+                let (dir, glob) = whole.rsplit_once('\\').unwrap_or(("", &whole));
+                let dotted = pattern.ends_with('.');
                 // The folder of `\*` and of `C:\*` is the root, and not the current folder of a drive.
                 let dir = &if dir.is_empty() || dir.ends_with(':') { format!("{dir}\\") } else { dir.to_string() };
                 match self.host.list(dir, self.steps) {
@@ -867,7 +878,8 @@ impl Machine<'_> {
                             }
                         }
                         found.extend(list);
-                        found.retain(|(n, _)| matches(glob, n));
+                        // `..` is there whenever `.` is.
+                        found.retain(|(n, _)| matches(glob, dotted, if n == ".." { "." } else { n }));
                         if found.is_empty() {
                             self.fail(err::FILE_NOT_FOUND, INVALID)
                         } else {
@@ -1197,38 +1209,36 @@ fn about_bytes(a: &About) -> [u8; 36] {
     b
 }
 
-/// Whether `name` matches a `FindFirstFile` pattern of `*` and `?`, as Windows compares names:
-/// letters in either case.
-fn matches(pattern: &str, name: &str) -> bool {
+/// Whether `name` matches a `FindFirstFile` pattern, as Windows compares names: letters in either case.
+/// `dotted` is for one written with a dot at its end, which the path made whole has lost.
+fn matches(pattern: &str, dotted: bool, name: &str) -> bool {
     // `*.*` matches every name, those without a dot too.
     if pattern == "*.*" {
         return true;
     }
-    const ANY: u16 = b'*' as u16;
-    const ONE: u16 = b'?' as u16;
-    let (p, n) = (super::host::capitals(pattern), super::host::capitals(name));
-    // The last `*` met takes one letter more each time what follows it does not fit; an earlier one
-    // never has to.
-    let (mut i, mut k, mut star) = (0, 0, None);
-    while k < n.len() {
-        match p.get(i) {
-            Some(&ANY) => {
-                star = Some((i, k));
-                i += 1;
-            }
-            Some(&c) if c == ONE || c == n[k] => {
-                i += 1;
-                k += 1;
-            }
-            _ => {
-                let Some((at, from)) = star else { return false };
-                star = Some((at, from + 1));
-                i = at + 1;
-                k = from + 1;
-            }
+    // The rules of MS-DOS, in letters that no name has: `<` is a `*` as far as the last dot, `>` a `?`
+    // that also passes over a dot or the end, and `"` a dot or the end. So `a.*` finds `a`.
+    let mut p = super::host::capitals(pattern);
+    let is = |u: u16, c: u8| u == c as u16;
+    for i in 0..p.len() {
+        let wild = is(p[i], b'*') || is(p[i], b'?');
+        if i > 0 && wild && is(p[i - 1], b'.') {
+            p[i - 1] = b'"' as u16;
+        }
+        if i > 0 && is(p[i], b'.') && is(p[i - 1], b'*') {
+            p[i - 1] = b'<' as u16;
+        }
+        if is(p[i], b'?') {
+            p[i] = b'>' as u16;
         }
     }
-    p[i..].iter().all(|&c| c == ANY)
+    if let Some(last) = p.last_mut().filter(|last| dotted && is(**last, b'*')) {
+        *last = b'<' as u16;
+    }
+    let n = super::host::capitals(name);
+    let text = |of: &[u16]| win::Text { len: 2 * of.len() as u16, room: 2 * of.len() as u16, at: of.as_ptr() };
+    // SAFETY: both texts are here until it answers, and it only reads them.
+    unsafe { win::RtlIsNameInExpression(&text(&p), &text(&n), 1, std::ptr::null()) != 0 }
 }
 
 #[cfg(test)]
@@ -1237,12 +1247,17 @@ mod tests {
 
     #[test]
     fn find_patterns_match_as_windows_does() {
-        assert!(matches("*", "a.txt") && matches("*.*", "noext") && matches("*.TXT", "a.txt"));
-        assert!(matches("a?c", "abc") && !matches("a?c", "ac") && !matches("*.str", "a.txt"));
-        assert!(matches("*a*b", "xaabab") && matches("a**", "a") && !matches("*ab?", "abab") && matches("*", ""));
+        assert!(matches("*", false, "a.txt") && matches("*.*", false, "noext") && matches("*.TXT", false, "a.txt"));
+        assert!(matches("a?c", false, "abc") && !matches("a?c", false, "ac") && !matches("*.str", false, "a.txt"));
+        assert!(matches("*a*b", false, "xaabab") && matches("a**", false, "a"));
+        // `?` is a letter or, after the last one, none.
+        assert!(matches("*ab?", false, "abab") && !matches("*ab?", false, "ababcd"));
         // BUG 630: letters by Windows' own table, and `?` one UTF-16 unit.
-        assert!(matches("é*", "É.txt") && matches("??", "😀") && !matches("?", "😀"));
+        assert!(matches("é*", false, "É.txt") && matches("??", false, "😀") && !matches("?", false, "😀"));
+        // BUG 935: a dot may be the name's end, and a dot last in the pattern is one the name has not.
+        assert!(matches("b.*", false, "b") && matches("b?", false, "b") && !matches("b.*", false, "bc"));
+        assert!(matches("*", true, "noext") && !matches("*", true, "a.txt") && matches("*.x", false, "a.b.x"));
         // BUG 619: each star was tried at every place the others were.
-        assert!(!matches(&("*a".repeat(20) + "b"), &"a".repeat(200)));
+        assert!(!matches(&("*a".repeat(20) + "b"), false, &"a".repeat(200)));
     }
 }

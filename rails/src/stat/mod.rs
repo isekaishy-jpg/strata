@@ -15,7 +15,6 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use strata::diag::readable;
-use strata::driver::Product;
 use strata::typed_ast::{TypedBlock, TypedExpr, TypedExprKind, TypedFn, TypedLoopKind, TypedPattern, TypedProgram, TypedStmt};
 use strata::types::{FnId, StructId, Ty};
 
@@ -139,8 +138,7 @@ fn generic_release_types(files: &[String]) -> HashSet<String> {
 
 /// Run `static` on `file`: its program checked, its own files looked at.
 pub fn check(file: &Path, tests: bool) -> Result<Outcome, String> {
-    let product = if tests { Product::Tests } else { Product::Program };
-    let program = strata::driver::check_program(&crate::request_for(file, product)?).map_err(|d| d.to_string())?;
+    let program = strata::driver::check_program(&crate::request_for(file, crate::checked_as(file, tests))?).map_err(|d| d.to_string())?;
     let libs = strata::locate::Libraries::find();
     let norm = |p: &str| p.replace('/', "\\").to_ascii_lowercase();
     let lib_dirs: Vec<String> = libs.iter().flat_map(|l| [&l.std, &l.kit]).filter_map(|d| std::fs::canonicalize(d).ok()).map(|d| {
@@ -479,11 +477,13 @@ fn uses_in_stmt(ctx: &Ctx, s: &TypedStmt, m: &Made, u: &mut Uses) {
     }
 }
 
-/// Whether nothing comes after `s`: a loop that nothing ends, a stop, or the end of the program.
-fn ends(ctx: &Ctx, s: &TypedStmt) -> bool {
-    let all = |b: &TypedBlock| b.stmts.iter().any(|s| ends(ctx, s));
+/// Whether nothing comes after `s`: a loop that nothing ends, a stop, or the end of the program; with
+/// `errors_free`, an error given back too, where an `errdefer` does what is owed.
+fn ends(ctx: &Ctx, s: &TypedStmt, errors_free: bool) -> bool {
+    let all = |b: &TypedBlock| b.stmts.iter().any(|s| ends(ctx, s, errors_free));
     match s {
         TypedStmt::Panic { .. } => true,
+        TypedStmt::Return(Some(v)) => errors_free && matches!(v.kind, TypedExprKind::Err(_)),
         TypedStmt::Loop { kind, body, .. } if matches!(**kind, TypedLoopKind::Infinite) => !broken(body, &mut Vec::new()),
         TypedStmt::Expr(e) => exits(ctx, e),
         TypedStmt::Block(b) => all(b),
@@ -810,7 +810,7 @@ fn dropped(ctx: &mut Ctx, name: &str, sid: StructId, maybe: bool, (b, from, valu
             left_at = Some((line_of(b, j, line), what));
         }
         // Where nothing comes after, nothing is dropped (BUG 783).
-        if ends(ctx, later) {
+        if ends(ctx, later, errors_free) {
             freed = true;
             break;
         }
@@ -820,11 +820,13 @@ fn dropped(ctx: &mut Ctx, name: &str, sid: StructId, maybe: bool, (b, from, valu
         uses_in_expr(ctx, value, &made, &mut u);
         escaped |= u.escaped || made.gives(ctx.p, value);
     }
-    if escaped || deferred {
-        return;
-    }
     let ty = ctx.struct_name(sid);
-    if !freed {
+    if escaped {
+        // Handed on, but not by a way out of the block before that.
+        if let Some((at, what)) = left_at {
+            ctx.findings.push(Said { file: file.to_string(), line: at, text: format!("leaves {what} here with `{name}`, the {ty} made at line {line}, neither freed nor handed on; free it first, or `errdefer` its free where it is made") });
+        }
+    } else if !freed && !deferred {
         ctx.findings.push(Said { file: file.to_string(), line, text: format!("makes `{name}`, a {ty}, and never frees it or hands it on") });
     } else if let Some((at, what)) = left_at {
         ctx.findings.push(Said { file: file.to_string(), line: at, text: format!("leaves {what} here with `{name}`, the {ty} made at line {line}, not yet freed; `defer` its free where it is made") });

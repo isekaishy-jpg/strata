@@ -1,6 +1,6 @@
 # Strata v1.11.0 — Language, Library & Tooling Reference
 
-Factual inventory of what is available in Strata `v1.11.0` (native Windows x86_64 codegen and PE32+ linker). For exact semantics, edge cases, or full API signatures, inspect the compiler source (`src/`), `std/`/`kit/`, or run `strata doc`.
+Factual inventory of what is available in Strata `v1.11.2` (native Windows x86_64 codegen and PE32+ linker). For exact semantics, edge cases, or full API signatures, inspect the compiler source (`src/`), `std/`/`kit/`, or run `strata doc`.
 
 ---
 
@@ -486,7 +486,8 @@ The kits are a project of their own, `kit/strata.toml`: `strata test --both` in 
 
 `strata rails [level] [--check...] [file.str] [options] [-- program arguments]` starts
 `strata-rails.exe`, released with the compiler and locked to its build. With no file it checks the
-project in the current folder: each of its files with tests (its entry file if none has). With
+project in the current folder: each of its files with tests (its entry file if none has), by its
+tests, but a program's entry as the program where neither a level nor `--test` is given. With
 neither a level nor a check it lists them. It reports what it finds, on standard error (`--json`:
 standard output, for tools); the exit code says only whether it could run: 0 it ran, 1 it could
 not, 2 a command line it cannot read. `--deny-findings` asks for one more, for a step that must
@@ -575,8 +576,10 @@ did, the stack, and the command that replays it; what it could not check is repo
   opened that a test leaves open.
 - **`static`**, with nothing run: findings for a value of a must-free type (one with `free`,
   `destroy` or `uninit`, or only `close`; a generic type that declares one is must-free in every
-  instance, whether or not the program frees any) some path drops (one whose memory is given back, kept elsewhere or freed
-  by its address is not dropped), a lock copied by value, and a
+  instance, whether or not the program frees any) that a local holds and some path drops (one whose
+  memory is given back, kept elsewhere or freed by its address is not dropped; one freed in a branch
+  is taken as rightly kept or gone in the others, and one put in a record, an array or a tuple is not
+  followed: `memory` tells of those as they run), a lock copied by value, and a
   `panic` with the words a test expects of one; hints for a module-level `var` written from code a thread
   starts in, with no lock, and read elsewhere (right where the thread is joined first; `threads`
   finds the races), an `as` that may cut a value short, a local hiding another, and

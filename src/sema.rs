@@ -4436,6 +4436,9 @@ impl<'lint> Sema<'lint> {
         if Ty::named(name).is_some() {
             return Err(self.err(mod_id, span, format!("`{name}` is a type of the language, which nothing in brackets follows; an array of three is `[3]{name}`")));
         }
+        if self.mod_envs[mod_id].imports.contains_key(name) {
+            return Err(self.err(mod_id, span, format!("`{name}` is a module: what is in it is written `{name}.` and its name")));
+        }
         let hint = instead_of(name, self.names_here(mod_id));
         Err(self.err(mod_id, span, format!("undefined symbol '{}'{}", name, hint)))
     }

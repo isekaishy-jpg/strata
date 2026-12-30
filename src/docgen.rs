@@ -3,7 +3,7 @@
 //! while respecting Strata's bottom-up visibility boundaries.
 
 use crate::ast::*;
-use crate::diag::Diagnostic;
+use crate::diag::{Diagnostic, Span};
 use crate::lexer::Lexer;
 use crate::parser::Parser;
 
@@ -99,6 +99,7 @@ fn generate_markdown_here(
                     TypeDefBody::Interface(methods) => {
                         out.push_str(&format!("{vis_kw}type {name}{tparams} = interface {{\n"));
                         for m in methods {
+                            out.push_str(&inner_docs(src, &lines, m.span));
                             let written = m.params.iter().map(|p| format!("{}: {}", p.name, format_type_expr(&p.ty)));
                             let ps: Vec<String> = m.names_self.then(|| "self".to_string()).into_iter().chain(written).collect();
                             let ret_s = match &m.ret {
@@ -113,6 +114,7 @@ fn generate_markdown_here(
                         let pk = layout.prefix();
                         out.push_str(&format!("{vis_kw}type {name}{tparams} = {pk}{{\n"));
                         for f in fields {
+                            out.push_str(&inner_docs(src, &lines, f.span));
                             let def_str = if f.default.is_some() { " = ..." } else { "" };
                             let bits = f.bits.map(|b| format!(":{b}")).unwrap_or_default();
                             out.push_str(&format!(
@@ -127,6 +129,7 @@ fn generate_markdown_here(
                         let held = tag.as_ref().map(|t| format!(": {}", format_type_expr(t))).unwrap_or_default();
                         out.push_str(&format!("{vis_kw}type {name}{tparams}{held} =\n"));
                         for v in variants {
+                            out.push_str(&inner_docs(src, &lines, v.span));
                             // What it is given as it is written, such as `0x10`.
                             let given = v.given_span.and_then(|at| src.get(at.start()..at.end())).map(|s| format!(" = {}", s.trim())).unwrap_or_default();
                             let carried = if v.payload.is_empty() {
@@ -301,6 +304,16 @@ fn extract_module_docs(lines: &[&str]) -> String {
 fn doc_beside(lines: &[&str], it: &Item) -> String {
     let doc = extract_item_docs(lines, it.span.line());
     if doc.is_empty() { doc } else { format!(": {}", doc.replace('\n', "\n  ")) }
+}
+
+/// The comment over a field, a variant or an interface's function, as it stands in the declaration: over
+/// the first of a line alone, since what is over that line is not of the others, nor of a type written in one.
+fn inner_docs(src: &str, lines: &[&str], at: Span) -> String {
+    let before = src.get(..at.start()).map_or("", |s| s.rsplit('\n').next().unwrap_or(s)).trim();
+    if !matches!(before, "" | "|") {
+        return String::new();
+    }
+    extract_item_docs(lines, at.line()).lines().map(|l| format!("    /// {l}").trim_end().to_string() + "\n").collect()
 }
 
 fn extract_item_docs(lines: &[&str], item_line_1based: usize) -> String {

@@ -985,8 +985,12 @@ fn join(files: &[(String, Arc<CoffObject>)], options: &LinkOptions, own: &OwnCal
     // it is the program's entry. Which definition was meant cannot be known. A name nothing refers
     // to is no mistake: two objects may each have an `up fn` of one name that only they call.
     if !duplicates.is_empty() {
-        let mut used: HashSet<String> = files.iter().flat_map(|(_, object)| object.referenced_undefined_symbols()).collect();
-        used.insert("_start".to_string());
+        // Also one that asks for it weakly, holds a variable that any may, or reaches it as a DLL's.
+        let mut used: HashSet<&str> = HashSet::from_iter(["_start"]);
+        for (_, object) in files {
+            let named = object.sections.iter().flat_map(|sec| &sec.relocs).filter_map(|rel| object.symbols.get(rel.sym_idx as usize)?.as_ref());
+            used.extend(named.filter(|sym| sym.section_num == 0).map(|sym| sym.name.strip_prefix("__imp_").unwrap_or(&sym.name)));
+        }
         if let Some((name, first, second)) = duplicates.iter().find(|(name, ..)| used.contains(*name)) {
             let what = if *name == "_start" { " (the program's entry: each of these objects has a `main`)" } else { "" };
             return Err(format!("duplicate symbol '{name}'{what}: defined in {} and in {}", files[*first].0, files[*second].0));

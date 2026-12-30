@@ -7156,7 +7156,7 @@ fn test_cli_version_flag() {
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(stdout.trim(), format!("strata {}", env!("CARGO_PKG_VERSION")));
-    assert_eq!(env!("CARGO_PKG_VERSION"), "1.11.0");
+    assert_eq!(env!("CARGO_PKG_VERSION"), "1.11.2");
 }
 
 #[test]
@@ -21972,6 +21972,97 @@ fn test_bug930_a_pass_is_not_kept_for_a_file_taken_away_after_it_was_read() {
     assert!(first.contains("2 test(s) passed"), "{first}");
     let second = run();
     assert!(second.contains("test was there ... FAILED") && second.contains("test made it ... ok (cached)"), "{second}");
+}
+
+// Kept in Rust: what the compiler says about a program it refuses.
+#[test]
+fn test_bug931_a_module_written_as_a_value_is_told_of_as_one() {
+    let uses = ["let _x = math", "math = 3", "math()", "let _x = math + 1", "let _x: math = 1", "let _x = &math", "loop _x in math { }"];
+    for written in uses {
+        let said = check_snippet_error("bug931", &format!("use std.math\nfn main() {{ {written} }}\n"));
+        assert!(said.contains("`math` is a module: what is in it is written `math.` and its name"), "{written}: {said}");
+        let said = check_snippet_error("bug931", &format!("fn main() {{ {written} }}\n"));
+        assert!(said.contains("`use std.math` brings in the module of that name"), "{written}: {said}");
+    }
+    let said = check_snippet_error("bug931", "use std.math as m\nfn main() { let _x = m }\n");
+    assert!(said.contains("`m` is a module"), "{said}");
+}
+
+// Kept in Rust: what `strata doc` writes of a module.
+#[test]
+fn test_bug932_the_documentation_keeps_the_comments_on_fields_and_variants() {
+    let src = "/// Why not.\nup type E =\n    /// Not a whole number of fours,\n    /// or a letter by itself.\n    | Length\n    | Letter(u8)\n    /// Two.\n    | A | B\n/// All in one.\nup type R = { x: i64, y: i64 }\n\
+               up type P = {\n    /// Across.\n    x: i64 = 1\n    y: i64\n}\n/// Goes.\nup type G = interface {\n    /// Goes on.\n    fn go(self)\n    fn stop(self)\n}\n";
+    let md = strata::docgen::generate_markdown(src, "m.str", "m", false).expect("docgen");
+    for written in [
+        "up type E =\n    /// Not a whole number of fours,\n    /// or a letter by itself.\n    | Length\n    | Letter(u8)\n    /// Two.\n    | A\n    | B\n```\n\nWhy not.",
+        "up type R = {\n    x: i64,\n    y: i64,\n}\n```\n\nAll in one.",
+        "up type P = {\n    /// Across.\n    x: i64 = ...,\n    y: i64,\n}",
+        "up type G = interface {\n    /// Goes on.\n    fn go(self)\n    fn stop(self)\n}\n```\n\nGoes.",
+    ] {
+        assert!(md.contains(written), "{written}\nis not in\n{md}");
+    }
+}
+
+#[test]
+fn test_bug933_a_name_defined_twice_is_refused_where_it_is_asked_for_weakly() {
+    // Kept in Rust: it checks `strata link` on objects of a C compiler.
+    let dir = write_project("bug933", &[("main.str", "extern \"obj\" fn perhaps(n: i32) -> i32\nup fn main() -> i64 { return perhaps(1) as i64 }\n")]);
+    for (from, to) in [("perhaps", "perhaps"), ("strong", "strong"), ("strong", "again")] {
+        fs::copy(repo_root().join("tests/fixtures/objects").join(format!("{from}.zig.obj")), dir.join(format!("{to}.obj"))).unwrap();
+    }
+    let (code, _, err) = strata_in(&dir, None, &["build", "main.str", "--obj", "-o", "main.obj"]);
+    assert_eq!(code, 0, "{err}");
+    let (code, _, err) = strata_in(&dir, None, &["link", "main.obj", "perhaps.obj", "strong.obj", "-o", "one.exe"]);
+    assert_eq!(code, 0, "{err}");
+    let (code, _, err) = strata_in(&dir, None, &["link", "main.obj", "perhaps.obj", "strong.obj", "again.obj", "-o", "two.exe"]);
+    assert_eq!((code, &*err), (1, "duplicate symbol 'hook': defined in strong.obj and in again.obj\n"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// Kept in Rust: how packages in folders of their own see one another, by the command line.
+#[test]
+fn test_bug934_two_kits_may_each_be_the_others_dev_dependency() {
+    let dir = locate_test_dir("bug934_dev_both_ways");
+    let kit = |name: &str, more: &str, source: &str| {
+        fs::create_dir_all(dir.join(name).join("src")).unwrap();
+        fs::write(dir.join(name).join("strata.toml"), format!("[package]\nname = \"{name}\"\nversion = \"1.0.0\"\nkind = \"kit\"\n{more}")).unwrap();
+        fs::write(dir.join(name).join("src/core.str"), source).unwrap();
+    };
+    let run = |at: &str, args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_strata"));
+        let out = command.args(args).current_dir(dir.join(at)).env("STRATA_HOME", repo_root()).env("STRATA_KITSTORE", dir.join("store")).output().unwrap();
+        (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+    };
+    // Each is tested with the other, from its own folder, where it is itself the one on disk.
+    kit("gad", "[dev-dependencies]\nhat = \"../hat\"\n", "up fn v() -> i64 { return 1 }\ntest use kit.hat.core as hat\ntest \"a\" { assert(hat.v() == 2) }\n");
+    kit("hat", "[dev-dependencies]\ngad = \"../gad\"\n", "up fn v() -> i64 { return 2 }\ntest use kit.gad.core as gad\ntest \"b\" { assert(gad.v() == 1) }\n");
+    for (at, test) in [("gad", "a"), ("hat", "b")] {
+        let (ok, said) = run(at, &["test"]);
+        assert!(ok && said.contains(&format!("test {test} ... ok")), "{said}");
+    }
+    // Another folder's kit of that name is still refused.
+    kit("other/hat", "[dev-dependencies]\ngad = \"../gad\"\n", "up fn v() -> i64 { return 3 }\n");
+    let manifest = |name: &str| fs::read_to_string(dir.join(name).join("strata.toml")).unwrap();
+    fs::write(dir.join("other/hat/strata.toml"), manifest("hat")).unwrap();
+    fs::create_dir_all(dir.join("other/gad/src")).unwrap();
+    fs::write(dir.join("other/gad/strata.toml"), "[package]\nname = \"gad\"\nversion = \"1.0.0\"\nkind = \"kit\"\n").unwrap();
+    fs::write(dir.join("gad/strata.toml"), manifest("gad").replace("../hat", "../other/hat")).unwrap();
+    let (ok, said) = run("gad", &["check"]);
+    assert!(!ok && said.contains("kit gad is a dev dependency of hat") && said.contains("it can be only one"), "{said}");
+    // A member of the workspace may be named so too, and the installed kits it needs come along.
+    kit("low", "", "up fn v() -> i64 { return 10 }\n");
+    let (ok, said) = run("low", &["kit", "install"]);
+    assert!(ok, "{said}");
+    kit("shop/tool", "[dependencies]\nlow = \"1.0.0\"\n", "use kit.low.core as low\nup fn v() -> i64 { return low.v() + 1 }\n");
+    fs::write(dir.join("shop/tool/strata.toml"), manifest("shop/tool").replace("shop/tool", "tool")).unwrap();
+    fs::write(dir.join("shop/strata.toml"), "[workspace]\nmembers = [\"app\", \"tool\"]\n").unwrap();
+    fs::create_dir_all(dir.join("shop/app/src")).unwrap();
+    fs::write(dir.join("shop/app/strata.toml"), "[package]\nname = \"app\"\n\n[dev-dependencies]\ntool = \"../tool\"\n").unwrap();
+    fs::write(dir.join("shop/app/src/main.str"), "use std.io\nuse kit.tool.core as tool\nfn main() { io.println_i64(tool.v()) }\n").unwrap();
+    let (ok, said) = run("shop/app", &["run"]);
+    assert!(ok && said.contains("11"), "{said}");
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]

@@ -950,7 +950,7 @@ fn json_get_last_string(json: &str, key: &str) -> Option<String> {
 }
 
 /// Extract a JSON string value for `"key"` (handles standard JSON escapes).
-fn json_get_string(json: &str, key: &str) -> Option<String> {
+pub fn json_get_string(json: &str, key: &str) -> Option<String> {
     let needle = format!("\"{}\"", key);
     let bytes = json.as_bytes();
     let mut search_from = 0;

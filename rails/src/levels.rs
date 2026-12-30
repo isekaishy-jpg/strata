@@ -17,7 +17,7 @@ use std::process::Command;
 
 use crate::command::{Check, Level};
 use strata::driver::{BuildRequest, Product};
-use strata::project::{Manifest, Mode, Project};
+use strata::project::{Manifest, Mode, Project, TargetKind};
 
 /// The first argument that makes rails the compiler, for the tests a level runs: they run as
 /// `strata test` runs them, whether or not a `strata.exe` is beside rails.
@@ -124,14 +124,7 @@ fn tests(file: &Path, root: &Path, debug: bool, said: &mut Vec<Said>) -> Result<
     let text = String::from_utf8_lossy(&out.stdout);
     let mode = if debug { "--debug" } else { "release" };
     let shown = strata::locate::display(file);
-    let field = |line: &str, key: &str| -> Option<String> {
-        let at = line.find(&format!("\"{key}\":\""))? + key.len() + 4;
-        let (mut value, mut letters) = (String::new(), line[at..].chars());
-        while let Some(c) = letters.next().filter(|c| *c != '"') {
-            value.push(if c == '\\' { letters.next()? } else { c });
-        }
-        Some(value)
-    };
+    let field = strata::lsp::json_get_string;
     let (mut passed, mut failed, mut skipped) = (0, 0, 0);
     for line in text.lines().filter(|l| l.starts_with('{')) {
         match field(line, "result").as_deref() {
@@ -157,6 +150,22 @@ fn tests(file: &Path, root: &Path, debug: bool, said: &mut Vec<Said>) -> Result<
     Ok(())
 }
 
+/// What is built twice to see that both are the same: the project's program or DLL, a kit's tests,
+/// or outside a project the one file.
+pub fn to_build_twice(files: &[PathBuf], project: Option<&Project>) -> Result<Option<BuildRequest>, String> {
+    let Some(p) = project else {
+        return Ok(files.first().map(|f| BuildRequest::new(f, if has_tests(f) { Product::Tests } else { Product::Program })));
+    };
+    let product = match p.package.kind {
+        TargetKind::Exe => Product::Program,
+        TargetKind::Gui => Product::Windowed,
+        TargetKind::Dll => Product::Library { file_name: format!("{}.dll", p.package.name) },
+        TargetKind::Kit | TargetKind::Megakit => Product::Tests,
+    };
+    let file = if product == Product::Tests { files.iter().find(|f| has_tests(f)).cloned() } else { p.entry() };
+    file.map(|f| p.request(&f, product, Mode::Release, None)).transpose()
+}
+
 /// Run `step` over `files` (each test file, or the one file asked for), in `project` if there is one.
 pub fn run_step(step: Step, files: &[PathBuf], project: Option<&Project>, root: &Path) -> Result<Vec<Said>, String> {
     let mut said = Vec::new();
@@ -169,16 +178,16 @@ pub fn run_step(step: Step, files: &[PathBuf], project: Option<&Project>, root: 
         Step::NoWarnings => {
             let mut seen: Vec<String> = Vec::new();
             for f in files {
-                let product = if has_tests(f) { Product::Tests } else { Product::Program };
+                let product = crate::checked_as(f, has_tests(f));
                 let base = match project {
                     Some(p) => p.request(f, product, Mode::Debug, None)?,
                     None => BuildRequest { checks: true, ..BuildRequest::new(f, product) },
                 };
                 let typed = strata::driver::check_program(&base).map_err(|d| d.to_string())?;
                 for w in &typed.warnings {
-                    let text = w.to_string();
+                    let text = format!("{}:{}:{}: {}", strata::locate::display(Path::new(&w.file_name)), w.span.line(), w.column(), w.message);
                     if !seen.contains(&text) {
-                        said.push(Said { finding: true, text: format!("a compiler warning: {}", text.lines().next().unwrap_or(&text)) });
+                        said.push(Said { finding: true, text: format!("a compiler warning: {text}") });
                         seen.push(text);
                     }
                 }
@@ -211,15 +220,7 @@ pub fn run_step(step: Step, files: &[PathBuf], project: Option<&Project>, root: 
             }
         }
         Step::Reproducible => {
-            let request = match project {
-                Some(p) => match (p.entry(), p.package.kind) {
-                    (Some(entry), strata::project::TargetKind::Exe) => Some(p.request(&entry, Product::Program, Mode::Release, None)?),
-                    (Some(entry), strata::project::TargetKind::Gui) => Some(p.request(&entry, Product::Windowed, Mode::Release, None)?),
-                    _ => files.iter().find(|f| has_tests(f)).map(|f| p.request(f, Product::Tests, Mode::Release, None)).transpose()?,
-                },
-                None => files.first().map(|f| BuildRequest::new(f, if has_tests(f) { Product::Tests } else { Product::Program })),
-            };
-            if let Some(request) = request {
+            if let Some(request) = to_build_twice(files, project)? {
                 let a = strata::driver::build(&request).map_err(|d| d.to_string())?;
                 let b = strata::driver::build(&request).map_err(|d| d.to_string())?;
                 let (a, b) = (a.bytes().unwrap_or_default(), b.bytes().unwrap_or_default());

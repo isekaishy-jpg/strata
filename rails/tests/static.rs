@@ -705,3 +705,78 @@ fn a_lock_copied_and_a_value_dropped_are_seen_however_it_is_done() {
     assert_eq!(found, want, "{err}");
     assert!(err.contains(" 0 hints"), "{err}");
 }
+
+const LEFT_BEFORE: &str = r#"use std.mem
+use std.vec
+type E: u8 = | Bad = 1
+fn may(n: i64) -> void ! E {
+    if n > 3 {
+        return err(E.Bad)
+    }
+    return ok()
+}
+fn deferred_late(n: i64) -> void ! E {
+    var v = vec.Vec.new[i64](&mem.heap)
+    try may(n) // !
+    defer v.free()
+    v.push(n)
+    return ok()
+}
+fn round(n: i64) {
+    loop i in 0..n {
+        var v = vec.Vec.new[i64](&mem.heap)
+        if i == 3 { // !
+            continue
+        }
+        defer v.free()
+        v.push(i)
+    }
+}
+fn handed_on(n: i64) -> vec.Vec[i64] ! E {
+    var v = vec.Vec.new[i64](&mem.heap)
+    v.push(n)
+    try may(n) // !
+    return ok(v)
+}
+fn handed_on_well(n: i64) -> vec.Vec[i64] ! E {
+    var v = vec.Vec.new[i64](&mem.heap)
+    errdefer v.free()
+    v.push(n)
+    try may(n)
+    return ok(v)
+}
+fn only_errors(n: i64) -> void ! E {
+    if n > 5 {
+        var v = vec.Vec.new[i64](&mem.heap)
+        errdefer v.free()
+        v.push(n)
+        return err(E.Bad)
+    }
+    return ok()
+}
+fn main() {
+    deferred_late(1) catch |_e| { }
+    round(2)
+    var a = handed_on(1) catch |_e| { return }
+    a.free()
+    var b = handed_on_well(1) catch |_e| { return }
+    b.free()
+    only_errors(1) catch |_e| { }
+}
+"#;
+
+#[test]
+fn a_way_out_before_the_defer_or_the_handing_on_is_seen() {
+    // BUG 938.
+    let dir = std::env::temp_dir().join(format!("strata_rails_static_left_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("w.str"), LEFT_BEFORE).unwrap();
+    let out = Command::new(RAILS).args(["--static", "w.str"]).current_dir(&dir).env("STRATA_HOME", home()).env("STRATA_RAILS_COMPILER_BUILD", strata::BUILD).output().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    let err = String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n");
+    let found: Vec<usize> = err.lines().filter_map(|l| l.strip_prefix("rails static: finding: w.str:")?.split(':').next()?.parse().ok()).collect();
+    let want: Vec<usize> = LEFT_BEFORE.lines().enumerate().filter(|(_, l)| l.ends_with("// !")).map(|(i, _)| i + 1).collect();
+    assert_eq!(found, want, "{err}");
+    assert!(err.contains("not yet freed; `defer` its free where it is made") && err.contains("neither freed nor handed on; free it first, or `errdefer` its free where it is made"), "{err}");
+}
